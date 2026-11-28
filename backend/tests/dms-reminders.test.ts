@@ -144,7 +144,7 @@ describe('DMS-Fristenerinnerungen über die bestehende Notification-Infrastruktu
     documentRows=[documentRow({review_on:'2026-02-25'})]; // 5 Tage überfällig -> Schwelle 3
     expect((await processDmsReminders(now)).queued).toBe(1);
     expect(queuedEvents()[0]).toMatchObject({
-      eventType:'dms.escalation.raised',eventKey:`dms-escalation:${documentId}:s7:3:2026-02-25`,
+      eventType:'dms.escalation.raised',eventKey:`dms-escalation:${documentId}:s7:review:3:2026-02-25`,
       title:'DMS-Frist eskaliert',entityType:'dms_document',entityId:documentId,
     });
     const escalation=queryMock.mock.calls.find(([sql])=>String(sql).trim().startsWith('INSERT INTO escalation_log'));
@@ -181,6 +181,9 @@ describe('DMS-Fristenerinnerungen über die bestehende Notification-Infrastruktu
     startDmsReminderWorker(60000);
     await new Promise<void>(resolve=>setTimeout(resolve,20));
     expect(tryAcquireWorkerLeaseMock.mock.calls[0]?.[0]).toBe('dms-reminders-worker');
-    expect(releaseWorkerLeaseMock).toHaveBeenCalledWith('dms-reminders-worker');
+    const holderId=tryAcquireWorkerLeaseMock.mock.calls[0]?.[2];
+    expect(typeof holderId).toBe('string');
+    expect(String(holderId).length).toBeGreaterThan(0);
+    expect(releaseWorkerLeaseMock).toHaveBeenCalledWith('dms-reminders-worker',holderId);
   });
 });

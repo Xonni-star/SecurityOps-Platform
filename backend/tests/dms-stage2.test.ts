@@ -55,6 +55,11 @@ let policies:Row[];
 let deletionRequest:Row;
 let existingTask:Row|null;
 let employeeMissing:boolean;
+let employeeSiteAssignmentMissing:boolean;
+let policyHold:boolean;
+let taskInsertConflict:boolean;
+let sourceKeyLookups:number;
+let siteScopedTaskLeak:boolean;
 let sourceOpen:boolean;
 let totalOverride:number|null;
 let blobDeletes:string[];
@@ -139,7 +144,8 @@ beforeEach(()=>{
   deletionRequest={id:requestId,tenant_id:tenant,document_id:documentId,version_id:versionId,status:'proposed',
     reason:'Aufbewahrungsfrist abgelaufen',requested_by:userId,reviewed_by:null,reviewed_at:null,legal_hold:false,
     created_at:'2026-01-01T00:00:00Z'};
-  existingTask=null;employeeMissing=false;sourceOpen=false;totalOverride=null;blobDeletes=[];
+  existingTask=null;employeeMissing=false;employeeSiteAssignmentMissing=false;policyHold=false;
+  taskInsertConflict=false;sourceKeyLookups=0;siteScopedTaskLeak=false;sourceOpen=false;totalOverride=null;blobDeletes=[];
   configureDmsAdapters({
     put:async()=>undefined,
     get:async()=>({content:Buffer.from('x')}),
@@ -165,6 +171,13 @@ beforeEach(()=>{
     if(text.includes('UPDATE dms_documents'))return applyDocumentUpdate(text,values);
     if(text.includes('FROM dms_deadline_history h LEFT JOIN users'))return result(deadlineHistory);
     if(text.includes('FROM dms_deadline_history'))return result([{total:deadlineHistory.length}]);
+    if(text.includes('FROM dms_retention_policies p WHERE p.tenant_id=$1 AND p.enabled=true')){
+      return result(policyHold?[{legal_hold:true,deletion_hold:false}]:[]);
+    }
+    if(text.includes('FROM employee_object_assignments')){
+      if(employeeSiteAssignmentMissing)return result([]);
+      return result((Array.isArray(values[1])?values[1]:[]).map(id=>({employee_id:id})));
+    }
     if(text.includes('SELECT id FROM employees WHERE tenant_id=$1 AND user_id=$2'))return result([{id:employeeId}]);
     if(text.includes('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2'))return result([{id:employeeId}]);
     if(text.includes('SELECT id FROM employees WHERE tenant_id=$1 AND id=ANY')){
@@ -172,12 +185,24 @@ beforeEach(()=>{
       return result((Array.isArray(values[1])?values[1]:[]).map(id=>({id})));
     }
     if(text.includes('SELECT count(*)::integer total FROM operations_measures m'))return result([{total:measures.length}]);
-    if(text.includes('FROM operations_measures m'))return result(measures.map(row=>({...row,document_title:document.title,
-      site_name:'Objekt Nord',assigned_employee_name:'Ada',affected_employee_names:['Ada']})));
+    if(text.includes('FROM operations_measures m')){
+      if(siteScopedTaskLeak)return result(text.includes('d.site_id=ANY')?[]:measures.map(row=>({...row,document_title:document.title,
+        site_name:'Objekt Nord',assigned_employee_name:'Ada',affected_employee_names:['Ada']})));
+      return result(measures.map(row=>({...row,document_title:document.title,
+        site_name:'Objekt Nord',assigned_employee_name:'Ada',affected_employee_names:['Ada']})));
+    }
     if(text.includes('SELECT * FROM operations_measures WHERE tenant_id=$1 AND id=$2'))return result([measure]);
-    if(text.includes('SELECT * FROM operations_measures WHERE tenant_id=$1 AND source_key=$2'))return result(existingTask?[existingTask]:[]);
-    if(text.includes('INSERT INTO operations_measures'))return result([{...measure,id:String(values[0]),title:String(values[2]),
-      source_type:String(values[8]),source_id:String(values[9]),document_id:String(values[11])}]);
+    if(text.includes('SELECT * FROM operations_measures WHERE tenant_id=$1 AND source_key=$2')){
+      sourceKeyLookups+=1;
+      if(existingTask)return result([existingTask]);
+      if(taskInsertConflict&&sourceKeyLookups>1)return result([measure]);
+      return result([]);
+    }
+    if(text.includes('INSERT INTO operations_measures')){
+      if(taskInsertConflict)return result([],0);
+      return result([{...measure,id:String(values[0]),title:String(values[2]),
+        source_type:String(values[8]),source_id:String(values[9]),document_id:String(values[11])}]);
+    }
     if(text.includes('INSERT INTO operations_measure_history'))return result([],1);
     if(text.includes('FROM operations_measure_history h'))return result(measureHistory);
     if(text.includes('UPDATE operations_measures SET'))return result([{...measure,status:'done',completion_comment:'Frist geprüft'}]);
@@ -256,10 +281,14 @@ describe('DMS Ausbaustufe 2: Fristen, Aufgaben und Qualität',()=>{
     expect(response.body).toEqual(expect.objectContaining({title:'Frist prüfen',status:'open',document_id:documentId}));
     expect(auditEvents().some(event=>event.event==='dms.task.created')).toBe(true);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO operations_measure_history'))).toBe(true);
-    existingTask=measure;
+    queryMock.mockClear();
+    sourceKeyLookups=0;
+    taskInsertConflict=true;
     const replay=await auth(request(app).post('/api/v1/dms/tasks').send({title:'Frist prüfen',document_id:documentId,source_type:'document'}));
     expect(replay.status).toBe(200);
     expect(replay.body.id).toBe(taskId);
+    expect(queryMock.mock.calls.filter(([sql])=>String(sql).includes('INSERT INTO operations_measure_history'))).toHaveLength(0);
+    expect(auditEvents().some(event=>event.event==='dms.task.created')).toBe(false);
   });
 
   it('verlangt beim Abschluss einer Aufgabe einen Kommentar und prüft die Ursache',async()=>{
@@ -285,6 +314,39 @@ describe('DMS Ausbaustufe 2: Fristen, Aufgaben und Qualität',()=>{
     const history=await auth(request(app).get(`/api/v1/dms/tasks/${taskId}/history`));
     expect(history.status).toBe(200);
     expect(history.body[0]).toEqual(expect.objectContaining({event_type:'status_changed',comment:'Frist geprüft'}));
+  });
+
+  it('filtert Aufgaben auch auf die Dokumentenberechtigung des standortgebundenen Lesers',async()=>{
+    const otherSite='00000000-0000-4000-8000-0000000000cc';
+    user={...admin,permission_grants:[{code:'dms:read',scope:'site'}]};
+    document.site_id=otherSite;
+    siteScopedTaskLeak=true;
+    const query=await auth(request(app).get('/api/v1/dms/tasks/query').query({status:'open',page:1,page_size:10}));
+    expect(query.status).toBe(200);
+    expect(query.body.rows).toEqual([]);
+    const taskQuery=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM operations_measures m'));
+    expect(String(taskQuery?.[0])).toContain('d.site_id=ANY');
+  });
+
+  it('verweigert die Aufgabenhistorie außerhalb des zugelassenen Standorts',async()=>{
+    const otherSite='00000000-0000-4000-8000-0000000000cd';
+    user={...admin,permission_grants:[{code:'dms:read',scope:'site'},{code:'dms:write',scope:'site'}]};
+    measure={...measure,document_id:null,site_id:otherSite};
+    measures=[measure];
+    const history=await auth(request(app).get(`/api/v1/dms/tasks/${taskId}/history`));
+    expect(history.status).toBe(403);
+    expect(history.body).toEqual({error:expect.any(String)});
+  });
+
+  it('verlangt für standortgebundene Aufgaben eine Mitarbeiterzuordnung am Zielobjekt',async()=>{
+    user={...admin,permission_grants:[{code:'dms:write',scope:'site'}]};
+    employeeSiteAssignmentMissing=true;
+    const response=await auth(request(app).post('/api/v1/dms/tasks').send({
+      title:'Frist prüfen',document_id:documentId,assigned_employee_id:employeeId,
+    }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toContain('Mitarbeiter');
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO operations_measures'))).toBe(false);
   });
 
   it('liefert die Qualitätsbewertung aus der zentralen Statusdomäne',async()=>{
@@ -406,6 +468,14 @@ describe('DMS Ausbaustufe 2: Archivstatus, Sperren und Erinnerungsverlauf',()=>{
     expect(blobDeletes).toEqual([]);
   });
 
+  it('blockiert Archivierung auch durch eine Richtlinien-Rechtssperre',async()=>{
+    policyHold=true;
+    const before=queryMock.mock.calls.length;
+    const blocked=await auth(request(app).post(`/api/v1/dms/documents/${documentId}/archive-stage2`).send({reason:'Projekt abgeschlossen'}));
+    expect(blocked.status).toBe(409);
+    expect(queryMock.mock.calls.slice(before).some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
+  });
+
   it('setzt Rechtssperren nur mit Begründung und passender Berechtigung',async()=>{
     const noReason=await auth(request(app).patch(`/api/v1/dms/documents/${documentId}/holds`).send({legal_hold:true,deletion_hold:false}));
     expect(noReason.status).toBe(400);
@@ -444,7 +514,9 @@ describe('DMS Ausbaustufe 2: Archivstatus, Sperren und Erinnerungsverlauf',()=>{
     expect(response.body.rows[0]).toEqual(expect.objectContaining({stage:2,due_date:'2027-01-01',
       delivery_status:'delivered',attempts:1}));
     const sql=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM dms_reminder_state s LEFT JOIN LATERAL'))?.[0];
-    expect(String(sql)).toContain("WHEN d.status='sent' THEN 'delivered'");
+    expect(String(sql)).toContain('EXISTS (SELECT 1 FROM notification_deliveries');
+    expect(String(sql)).toContain('d.sent_at delivered_at');
+    expect(String(sql)).toContain('max(x.attempts)');
     expect((await auth(request(app).get('/api/v1/dms/reminders/history').query({document_id:'00000000-0000-4000-8000-0000000000ff'}))).status).toBe(404);
   });
 

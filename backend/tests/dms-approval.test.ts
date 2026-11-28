@@ -29,7 +29,8 @@ const baseUser={
 };
 const document={
   id:documentId,tenant_id:tenant,site_id:site,title:'Security plan',document_status:'active',
-  approval_status:'pending_approval',created_by:uploader,valid_from:null,valid_until:null,review_on:null,
+  approval_status:'pending_approval',created_by:uploader,submitted_by:null,
+  valid_from:null,valid_until:null,review_on:null,
 };
 const approved={...document,approval_status:'approved',approved_by:reviewer,approved_at:'2026-01-01T00:00:00Z'};
 const availableVersion={id:'00000000-0000-4000-8000-0000000000c1',lifecycle_state:'available'};
@@ -39,6 +40,9 @@ const employee='00000000-0000-4000-8000-0000000000d1';
 beforeEach(()=>{
   queryMock.mockReset();
   activeUser=baseUser;
+  document.submitted_by=null;
+  document.created_by=uploader;
+  document.site_id=site;
   queryMock.mockImplementation(async(sql:string)=>{
     if(sql.includes('FROM sessions'))return result([activeUser]);
     if(sql.includes('UPDATE dms_documents'))return result([approved]);
@@ -76,6 +80,37 @@ describe('DMS approval workflow',()=>{
     const response=await request(app).post(`/api/v1/dms/documents/${documentId}/approve`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
     expect(response.status).toBe(403);
     expect(response.body.error).toContain('eigene Dokumente');
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
+  });
+
+  it('blocks a submitter from approving a document uploaded by somebody else',async()=>{
+    document.submitted_by=reviewer;
+    const response=await request(app).post(`/api/v1/dms/documents/${documentId}/approve`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(response.status).toBe(403);
+    expect(response.body.error).toContain('Prüfung');
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
+  });
+
+  it('blocks a system administrator from returning their own upload for revision',async()=>{
+    activeUser={...baseUser,id:uploader,is_system_admin:true,role:'superadmin'};
+    const response=await request(app).post(`/api/v1/dms/documents/${documentId}/return-for-revision`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({reason:'Unterschrift fehlt'});
+    expect(response.status).toBe(403);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
+  });
+
+  it('re-evaluates site authorization on the locked document before approval',async()=>{
+    const otherSite='00000000-0000-4000-8000-0000000000bb';
+    activeUser={...baseUser,permission_grants:[{code:'dms:read',scope:'site'},{code:'dms:write',scope:'site'}]};
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(String(sql).includes('FROM sessions'))return result([activeUser]);
+      if(String(sql).includes('FOR UPDATE'))return result([{...document,site_id:otherSite}]);
+      if(String(sql).includes('FROM dms_documents WHERE'))return result([document]);
+      if(String(sql).includes('FROM dms_versions'))return result([availableVersion]);
+      if(String(sql).includes('UPDATE dms_documents'))return result([approved]);
+      return result([]);
+    });
+    const response=await request(app).post(`/api/v1/dms/documents/${documentId}/approve`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(response.status).toBe(403);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
   });
 

@@ -146,8 +146,8 @@ describe('DMS-Export und erweiterte Suche',()=>{
     expect(response.headers['content-type']).toContain('text/csv');
     expect(response.headers['content-disposition']).toContain('dms-bericht-');
     expect(response.headers['x-report-row-count']).toBe('1');
-    expect(response.text.startsWith('\uFEFFDMS-Bericht')).toBe(true);
-    expect(response.text).toContain('Aktive Filter:');
+    expect(response.text.startsWith('\uFEFF"DMS-Bericht')).toBe(true);
+    expect(response.text).toContain('"Aktive Filter:');
     expect(response.text).toContain(`site_id=${site}`);
     expect(response.text).toContain('\'=SUM(1+1)');
     expect(audits().some(([,values])=>values?.[2]==='dms.report.exported')).toBe(true);

@@ -172,6 +172,55 @@ function toBase64(file:File,onProgress:(percent:number)=>void,signal?:AbortSigna
     reader.readAsDataURL(file);
   });
 }
+/** Clientseitige Spiegelung der serverseitig erlaubten Upload-Parameter.
+ *  Die Validierung im Backend bleibt autoritativ; diese Prüfung verhindert nur,
+ *  dass große oder unerlaubte Dateien überhaupt erst nach Base64 konvertiert
+ *  und übertragen werden. */
+export const DMS_UPLOAD_ACCEPT='application/pdf,image/jpeg,image/png,image/webp,text/plain';
+export const DMS_UPLOAD_MAX_BYTES=52_428_800; // 50 MiB – identisch mit DMS_MAX_BYTES des Servers.
+const dmsAllowedContentTypes=new Set(DMS_UPLOAD_ACCEPT.split(','));
+const dmsExtensionByType:Record<string,string>={
+  'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp','text/plain':'txt',
+};
+
+export function validateDmsUploadFile(file:File):string|null{
+  if(!Number.isFinite(file.size)||file.size>DMS_UPLOAD_MAX_BYTES){
+    return `Die Datei „${file.name}“ ist zu groß. Maximal sind 50 MiB (${formatNumber(DMS_UPLOAD_MAX_BYTES)} Byte) erlaubt.`;
+  }
+  if(!dmsAllowedContentTypes.has(file.type)){
+    return `Der Dateityp „${file.type||'unbekannt'}“ ist nicht erlaubt. Bitte PDF, JPEG, PNG, WebP oder Textdateien hochladen.`;
+  }
+  return null;
+}
+
+function safeDmsFilename(value:string):string{
+  const basename=(String(value).replace(/\\/g,'/').split('/').pop()??'')
+    .replace(/["'`\r\n\t]/g,'').trim()
+    .replace(/[^\p{L}\p{N}._ -]+/gu,'_')
+    .replace(/^\.+/,'');
+  return basename;
+}
+
+/** Der Server liefert den freigegebenen Dateinamen im Content-Disposition-Header.
+ *  Ohne Header (z. B. bei einem älteren Proxy) wird der Originaldateiname bzw.
+ *  der Dokumenttitel bereinigt verwendet – ohne künstliches „-vN“. */
+export function downloadNameFromContentDisposition(header:string|null,fallbackName:string,contentType?:string):string{
+  let fromHeader='';
+  if(header){
+    const encoded=/filename\*\s*=\s*(?:[^']*'')?([^;]+)/i.exec(header);
+    const plain=/filename\s*=\s*("[^"]*"|[^;]+)/i.exec(header);
+    const raw=(encoded?.[1]??plain?.[1]??'').trim().replace(/^"|"$/g,'');
+    try{fromHeader=decodeURIComponent(raw);}catch{fromHeader=raw;}
+  }
+  let name=safeDmsFilename(fromHeader)||safeDmsFilename(fallbackName);
+  if(!name)name='dokument';
+  if(!/\.[a-z0-9]+$/i.test(name)){
+    const extension=dmsExtensionByType[contentType??''];
+    if(extension)name=`${name}.${extension}`;
+  }
+  return name;
+}
+
 function queryString(filters:Filters,page:number){
   const params=new URLSearchParams();
   for(const [key,value] of Object.entries(filters)){
@@ -393,6 +442,8 @@ export function Dms(){
   const upload=async(event:FormEvent)=>{
     event.preventDefault();
     if(!file)return;
+    const uploadProblem=validateDmsUploadFile(file);
+    if(uploadProblem){setError(uploadProblem);return;}
     if(uploadSite&&!isUuid(uploadSite)){setError(requiredUuidMessage('Objekt','neutral'));return;}
     if(uploadCustomer&&!isUuid(uploadCustomer)){setError('Bitte einen gültigen Kunden auswählen.');return;}
     if(uploadEmployee&&!isUuid(uploadEmployee)){setError(requiredUuidMessage('Mitarbeiter','maskulin'));return;}
@@ -435,6 +486,8 @@ export function Dms(){
   const uploadVersion=async(event:FormEvent)=>{
     event.preventDefault();
     if(!selected||!versionFile)return;
+    const versionProblem=validateDmsUploadFile(versionFile);
+    if(versionProblem){setError(versionProblem);return;}
     const controller=new AbortController();versionAbort.current=controller;
     setVersionUploading(true);setVersionProgress(0);setError('');setSuccess('');
     const mutationId=versionMutation||uuid();setVersionMutation(mutationId);
@@ -455,9 +508,6 @@ export function Dms(){
     finally{setVersionUploading(false);versionAbort.current=null;}
   };
 
-  const safeDownloadName=(row:DmsDocument,version:Version)=>
-    `${(version.original_filename??row.title).replace(/[^a-zA-Z0-9._-]+/g,'_')||'dokument'}-v${version.version_no}`;
-
   const download=async(row:DmsDocument,version:Version,inline=false)=>{
     try{
       const response=await fetch(`/api/v1/dms/documents/${row.id}/versions/${version.id}/${inline?'preview':'download'}`,{
@@ -465,17 +515,19 @@ export function Dms(){
       });
       if(!response.ok)throw new Error(((await response.json().catch(()=>({}))) as {error?:string}).error||'Der Zugriff ist fehlgeschlagen.');
       const blob=await response.blob();
+      const disposition=typeof response.headers?.get==='function'?response.headers.get('content-disposition'):null;
+      const filename=downloadNameFromContentDisposition(disposition,version.original_filename??row.title,version.content_type);
       if(inline){
         if(preview)URL.revokeObjectURL(preview.url);
         const contentType=version.content_type;
         const text=contentType==='text/plain'?await blob.text():undefined;
-        setPreview({url:URL.createObjectURL(blob),name:safeDownloadName(row,version),contentType,text});
+        setPreview({url:URL.createObjectURL(blob),name:filename,contentType,text});
         setPreviewZoom(100);setPreviewFullscreen(false);
         return;
       }
       const url=URL.createObjectURL(blob);
       const link=window.document.createElement('a');
-      link.href=url;link.download=safeDownloadName(row,version);
+      link.href=url;link.download=filename;
       link.click();URL.revokeObjectURL(url);
       setSuccess('Der Download wurde im Audit protokolliert.');
     }catch(cause){setError((cause as Error).message);}
@@ -597,6 +649,23 @@ export function Dms(){
   const fieldError=(key:string)=>fieldErrors[key]?<small className="dms-field-error" role="alert">{fieldErrors[key]}</small>:null;
   const editable=!!canWrite&&selected?.document_status==='active'&&!!draft;
 
+  // Dateiauswahl und Drag & Drop werden sofort geprüft, damit eine unzulässige
+  // Datei gar nicht erst in den Uploadpfad (toBase64/api) gelangt.
+  const selectUploadFile=(candidate:File|null)=>{
+    if(candidate){
+      const problem=validateDmsUploadFile(candidate);
+      if(problem){setError(problem);setFile(null);setUploadMutation(uuid());return;}
+    }
+    setError('');setFile(candidate);setUploadMutation(uuid());
+  };
+  const selectVersionFile=(candidate:File|null)=>{
+    if(candidate){
+      const problem=validateDmsUploadFile(candidate);
+      if(problem){setError(problem);setVersionFile(null);setVersionMutation(uuid());return;}
+    }
+    setError('');setVersionFile(candidate);setVersionMutation(uuid());
+  };
+
   return <section className="dms-page">
     <h2>Dokumentenmanagement</h2>
     <p>Alle Dokumente werden mandantengetrennt, versionsbasiert und revisionssicher verwaltet. Die Freigabe erfolgt erst nach erfolgreicher Virenprüfung durch eine berechtigte Person.</p>
@@ -653,7 +722,7 @@ export function Dms(){
       </ul>}
     </Section>
 
-    <Section id="dms-upload" title="Dokument hochladen" description="Erlaubt sind PDF, JPEG, PNG, WebP und Textdateien bis zur konfigurierten Höchstgröße. Der Upload ist wiederholbar, ohne doppelte Fassungen zu erzeugen.">
+    <Section id="dms-upload" title="Dokument hochladen" description="Erlaubt sind PDF, JPEG, PNG, WebP und Textdateien bis 50 MiB. Der Upload ist wiederholbar, ohne doppelte Fassungen zu erzeugen.">
       {!canWrite?<p>Für das Hochladen von Dokumenten ist die Berechtigung „Dokumente schreiben“ erforderlich.</p>:<form onSubmit={upload}>
         <div className="ops-grid">
           <label>Titel<input required maxLength={240} value={title} onChange={event=>setTitle(event.target.value)} placeholder="z. B. Sicherheitskonzept 2026"/></label>
@@ -699,10 +768,9 @@ export function Dms(){
         </div>
         <label>Beschreibung<textarea maxLength={4000} rows={2} value={description} onChange={event=>setDescription(event.target.value)}/></label>
         <div className="dms-file-drop" onDragOver={event=>event.preventDefault()} onDrop={event=>{
-          event.preventDefault();const dropped=event.dataTransfer.files?.[0];
-          if(dropped){setFile(dropped);setUploadMutation(uuid());}
+          event.preventDefault();selectUploadFile(event.dataTransfer.files?.[0]??null);
         }}>
-          <label>Datei<input required type="file" onChange={(event:ChangeEvent<HTMLInputElement>)=>{setFile(event.target.files?.[0]??null);setUploadMutation(uuid());}}/></label>
+          <label>Datei<input required type="file" accept={DMS_UPLOAD_ACCEPT} onChange={(event:ChangeEvent<HTMLInputElement>)=>{selectUploadFile(event.target.files?.[0]??null);}}/></label>
           {file&&<span>{file.name} · {formatNumber(file.size)} Byte</span>}
           {uploading&&<div className="dms-progress" role="progressbar" aria-valuenow={uploadProgress} aria-valuemin={0} aria-valuemax={100}>
             <div style={{width:`${uploadProgress}%`}}/><span>{uploadProgress} %</span>
@@ -992,7 +1060,7 @@ export function Dms(){
         {canWrite&&selected.document_status==='active'&&<form className="dms-version-upload" onSubmit={uploadVersion}>
           <h4>Neue Fassung hochladen</h4>
           <p>Eine neue Fassung entzieht die aktuelle Freigabe sofort und muss erneut geprüft werden.</p>
-          <label>Datei<input required type="file" onChange={event=>{setVersionFile(event.target.files?.[0]??null);setVersionMutation(uuid());}}/></label>
+          <label>Datei<input required type="file" accept={DMS_UPLOAD_ACCEPT} onChange={event=>{selectVersionFile(event.target.files?.[0]??null);}}/></label>
           <label>Aufbewahrung bis<input type="date" value={retentionUntil} onChange={event=>setRetentionUntil(event.target.value)}/></label>
           {versionUploading&&<div className="dms-progress" role="progressbar" aria-valuenow={versionProgress} aria-valuemin={0} aria-valuemax={100}>
             <div style={{width:`${versionProgress}%`}}/><span>{versionProgress} %</span>

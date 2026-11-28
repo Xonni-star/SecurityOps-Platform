@@ -92,6 +92,20 @@ describe('DMS-Aufbewahrung und Backup-Status',()=>{
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_versions'))).toBe(false);
   });
 
+  it('berücksichtigt auch generische Richtlinien-Sperren im Aufbewahrungslauf',async()=>{
+    versionRows=[
+      {version_id:'00000000-0000-4000-8000-0000000000c4',document_id:'00000000-0000-4000-8000-0000000000b1',
+        object_key:'dms/policy-hold',retention_until:'2020-01-01T00:00:00Z',legal_hold:false,deletion_hold:false,
+        policy_legal_hold:false,policy_deletion_hold:true},
+    ];
+    const response=await request(app).post('/api/v1/dms/retention/apply').set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({proposed:0,blocked:1,deleted:0});
+    const sql=queryMock.mock.calls.find(([statement])=>String(statement).includes('FROM dms_versions v JOIN dms_documents'))?.[0];
+    expect(String(sql)).toContain('p.document_type IS NULL');
+    expect(queryMock.mock.calls.some(([statement])=>String(statement).includes('INSERT INTO dms_deletion_requests'))).toBe(false);
+  });
+
   it('meldet den mandantenspezifischen Backup-Vertrag ohne Datenbankbackup-Versprechen',async()=>{
     const response=await request(app).get('/api/v1/dms/backup/status').set('Cookie',csrf);
     expect(response.status).toBe(200);

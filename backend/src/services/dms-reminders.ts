@@ -1,4 +1,5 @@
 import type {PoolClient} from 'pg';
+import {randomUUID} from 'node:crypto';
 import {query,withTenantContext,withTransaction} from '../db/pool.js';
 import {logger} from '../middleware/errors.js';
 import {env} from '../config/env.js';
@@ -42,6 +43,14 @@ function escalationStages(){
 function stageOf(days:number){
   return reminderStages().indexOf(days)+1;
 }
+type Overdue={kind:'validity'|'review';days:number;due:string;label:string};
+/** Jede Frist wird unabhängig bewertet; ein Maximum über beide Fristen verwischt die Zuständigkeit. */
+function overdueDeadlines(row:DueDocument,validityDays:number|null,reviewDays:number|null):Overdue[]{
+  const overdue:Overdue[]=[];
+  if(validityDays!==null&&validityDays<0&&row.valid_until)overdue.push({kind:'validity',days:Math.abs(validityDays),due:row.valid_until,label:'Gültigkeit'});
+  if(reviewDays!==null&&reviewDays<0&&row.review_on)overdue.push({kind:'review',days:Math.abs(reviewDays),due:row.review_on,label:'Prüfung'});
+  return overdue;
+}
 
 async function claimEvent(client:PoolClient,tenantId:string,documentId:string,input:Claim):Promise<boolean>{
   const result=await client.query(
@@ -49,7 +58,7 @@ async function claimEvent(client:PoolClient,tenantId:string,documentId:string,in
      VALUES($1,$2,$3,$4,$5,$6,$7::date,$8,$9,$10,$11)
      ON CONFLICT(tenant_id,event_key) DO NOTHING RETURNING event_key`,
     [tenantId,input.eventKey,documentId,input.kind,input.stage,input.days,input.dueDate,
-      input.eventType,input.title,input.body,input.kind==='escalation'?'Eskalation prüfen':null],
+      input.eventType,input.title,input.body,input.eventType==='dms.escalation.raised'?'Eskalation prüfen':null],
   );
   return result.rows.length===1;
 }
@@ -68,18 +77,23 @@ async function ensureResponsibleRecipient(client:PoolClient,tenantId:string,even
   );
 }
 
+const settledEscalations=['acknowledged','resolved'];
+function isSettledEscalation(status:string|null){return status!==null&&settledEscalations.includes(status);}
+
 /** Eskalation wird nur zusammen mit dem Beweis in escalation_log gesetzt. */
 async function recordEscalation(client:PoolClient,tenantId:string,row:DueDocument,input:Claim){
+  const frist=input.kind==='review'?'Prüfung':'Gültigkeit';
   await client.query(
     `UPDATE dms_documents SET escalation_status='escalated',updated_at=now()
-     WHERE tenant_id=$1 AND id=$2`,
+     WHERE tenant_id=$1 AND id=$2
+       AND COALESCE(escalation_status,'none') NOT IN ('acknowledged','resolved')`,
     [tenantId,row.id],
   );
   await client.query(
     `INSERT INTO escalation_log(tenant_id,document_id,trigger,from_status,to_status,reason)
      VALUES($1,$2,'automatic',$3,'escalated',$4)`,
     [tenantId,row.id,input.fromStatus??null,
-      `DMS-Frist ${input.dueDate} ist seit ${Math.abs(input.days)} Tagen überfällig (Stufe ${input.stage})`],
+      `DMS-${frist} ${input.dueDate} ist seit ${Math.abs(input.days)} Tagen überfällig (Stufe ${input.stage})`],
   );
 }
 
@@ -89,9 +103,12 @@ async function emit(row:DueDocument,input:Claim,now:Date):Promise<boolean>{
     // Notification-Provider wird erst nach dem Commit angestoßen; ein Fehler
     // dort wird auditiert und niemals als erfolgreiche Zustellung gemeldet.
     const claimed=await withTransaction(async client=>{
+      const escalation=input.eventType==='dms.escalation.raised';
+      // Bestätigte und gelöste Eskalationen bleiben trotz weiterer Fälligkeit unangetastet.
+      if(escalation&&isSettledEscalation(row.escalation_status))return false;
       if(!await claimEvent(client,row.tenant_id,row.id,input))return false;
       await ensureResponsibleRecipient(client,row.tenant_id,input.eventType,row.responsible_user_id);
-      if(input.kind==='escalation')await recordEscalation(client,row.tenant_id,row,input);
+      if(escalation)await recordEscalation(client,row.tenant_id,row,input);
       await recordAudit(row.tenant_id,null,input.eventType,'dms_document',row.id,{
         event_key:input.eventKey,due_date:input.dueDate,days:input.days,stage:input.stage,
         run_at:now.toISOString(),claim_only:true,
@@ -191,23 +208,20 @@ export async function processDmsReminders(now=new Date()):Promise<{queued:number
           body:`${label}: Prüfung ${overdue?`seit ${Math.abs(reviewDays)} Tagen überfällig`:'heute fällig'}. Bitte zuständigen Mitarbeiter prüfen.`,
         },now))queued++;
       }
-      const overdueDays=Math.max(
-        validityDays!==null&&validityDays<0?Math.abs(validityDays):0,
-        reviewDays!==null&&reviewDays<0?Math.abs(reviewDays):0,
-      );
-      for(const threshold of escalationStages()){
-        if(overdueDays<threshold)continue;
-        const due=row.review_on??row.valid_until;
-        if(!due)continue;
-        const stage=reminderDays.length+escalationStages().indexOf(threshold)+1;
-        if(await emit(row,{
-          kind:'escalation',stage,days:-overdueDays,dueDate:due,
-          eventKey:eventKey('escalation',row.id,stage,[String(threshold),due]),
-          eventType:'dms.escalation.raised',
-          title:'DMS-Frist eskaliert',
-          body:`${label}: Frist vom ${due} ist seit ${overdueDays} Tagen überfällig. Bitte Eskalation bestätigen und nächste Maßnahme festlegen.`,
-          fromStatus:row.escalation_status,
-        },now))queued++;
+      const stages=escalationStages();
+      for(const deadline of overdueDeadlines(row,validityDays,reviewDays)){
+        for(const threshold of stages){
+          if(deadline.days<threshold)continue;
+          const stage=reminderDays.length+stages.indexOf(threshold)+1;
+          if(await emit(row,{
+            kind:deadline.kind,stage,days:-deadline.days,dueDate:deadline.due,
+            eventKey:eventKey('escalation',row.id,stage,[deadline.kind,String(threshold),deadline.due]),
+            eventType:'dms.escalation.raised',
+            title:'DMS-Frist eskaliert',
+            body:`${label}: ${deadline.label} vom ${deadline.due} ist seit ${deadline.days} Tagen überfällig. Bitte Eskalation bestätigen und nächste Maßnahme festlegen.`,
+            fromStatus:row.escalation_status,
+          },now))queued++;
+        }
       }
     }
   }
@@ -215,18 +229,26 @@ export async function processDmsReminders(now=new Date()):Promise<{queued:number
 }
 
 let timer:NodeJS.Timeout|undefined;
-export function startDmsReminderWorker(intervalMs=env.DMS_REMINDER_INTERVAL_MS){
-  if(timer)return stopDmsReminderWorker;
-  const tick=async()=>{
-    if(!await tryAcquireWorkerLease('dms-reminders-worker',Math.max(60000,intervalMs*2)))return;
+let tickInFlight=false;
+/** Ein Tick = ein Lease-Token; der Guard verhindert Überlappungen nach einem langsamen Lauf. */
+export async function runDmsReminderTick(intervalMs:number):Promise<boolean>{
+  if(tickInFlight)return false;
+  tickInFlight=true;
+  const holderId=randomUUID();
+  try{
+    if(!await tryAcquireWorkerLease('dms-reminders-worker',Math.max(60000,intervalMs*2),holderId))return false;
     try{
       await processDmsReminders();
       await syncDmsReminderDelivery();
-    }catch(error){logger.error({error},'DMS reminder worker failed');}
-    finally{await releaseWorkerLease('dms-reminders-worker');}
-  };
-  timer=setInterval(()=>{void tick();},intervalMs);
-  void tick();
+    }catch(error){logger.error({error,holderId},'DMS reminder worker failed');}
+    finally{await releaseWorkerLease('dms-reminders-worker',holderId);}
+    return true;
+  }finally{tickInFlight=false;}
+}
+export function startDmsReminderWorker(intervalMs=env.DMS_REMINDER_INTERVAL_MS){
+  if(timer)return stopDmsReminderWorker;
+  timer=setInterval(()=>{void runDmsReminderTick(intervalMs);},intervalMs);
+  void runDmsReminderTick(intervalMs);
   timer.unref();
   return stopDmsReminderWorker;
 }

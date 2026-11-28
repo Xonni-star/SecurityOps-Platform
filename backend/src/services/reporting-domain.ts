@@ -350,18 +350,21 @@ export function reportHeaders(_rows:ReportingRow[]):string[]{
   return ['Zeitpunkt','Bezeichnung','Status','Objekt','Kunde','Mitarbeiter','Kennzahl','Einheit','Details'];
 }
 
+/** Eine CSV-Zelle sicher quoten. Wird auch für Titel- und Filterzeilen von
+ *  DMS-Exporten benutzt, damit dort keine Formel oder neue Zeile eingeschleust
+ *  werden kann. */
+export function csvCell(value:unknown):string{
+  const text=String(value??'').replaceAll('"','""').replaceAll('\r',' ').replaceAll('\n',' ');
+  return `"${/^[=+\-@]/.test(text)?`'${text}`:text}"`;
+}
+
 export function reportCsv(rows:ReportingRow[]):string{
   const header=reportHeaders(rows).join(';');
-  // CSV-Injektion verhindern: Formelzeichen am Zellbeginn entschärfen.
-  const cell=(value:unknown)=>{
-    const text=String(value??'').replaceAll('"','""').replaceAll('\r',' ').replaceAll('\n',' ');
-    return `"${/^[=+\-@]/.test(text)?`'${text}`:text}"`;
-  };
   const lines=rows.map(row=>[
     row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',
     row.customer_name??row.customer_id??'',row.employee_name??row.employee_id??'',
     row.metric??'',row.metric_label??'',JSON.stringify(row.details??{}),
-  ].map(cell).join(';'));
+  ].map(csvCell).join(';'));
   return `\uFEFF${[header,...lines].join('\r\n')}\r\n`;
 }
 
