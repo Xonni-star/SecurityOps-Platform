@@ -166,6 +166,6 @@ gezielten Prüfung traten keine abgebrochenen Anfragen auf.
 
 ## 7. Review-Übergabe
 
-Die Änderungen liegen auf `feature/dms-professionalization` und werden per Pull
-Request zur Review eingereicht. Ein Merge in `master` erfolgt nicht durch die
-ausführende Instanz.
+Die Änderungen liegen auf `feature/dms-professionalization` und wurden als Review-PR
+[#72 – DMS-Professionalisierung: Prüffilter, Akten und Freigabesicherheit vervollständigen](https://github.com/Xonni-star/SecurityOps-Platform/pull/72)
+eingereicht. Ein Merge in `master` erfolgt nicht durch die ausführende Instanz.
