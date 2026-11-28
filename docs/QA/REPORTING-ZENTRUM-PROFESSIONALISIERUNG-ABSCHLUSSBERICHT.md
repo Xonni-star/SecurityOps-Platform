@@ -159,7 +159,7 @@ Neue und erweiterte Tests:
 - Frontend-Tests:
   - Dashboard-KPIs, Vorperiodenvergleich, Drilldown und Chart-Drilldown;
   - bestehende Filter-, Export-, Detaildialog- und Berechtigungstests.
-- E2E-Spezifikation erweitert um Dashboard, Drilldown/Deep-Link, Tablet und Smartphone.
+- E2E-Spezifikation erweitert um Dashboard, Drilldown/Deep-Link, Tablet und Smartphone und mit isolierter Fixture ausgeführt.
 
 ## 4. Verifikation
 
@@ -171,8 +171,9 @@ Neue und erweiterte Tests:
 | Backend mit `POSTGRES_TEST_DATABASE_URL=...` | **88 Suites, 866 Tests, alle grün** |
 | Frontend | **21 Dateien, 229 Tests, alle grün** |
 | PostgreSQL-Reporting-Integration | **6 von 6 Tests grün** |
+| Reporting-E2E mit isolierter Fixture | **4 von 4 Tests grün** |
 
-Die E2E-Szenarien sind als Playwright-Spezifikation ergänzt. Ihre Ausführung setzt die vorbereiteten isolierten E2E-Fixtures und einen laufenden Stack voraus; sie ersetzt nicht die Unit- und Integrationstests, sondern ergänzt die manuelle Abnahme.
+Die E2E-Szenarien wurden mit `E2E_FIXTURE=isolated` gegen den laufenden lokalen Stack ausgeführt: zentraler Filter, Live-Module, auditierte Exporte, KPI- und Chart-Drilldowns sowie Tablet- und Smartphone-Ansichten. Die Screenshots liegen unter `docs/QA/screenshots/reporting-center-tablet.png` und `docs/QA/screenshots/reporting-center-mobile.png`. Die E2E-Läufe ergänzen die Unit- und Integrationstests und ersetzen sie nicht.
 
 ## 5. Kompatibilität und Rechte
 
