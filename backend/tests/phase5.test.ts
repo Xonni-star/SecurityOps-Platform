@@ -150,6 +150,22 @@ describe('reporting center',()=>{
     }
   });
 
+  it('schützt Kundendokumente im Reporting-Zentrum durch customer_documents:read',async()=>{
+    const unauthorized=(sql:string)=>sql.includes('FROM sessions')?result([session]):result([reportingRow]);
+    queryMock.mockImplementation(async(sql:string)=>unauthorized(String(sql)));
+    await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
+    const hidden=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
+    expect(String(hidden?.[0])).toContain('AND n.customer_id IS NULL');
+    expect(String(hidden?.[0])).toContain('d.customer_id');
+
+    queryMock.mockReset();
+    const authorized={...session,permissions:[...session.permissions,'customer_documents:read']};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([authorized]):result([reportingRow]));
+    await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
+    const visible=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
+    expect(String(visible?.[0])).not.toContain('AND n.customer_id IS NULL');
+  });
+
   it('rejects unknown modules, formats, dates and site UUIDs',async()=>{
     queryMock.mockImplementation(async(sql:string)=>sessionQuery(sql)??result([]));
     const paths=[

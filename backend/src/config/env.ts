@@ -99,6 +99,12 @@ const schema=z.object({
   DMS_STORAGE_PROVIDER:z.enum(['minio']).default('minio'),
   DMS_MAX_BYTES:z.coerce.number().int().positive().max(1073741824).default(52428800),
   DMS_ALLOWED_CONTENT_TYPES:z.string().default('application/pdf,image/jpeg,image/png,image/webp,text/plain'),
+  DMS_REMINDER_DAYS:z.string().default('30,14,7,0,-1').transform(value=>[...new Set(value.split(',')
+    .map(part=>Number(part.trim())).filter(Number.isInteger))])
+    .refine(values=>values.length>0&&values.every(value=>[30,14,7,0,-1].includes(value)),{
+      message:'DMS_REMINDER_DAYS darf nur 30,14,7,0 und -1 enthalten',
+    }),
+  DMS_REMINDER_INTERVAL_MS:z.coerce.number().int().min(60000).max(604800000).default(3600000),
   MINIO_ENDPOINT:z.string().url().default('http://localhost:9000'),
   MINIO_BUCKET:z.string().min(1).default('securityops-dms'),
   MINIO_ACCESS_KEY:z.string().default(''),

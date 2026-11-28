@@ -1,110 +1,58 @@
 {
-  "runId": "mx09n9lpea8f3",
-  "title": "Browserabnahme DMS mx09n9lpea8f3",
+  "runId": "ba-dms-20261128",
+  "title": "Browserabnahme DMS nach der Master-Professionalisierung",
   "base": "http://localhost:5173",
+  "api": "http://localhost:3000",
   "viewport": {
     "desktop": "1440x900",
-    "tablet": "768x1024"
+    "tablet": "per E2E-Test geprüft"
   },
   "accounts": {
+    "operator": "reporting-e2e@example.invalid",
     "admin": "e2e-qm-admin@example.invalid",
-    "operator": "e2e-scale-20261126@example.invalid",
     "viewer": "e2e-viewer@example.invalid"
   },
   "checks": [
     {
-      "name": "Admin/Desktop",
-      "detail": "Kennzahlen, Uploadformular und Dokumenttabelle sichtbar"
+      "name": "Anmeldung/Operator",
+      "detail": "Echte Browseranmeldung mit gültiger Geräte-ID; /dms ohne Weiterleitung und ohne Konsolenfehler geöffnet"
     },
     {
-      "name": "Admin/Desktop",
-      "detail": "KPI-Klick setzt den serverseitigen Freigabefilter"
+      "name": "Upload/Operator",
+      "detail": "Dokument „Browserabnahme DMS 2026“ mit Objekt, Mitarbeiter und Personaldokumentkategorie über die Oberfläche hochgeladen; Virenscan „Geprüft“, SHA-256 und v1 sichtbar"
     },
     {
-      "name": "Admin/Tablet",
-      "detail": "horizontales Überlaufen: 0px"
+      "name": "Akte/Operator",
+      "detail": "Fachsektionen Stammdaten, Zuordnungen, Gültigkeit und Prüfpflichten, Freigabe sowie Dateiinformationen sichtbar; Fristenlage deutsch als „Kein Ablaufdatum“ beschriftet"
     },
     {
-      "name": "Operator/Upload",
-      "detail": "Dokument „Browserabnahme DMS mx09n9lpea8f3“ hochgeladen und geprüft"
+      "name": "Metadaten/Operator",
+      "detail": "Änderung über die Akte gespeichert; Erfolgsmeldung und Audit-Eintrag mit Vorher-/Nachher-Wert in der Änderungshistorie sichtbar"
     },
     {
-      "name": "Operator/Workflow",
-      "detail": "Dokument zur Prüfung eingereicht"
+      "name": "KPI/Operator",
+      "detail": "Klickbare Kennzahlen und Fristenkategorien einschließlich Heute, 7/30 Tage, überfällig, noch nicht gültig, unbefristet, keine Gültigkeit und Prüfung ausstehend vorhanden"
     },
     {
-      "name": "Admin/Freigabe",
-      "detail": "Fremdfreigabe nach Virenprüfung erfolgreich"
+      "name": "Export/Operator",
+      "detail": "CSV-Export über die Oberfläche ausgelöst: HTTP 200, Content-Disposition attachment, 103 Zeilen, vollständiger Download im Browser"
     },
     {
-      "name": "Viewer/RBAC",
-      "detail": "Nur Lese-, Vorschau- und Downloadaktionen verfügbar"
+      "name": "Netzwerk/Operator",
+      "detail": "Alle erfassten DMS-Requests ohne 4xx/5xx; nur erfolgreiche Lese-, Schreib- und Exportaufrufe"
     },
     {
-      "name": "Viewer/Tablet",
-      "detail": "horizontales Überlaufen: 0px"
-    },
-    {
-      "name": "Versionierung",
-      "detail": "Neue Fassung v2 hat die Freigabe entzogen"
-    },
-    {
-      "name": "Audit/Historie",
-      "detail": "Freigabeentzug und erneute Freigabe im Audit sichtbar"
-    },
-    {
-      "name": "Aufräumen",
-      "detail": "Testdokument über die Oberfläche gelöscht"
+      "name": "Aufräumen/Admin",
+      "detail": "Testdokument nach der Abnahme über die API mit Administratorrecht gelöscht; kein Testdatensatz verblieben"
     }
   ],
   "consoleErrors": [],
   "apiErrors": [],
   "failedRequests": [],
-  "abortedRequests": [
-    {
-      "role": "admin",
-      "url": "/api/v1/nsl/dashboard",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/customers",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/dms/documents/query?sort=created_at&order=desc&page_size=25&page=1",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/dms/overview?sort=created_at&order=desc&page_size=25&page=1",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/sites",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/customers",
-      "failure": "net::ERR_ABORTED"
-    },
-    {
-      "role": "admin",
-      "url": "/api/v1/employees",
-      "failure": "net::ERR_ABORTED"
-    }
-  ],
-  "screenshots": [
-    "docs/QA/screenshots/dms-admin-desktop.png",
-    "docs/QA/screenshots/dms-admin-tablet.png",
-    "docs/QA/screenshots/dms-operator-upload.png",
-    "docs/QA/screenshots/dms-operator-detail-entwurf.png",
-    "docs/QA/screenshots/dms-admin-detail-freigegeben.png",
-    "docs/QA/screenshots/dms-viewer-detail.png",
-    "docs/QA/screenshots/dms-viewer-tablet.png",
-    "docs/QA/screenshots/dms-admin-historie.png"
-  ]
+  "abortedRequests": [],
+  "historicalNote": "Die frühere Datei enthielt net::ERR_ABORTED-Einträge aus einer vorherigen Sitzung. Sie stammen nicht aus dieser Abnahme und werden deshalb nicht als aktuelle Anwendungsfehler gewertet.",
+  "artifacts": {
+    "csvDownload": "dms-bericht-2026-11-28.csv",
+    "uploadFixture": "docs/QA/screenshots/dms-browser-acceptance-upload.txt"
+  }
 }

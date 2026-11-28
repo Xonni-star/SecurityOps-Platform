@@ -8,6 +8,9 @@ const apiMock=vi.hoisted(()=>vi.fn());
 const permissionMock=vi.hoisted(()=>vi.fn((_code:string)=>true));
 const currentUserMock=vi.hoisted(()=>vi.fn(()=>({id:'pruefer-id',email:'pruefer@example.invalid',role:'admin',permissions:[]} as {id?:string;email:string;role:string;permissions:string[]})));
 vi.mock('../src/lib/api',()=>({
+  ApiError:class ApiError extends Error{
+    constructor(message:string,public status:number,public fields:Record<string,string>={}){super(message);}
+  },
   api:(path:string,options?:RequestInit)=>apiMock(path,options),
   hasPermission:(code:string)=>permissionMock(code),
   storedUser:()=>currentUserMock(),
@@ -15,13 +18,15 @@ vi.mock('../src/lib/api',()=>({
 }));
 
 import {Dms} from '../src/pages/Dms';
+import {ApiError} from '../src/lib/api';
 
 const documentId='00000000-0000-4000-8000-0000000000b1';
 const versionId='00000000-0000-4000-8000-0000000000c1';
 const siteId='00000000-0000-4000-8000-0000000000aa';
 const row={
-  id:documentId,title:'Sicherheitskonzept 2026',description:'Beschreibung',site_id:siteId,customer_id:null,
-  employee_id:null,responsible_employee_id:null,document_number:'DMS-1',document_type:'Konzept',
+  id:documentId,title:'Sicherheitskonzept 2026',description:'Beschreibung',site_id:siteId,location_id:null,
+  customer_id:null,employee_id:null,responsible_employee_id:null,device_id:null,nfc_device_id:null,
+  customer_document_category:null,employee_document_category:null,document_number:'DMS-1',document_type:'Konzept',
   document_status:'active',approval_status:'approved',created_at:'2026-01-01T10:00:00Z',updated_at:'2026-01-02T10:00:00Z',
   valid_from:'2026-01-01',valid_until:'2027-01-01',review_on:'2027-01-01',approved_at:'2026-01-03T10:00:00Z',
   reviewed_at:'2026-01-03T10:00:00Z',approval_feedback:null,rejection_reason:null,
@@ -31,10 +36,10 @@ const row={
   computed_status:'gueltig',status_label:'Gültig',expiry_bucket:'more_than_60_days',days_until_expiry:200,
   review_state:'none',has_available_version:true,is_approved:true,is_currently_valid:true,is_reviewed:true,scan_status:'available',
 };
-const stats={total:4,approved:2,draft:1,pending_approval:1,returned:0,archived:0,expired:0,expiring_30d:1,missing_file:0,scan_pending:0,quarantined:0,review_due:1};
+const stats={total:4,approved:2,draft:1,pending_approval:1,returned:0,archived:0,expired:0,expiring_30d:1,missing_file:0,scan_pending:0,scan_error:0,quarantined:0,review_due:1,review_overdue:0,frist_today:1,frist_7d:2,frist_30d:1,frist_overdue:0,frist_not_yet_valid:0,frist_unlimited:0,frist_no_validity:0,review_pending:1,review_due_soon:1,review_none:2,responsibility_missing:0};
 const queryResponse={
   rows:[row],total:1,page:1,pages:1,page_size:25,stats,
-  filter_options:{sites:[{id:siteId,name:'Objekt Nord'}],customers:[],employees:[],responsible_employees:[],types:['Konzept'],document_numbers:['DMS-1']},
+  filter_options:{sites:[{id:siteId,name:'Objekt Nord'}],customers:[],employees:[{id:'employee-1',name:'Prüferin'}],responsible_employees:[{id:'employee-1',name:'Prüferin'}],locations:[],devices:[],nfc_devices:[],employee_categories:[],customer_categories:[],types:['Konzept'],document_numbers:['DMS-1']},
 };
 const approval={id:documentId,title:row.title,document_number:'DMS-1',document_type:'Konzept',created_by:'autor-id',created_by_email:'autor@example.invalid',site_name:'Objekt Nord',customer_name:null,created_at:row.created_at,submitted_at:row.created_at,current_version:row.current_version,scan_status:'available'};
 
@@ -43,8 +48,13 @@ function defaultApi(path:string,_options?:RequestInit){
   if(path.startsWith('/dms/overview'))return Promise.resolve({approvals:[approval],stats,activities:[{id:'a1',event_type:'dms.document.approved',entity_type:'dms_document',entity_id:documentId,details:{},created_at:row.created_at,actor_email:'autor@example.invalid'}]});
   if(path.endsWith('/history'))return Promise.resolve([]);
   if(path.includes('/return-for-revision')||path.includes('/approve')||path.includes('/request-review'))return Promise.resolve({...row,approval_status:'pending_approval'});
+  if(path===`/sites/${siteId}/object-context`)return Promise.resolve({locations:[{id:'location-1',name:'Empfang'}]});
   if(path.startsWith('/sites'))return Promise.resolve([{id:siteId,name:'Objekt Nord'}]);
-  if(path.startsWith('/customers')||path.startsWith('/employees'))return Promise.resolve([]);
+  if(path===`/devices/locations/${siteId}`)return Promise.resolve([{id:'location-1',name:'Empfang'}]);
+  if(path.startsWith('/devices/inventory'))return Promise.resolve({rows:[{id:'device-1',name:'Toranlage'}]});
+  if(path.startsWith('/nfc-devices/filter-options'))return Promise.resolve({devices:[{id:'nfc-1',identifier:'NFC-1',site_id:siteId}]});
+  if(path.startsWith('/customers'))return Promise.resolve([]);
+  if(path.startsWith('/employees'))return Promise.resolve([{id:'employee-1',name:'Prüferin'}]);
   return Promise.resolve(row);
 }
 
@@ -58,7 +68,7 @@ beforeEach(()=>{
   currentUserMock.mockReturnValue({id:'pruefer-id',email:'pruefer@example.invalid',role:'admin',permissions:[]});
   apiMock.mockImplementation(defaultApi);
 });
-afterEach(()=>vi.restoreAllMocks());
+afterEach(()=>{vi.restoreAllMocks();vi.unstubAllGlobals();});
 
 describe('Dokumentenmanagement-Oberfläche',()=>{
   it('zeigt echte Kennzahlen und serverseitig gelieferte Dokumente',async()=>{
@@ -206,5 +216,101 @@ describe('Dokumentenmanagement-Oberfläche',()=>{
     resolveStale?.(staleResponse);
     await waitFor(()=>expect(screen.queryByText('Altes Dokument')).toBeNull());
     expect(screen.getByText('Neues Dokument')).toBeTruthy();
+  });
+
+  it('bearbeitet die vollständige Akte mit abhängigen Zuordnungen',async()=>{
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.click(within(screen.getByRole('table',{name:'Gefilterte Dokumente'})).getByRole('button',{name:'Details'}));
+    const dialog=await screen.findByRole('dialog',{name:row.title});
+    expect(within(dialog).getAllByText('Stammdaten').length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText('Zuordnungen').length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText('Gültigkeit und Prüfpflichten').length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText('Freigabe').length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText('Dateiinformationen').length).toBeGreaterThan(0);
+    await userEvent.selectOptions(within(dialog).getByLabelText('Objektbereich'),'location-1');
+    await userEvent.selectOptions(within(dialog).getByLabelText('Verantwortlicher'),'employee-1');
+    await userEvent.selectOptions(within(dialog).getByLabelText('NFC-Gerät'),'nfc-1');
+    fireEvent.change(within(dialog).getByLabelText('Titel'),{target:{value:'Sicherheitskonzept überarbeitet'}});
+    fireEvent.change(within(dialog).getByLabelText('Gültig bis'),{target:{value:'2028-01-01'}});
+    fireEvent.click(within(dialog).getByRole('button',{name:'Änderungen speichern'}));
+    await waitFor(()=>{
+      const call=apiMock.mock.calls.find(([path,options])=>String(path)===`/dms/documents/${documentId}`&&String((options as RequestInit)?.method)==='PATCH');
+      expect(call).toBeTruthy();
+      const body=JSON.parse(String((call?.[1] as RequestInit).body));
+      expect(body).toMatchObject({
+        title:'Sicherheitskonzept überarbeitet',site_id:siteId,location_id:'location-1',
+        responsible_employee_id:'employee-1',nfc_device_id:'nfc-1',valid_until:'2028-01-01',
+      });
+    });
+    expect(apiMock.mock.calls.some(([path])=>String(path)===`/sites/${siteId}/object-context`)).toBe(true);
+    expect(apiMock.mock.calls.some(([path])=>String(path).startsWith('/devices/inventory'))).toBe(true);
+  });
+
+  it('zeigt serverseitige Feldfehler direkt an den Eingabefeldern',async()=>{
+    apiMock.mockImplementation((path:string,options?:RequestInit)=>{
+      if(String(path)===`/dms/documents/${documentId}`&&String((options as RequestInit)?.method)==='PATCH'){
+        return Promise.reject(new ApiError('Ungültige Metadaten',400,{valid_until:'Gültig bis darf nicht vor gültig ab liegen'}));
+      }
+      return defaultApi(path,options);
+    });
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.click(within(screen.getByRole('table',{name:'Gefilterte Dokumente'})).getByRole('button',{name:'Details'}));
+    const dialog=await screen.findByRole('dialog',{name:row.title});
+    fireEvent.change(within(dialog).getByLabelText('Gültig bis'),{target:{value:'2020-01-01'}});
+    fireEvent.click(within(dialog).getByRole('button',{name:'Änderungen speichern'}));
+    expect(await within(dialog).findByText('Gültig bis darf nicht vor gültig ab liegen')).toBeTruthy();
+  });
+
+  it('lädt eine neue Fassung und weist auf den Entzug der Freigabe hin',async()=>{
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.click(within(screen.getByRole('table',{name:'Gefilterte Dokumente'})).getByRole('button',{name:'Details'}));
+    const dialog=await screen.findByRole('dialog',{name:row.title});
+    expect(within(dialog).getByText(/Eine neue Fassung entzieht die aktuelle Freigabe sofort/)).toBeTruthy();
+    const file=new File(['neu'],'neue-fassung.pdf',{type:'application/pdf'});
+    vi.stubGlobal('FileReader',class{
+      result='data:application/pdf;base64,YQ==';
+      onload:((event:unknown)=>void)|null=null;
+      onerror:((event:unknown)=>void)|null=null;
+      onabort:((event:unknown)=>void)|null=null;
+      onprogress:((event:unknown)=>void)|null=null;
+      readAsDataURL(){this.onload?.({} as unknown);}
+      abort(){this.onabort?.({} as unknown);}
+    });
+    const input=within(dialog).getByLabelText('Datei');
+    await userEvent.upload(input,file);
+    expect((input as HTMLInputElement).files?.[0]?.name).toBe('neue-fassung.pdf');
+    const submit=within(dialog).getByRole('button',{name:'Fassung hochladen'}) as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+    fireEvent.submit(submit.closest('form')!);
+    await waitFor(()=>expect(apiMock.mock.calls.some(([path])=>String(path)===`/dms/documents/${documentId}/versions`)).toBe(true));
+  });
+
+  it('stellt Fristen-KPIs als klickbare Filter und Exporte als echte Downloads bereit',async()=>{
+    const fetchMock=vi.fn(async(_url:string,_init?:RequestInit)=>({ok:true,blob:async()=>new Blob(['a,b'],{type:'text/csv'})} as unknown as Response));
+    vi.stubGlobal('fetch',fetchMock);
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.click(screen.getByRole('button',{name:'Nach Heute fällig filtern'}));
+    await waitFor(()=>{
+      const url=apiMock.mock.calls.map(([path])=>String(path)).find(path=>path.startsWith('/dms/documents/query?deadline=today'));
+      expect(url).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button',{name:'CSV exportieren'}));
+    await waitFor(()=>expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/dms/documents/export?'));
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('format=csv');
+    vi.unstubAllGlobals();
+  });
+
+  it('zeigt Lade- und Fehlerzustände ohne funktionslose Meldungen',async()=>{
+    apiMock.mockImplementation((path:string,options?:RequestInit)=>{
+      if(path.startsWith('/dms/documents/query'))return Promise.resolve(null);
+      return defaultApi(path,options);
+    });
+    renderDms();
+    expect(await screen.findByText('Die Dokumentliste konnte nicht geladen werden.')).toBeTruthy();
+    expect(screen.getByRole('button',{name:'Erneut laden'})).toBeTruthy();
   });
 });

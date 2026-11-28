@@ -32,6 +32,17 @@ describe('reporting services',()=>{
     expect(csv).not.toContain('\nZeile');
   });
 
+  it('neutralisiert Formelzeichen am Anfang von CSV-Zellen',()=>{
+    const csv=reportCsv([{
+      id:'2',label:'=SUM(1+1)',status:'+cmd|/c calc',occurred_at:'2026-11-01T10:00:00Z',
+      site_id:null,customer_id:null,employee_id:null,site_name:'@SUM(A1)',customer_name:null,employee_name:null,
+      details:{},metric:null,metric_label:null,
+    }]);
+    expect(csv).toContain('"\'=SUM(1+1)"');
+    expect(csv).toContain('"\'+cmd|/c calc"');
+    expect(csv).toContain('"\'@SUM(A1)"');
+  });
+
   it('escapes PDF text and emits a valid xref offset',()=>{
     const buffer=pdfReportLines(['Bericht (Prüfung) \\ Sonderfall','Zweite Zeile']);
     const pdf=buffer.toString('utf8');

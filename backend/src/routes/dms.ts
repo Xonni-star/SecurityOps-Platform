@@ -11,6 +11,10 @@ import {runIdempotentMutation,setIdempotentMutationResponse} from '../services/o
 import {env} from '../config/env.js';
 import {canDownloadDmsVersion,nextDmsVersion,retentionDue,scanLifecycle,validateDmsUpload} from '../services/dms-domain.js';
 import {classifyDocument,documentStatusCounts} from '../services/dms-document-status.js';
+import {approvalRelevantChanges,dmsMetadataFieldErrors,validateDmsMetadataTarget} from '../services/dms-metadata.js';
+import {reportCsv,reportHeaders,type ReportingRow} from '../services/reporting-domain.js';
+import {pdfReportLines} from '../services/pdf.js';
+import {xlsxWorkbook} from '../services/xlsx.js';
 
 const uuid=z.string().uuid();
 const allowedTypes=new Set(env.DMS_ALLOWED_CONTENT_TYPES.split(',').map(value=>value.trim()).filter(Boolean));
@@ -91,15 +95,19 @@ const dmsScanStatuses=['quarantined','scanning','available','rejected','deleted'
 const dmsValidityFilters=['valid','expiring','expired','not_yet_valid','undefined'] as const;
 const dmsSortFields=['created_at','updated_at','title','document_number','valid_until','review_on'] as const;
 const dmsReviewFilters=['due','overdue','due_soon','pending','none'] as const;
+const dmsDeadlineFilters=['today','within_7d','within_30d','overdue','not_yet_valid','unlimited','no_validity','review_pending'] as const;
 const booleanParam=z.enum(['true','false']).transform(value=>value==='true');
 const dmsListQuery=z.object({
   q:z.string().trim().max(200).optional(),
   document_id:uuid.optional(),
-  site_id:uuid.optional(),customer_id:uuid.optional(),employee_id:uuid.optional(),
+  site_id:uuid.optional(),location_id:uuid.optional(),customer_id:uuid.optional(),employee_id:uuid.optional(),
   responsible_employee_id:uuid.optional(),device_id:uuid.optional(),nfc_device_id:uuid.optional(),
+  employee_document_category:z.enum(['contract','qualification','training','instruction','personal','other']).optional(),
+  customer_document_category:z.enum(['contract','service','insurance','security_plan','correspondence','other']).optional(),
   document_type:z.string().trim().max(160).optional(),document_number:z.string().trim().max(100).optional(),
   approval_status:z.enum(dmsApprovalStatuses).optional(),scan_status:z.enum(dmsScanStatuses).optional(),
   validity:z.enum(dmsValidityFilters).optional(),review_status:z.enum(dmsReviewFilters).optional(),
+  deadline:z.enum(dmsDeadlineFilters).optional(),
   created_from:z.string().date().optional(),created_to:z.string().date().optional(),
   expiry_from:z.string().date().optional(),expiry_to:z.string().date().optional(),
   sort:z.enum(dmsSortFields).optional(),order:z.enum(['asc','desc']).optional(),
@@ -140,6 +148,22 @@ function matchesReview(row:Record<string,unknown>,review:(typeof dmsReviewFilter
   }
 }
 
+/** Fristenkategorien sind exakt definiert und decken sich mit den Kennzahlen. */
+function matchesDeadline(row:Record<string,unknown>,deadline:(typeof dmsDeadlineFilters)[number]):boolean{
+  const days=typeof row.days_until_expiry==='number'?row.days_until_expiry:null;
+  switch(deadline){
+    case 'today':return days===0;
+    case 'within_7d':return days!==null&&days>=0&&days<=7;
+    case 'within_30d':return days!==null&&days>=8&&days<=30;
+    case 'overdue':return days!==null&&days<0;
+    case 'not_yet_valid':return row.computed_status==='noch_nicht_gueltig';
+    case 'unlimited':return row.valid_from!=null&&row.valid_until==null;
+    case 'no_validity':return row.valid_from==null&&row.valid_until==null;
+    case 'review_pending':return row.review_state==='pending';
+    default:return true;
+  }
+}
+
 /** Einzige, autorisierte Dokumentabfrage für Liste, Kennzahlen und Freigaben.
  *  `base` enthält den vollständigen autorisierten Bestand und ist damit die
  *  Grundlage für Kennzahlen, Filteroptionen und offene Freigaben. `filtered`
@@ -165,8 +189,9 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
   const param=(value:unknown)=>{values.push(value);return `$${values.length}`;};
   if(filters.document_id)where.push(`d.id=${param(filters.document_id)}`);
   for(const [key,column] of [
-    ['site_id','site_id'],['customer_id','customer_id'],['employee_id','employee_id'],
+    ['site_id','site_id'],['location_id','location_id'],['customer_id','customer_id'],['employee_id','employee_id'],
     ['responsible_employee_id','responsible_employee_id'],['device_id','device_id'],['nfc_device_id','nfc_device_id'],
+    ['employee_document_category','employee_document_category'],['customer_document_category','customer_document_category'],
   ] as const){
     const value=filters[key];
     if(value)where.push(`d.${column}=${param(value)}`);
@@ -192,7 +217,12 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
       OR COALESCE((SELECT s.name FROM sites s WHERE s.tenant_id=d.tenant_id AND s.id=d.site_id),'') ILIKE ${p}
       OR COALESCE((SELECT c.name FROM customers c WHERE c.tenant_id=d.tenant_id AND c.id=d.customer_id),'') ILIKE ${p}
       OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.employee_id),'') ILIKE ${p}
-      OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id),'') ILIKE ${p})`);
+      OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id),'') ILIKE ${p}
+      OR COALESCE((SELECT l.name FROM object_locations l WHERE l.tenant_id=d.tenant_id AND l.id=d.location_id),'') ILIKE ${p}
+      OR COALESCE((SELECT dev.name FROM devices dev WHERE dev.tenant_id=d.tenant_id AND dev.id=d.device_id),'') ILIKE ${p}
+      OR COALESCE((SELECT n.identifier FROM nfc_devices n WHERE n.tenant_id=d.tenant_id AND n.id=d.nfc_device_id),'') ILIKE ${p}
+      OR COALESCE(d.employee_document_category,'') ILIKE ${p}
+      OR COALESCE(d.customer_document_category,'') ILIKE ${p})`);
   }
 
   const sortColumn={
@@ -231,7 +261,8 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
   const base=await select(baseWhere,baseValues);
   const selected=await select(where,values);
   const reviewed=filters.review_status?selected.filter(row=>matchesReview(row,filters.review_status!)):selected;
-  const filtered=filters.validity?reviewed.filter(row=>matchesValidity(row,filters.validity!)):reviewed;
+  const byValidity=filters.validity?reviewed.filter(row=>matchesValidity(row,filters.validity!)):reviewed;
+  const filtered=filters.deadline?byValidity.filter(row=>matchesDeadline(row,filters.deadline!)):byValidity;
   const page=filters.page??1;
   const pageSize=filters.page_size??25;
   return {rows:filtered,filtered,base,total:filtered.length,page,page_size:pageSize,pages:Math.max(1,Math.ceil(filtered.length/pageSize)),filters};
@@ -261,6 +292,13 @@ function dmsStats(rows:Array<Record<string,unknown>>){
     frist_7d:rows.filter(row=>{const d=days(row);return d!==null&&d>=0&&d<=7;}).length,
     frist_30d:rows.filter(row=>{const d=days(row);return d!==null&&d>=8&&d<=30;}).length,
     frist_overdue:rows.filter(row=>{const d=days(row);return d!==null&&d<0;}).length,
+    frist_not_yet_valid:rows.filter(row=>row.computed_status==='noch_nicht_gueltig').length,
+    frist_unlimited:rows.filter(row=>row.valid_from!=null&&row.valid_until==null).length,
+    frist_no_validity:rows.filter(row=>row.valid_from==null&&row.valid_until==null).length,
+    review_pending:by('review_state','pending'),
+    review_due_soon:by('review_state','due_soon'),
+    review_none:by('review_state','none'),
+    responsibility_missing:rows.filter(row=>row.responsible_employee_id==null).length,
   };
 }
 
@@ -277,6 +315,9 @@ function dmsFilterOptions(rows:Array<Record<string,unknown>>){
   return {
     sites:named('site_id','site_name'),customers:named('customer_id','customer_name'),
     employees:named('employee_id','employee_name'),responsible_employees:named('responsible_employee_id','responsible_employee_name'),
+    locations:named('location_id','location_name'),devices:named('device_id','device_name'),
+    nfc_devices:named('nfc_device_id','nfc_device_name'),
+    employee_categories:unique('employee_document_category'),customer_categories:unique('customer_document_category'),
     types:unique('document_type'),document_numbers:unique('document_number'),
   };
 }
@@ -320,6 +361,77 @@ dmsRouter.get('/dms/documents/query',requirePermission('dms:read',{allowedScopes
 
 /** Direkter, autorisierter Abruf einer Dokumentenakte – unabhängig von
  *  Pagination und aktiven Suchfiltern der Übersicht. */
+dmsRouter.get('/dms/documents/export',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
+  try{
+    const {format,...query}=req.query as Record<string,unknown>;
+    const parsedFormat=z.enum(['csv','pdf','xlsx']).safeParse(format);
+    if(!parsedFormat.success)throw Object.assign(new Error('Ungültiges Exportformat'),{status:400,expose:true});
+    const result=await loadDmsDocuments(req,query);
+    const exportLimit=5000;
+    const rows:ReportingRow[]=result.filtered.slice(0,exportLimit).map(row=>{
+      const version=(row.current_version??null) as Record<string,unknown>|null;
+      return {
+        id:String(row.id),
+        label:`${row.title}${row.document_number?` (${row.document_number})`:''}`,
+        status:`${String(row.status_label??'')} · ${String(row.approval_status??'')}`.trim(),
+        occurred_at:String(row.created_at),site_id:(row.site_id as string|null)??null,
+        customer_id:(row.customer_id as string|null)??null,employee_id:(row.employee_id as string|null)??null,
+        site_name:(row.site_name as string|null)??null,customer_name:(row.customer_name as string|null)??null,
+        employee_name:(row.employee_name as string|null)??null,
+        details:{
+          Dokumentart:row.document_type??'—',Dokumentnummer:row.document_number??'—',
+          Pruefstatus:row.review_state??'—',Scanstatus:row.scan_status??'—',
+          Freigabe:row.approval_status??'—',Datei:version?.original_filename??'—',
+          'SHA-256':version?.sha256??'—',GueltigBis:row.valid_until??'—',
+          AufbewahrungBis:version?.retention_until??'—',Beschreibung:row.description??'—',
+        },
+        metric:typeof row.days_until_expiry==='number'?row.days_until_expiry:null,
+        metric_label:'Tage bis Ablauf',
+      };
+    });
+    const createdAt=new Intl.DateTimeFormat('de-DE',{timeZone:'Europe/Berlin',dateStyle:'short',timeStyle:'short'}).format(new Date());
+    const filterText=Object.entries(result.filters).filter(([,value])=>value!==undefined&&value!=='').map(([key,value])=>`${key}=${value}`).join(' | ')||'keine';
+    const title=`DMS-Bericht · Dokumentenbestand · ${createdAt} (Europe/Berlin)`;
+    const truncated=result.total>rows.length;
+    res.setHeader('cache-control','no-store');
+    res.setHeader('x-report-row-count',String(rows.length));
+    res.setHeader('x-report-total',String(result.total));
+    res.setHeader('x-report-truncated',String(truncated));
+    res.setHeader('content-disposition',`attachment; filename="dms-bericht-${new Date().toISOString().slice(0,10)}.${parsedFormat.data}"`);
+    let body:Buffer|string;
+    if(parsedFormat.data==='csv'){
+      const csv=reportCsv(rows);
+      body=`\uFEFF${title}\r\nAktive Filter: ${filterText}\r\n${csv.slice(1)}`;
+      res.setHeader('content-type','text/csv; charset=utf-8');
+    }else if(parsedFormat.data==='xlsx'){
+      const table=[reportHeaders(rows),...rows.map(row=>[
+        row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',row.customer_name??row.customer_id??'',
+        row.employee_name??row.employee_id??'',row.metric??'',row.metric_label??'',JSON.stringify(row.details),
+      ])];
+      body=xlsxWorkbook([[title],[`Aktive Filter: ${filterText}`],[`Datensätze: ${rows.length}${truncated?' (gekürzt)':''}`],[],...table]);
+      res.setHeader('content-type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    }else{
+      const previewLimit=25;
+      body=pdfReportLines([
+        title,`Aktive Filter: ${filterText}`,`Datensätze: ${rows.length} von ${result.total}${truncated?' (gekürzt)':''}`,'',
+        ...rows.slice(0,previewLimit).flatMap((row,index)=>[
+          `${index+1}. ${row.label} — ${row.status}`,
+          `   Objekt: ${row.site_name??'—'} | Kunde: ${row.customer_name??'—'} | Mitarbeiter: ${row.employee_name??'—'}`,
+          `   Prüfung: ${String(row.details.Pruefstatus)} | Ablauf in: ${row.metric??'—'} Tagen | Datei: ${String(row.details.Datei)}`,
+        ]),
+        ...(rows.length>previewLimit?[`Hinweis: PDF enthält die ersten ${previewLimit} Datensätze. Vollständige Daten stehen im CSV-/XLSX-Export.`]:[]),
+      ]);
+      res.setHeader('content-type','application/pdf');
+    }
+    await recordAudit(req.user!.tenantId,req.user!.id,'dms.report.exported','dms_document',rows[0]?.id??null,
+      {
+        format:parsedFormat.data,count:rows.length,total:result.total,truncated,filters:result.filters,
+        document_id:rows[0]?.id??null,document_ids:rows.map(row=>row.id),
+      });
+    res.send(body);
+  }catch(error){next(error);}
+});
+
 dmsRouter.get('/dms/documents/:documentId',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
     const documentId=uuid.parse(String(req.params.documentId));
@@ -407,12 +519,23 @@ dmsRouter.post('/dms/documents',requirePermission('dms:write',{allowedScopes:['t
       if(body.site_id&&deviceSiteId&&deviceSiteId!==body.site_id)throw Object.assign(new Error('Objekt des Dokuments entspricht nicht dem NFC-Gerät'),{status:400});
       documentSiteId=deviceSiteId??documentSiteId;
     }
+    const validationError=validateDmsMetadataTarget({
+      title:body.title,description:body.description,document_number:body.document_number,document_type:body.document_type,
+      site_id:documentSiteId,customer_id:body.customer_id??null,customer_document_category:body.customer_document_category??null,
+      employee_id:body.employee_id??null,employee_document_category:body.employee_document_category??null,
+      responsible_employee_id:body.responsible_employee_id??null,location_id:body.location_id??null,
+      device_id:body.device_id??null,nfc_device_id:body.nfc_device_id??null,
+      valid_from:body.valid_from??null,valid_until:body.valid_until??null,review_on:body.review_on??null,
+    });
+    if(validationError)throw Object.assign(new Error(validationError),{status:400,expose:true});
     siteAccess(req,documentSiteId,'dms:write');
     if(body.customer_id){
       if(!customerDocumentPermission(req,'customer_documents:write'))throw Object.assign(new Error('Unzureichende Berechtigungen für Kundendokumente'),{status:403});
       const customer=(await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.customer_id])).rows[0];
       if(!customer)throw Object.assign(new Error('Kunde nicht gefunden'),{status:404});
-      if(documentSiteId&&!((await query('SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND site_id=$3',[req.user!.tenantId,body.customer_id,documentSiteId])).rows[0]))throw Object.assign(new Error('Objekt des Dokuments muss zum Kunden gehören'),{status:400});
+      if(documentSiteId&&!((await query(`SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND site_id=$3
+        AND relationship_status='active' AND (starts_on IS NULL OR starts_on<=CURRENT_DATE)
+        AND (ends_on IS NULL OR ends_on>=CURRENT_DATE)`,[req.user!.tenantId,body.customer_id,documentSiteId])).rows[0]))throw Object.assign(new Error('Objekt des Dokuments muss zum aktiven Kunden gehören'),{status:400});
     }
     if(body.employee_id){
       const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.employee_id])).rows[0];
@@ -499,70 +622,101 @@ dmsRouter.patch('/dms/documents/:documentId',requireCsrf,requirePermission('dms:
       valid_from:z.string().date().nullable().optional(),
       valid_until:z.string().date().nullable().optional(),
       review_on:z.string().date().nullable().optional(),
-    }).strict().refine(value=>Object.keys(value).length>0)
-      .refine(value=>!value.valid_from||!value.valid_until||value.valid_until>=value.valid_from)
-      .refine(value=>!(value.customer_id&&value.employee_id)).parse(req.body);
-    const document=(await query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,documentId])).rows[0];
-    if(!document)return res.status(404).json({error:'Dokument nicht gefunden'});
-    if(document.document_status!=='active')return res.status(409).json({error:'Gelöschte Dokumente können nicht bearbeitet werden'});
-    const nextCustomerId='customer_id' in body?body.customer_id:document.customer_id;
-    const nextEmployeeId='employee_id' in body?body.employee_id:document.employee_id;
-    if(nextCustomerId&&nextEmployeeId)return res.status(400).json({error:'Kunden- und Mitarbeiterzuordnung schließen sich aus'});
-    const nextSiteId='site_id' in body?body.site_id:document.site_id;
-    siteAccess(req,nextSiteId??null,'dms:write');
-    if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
-    if(nextCustomerId&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
-    if(body.responsible_employee_id){
-      const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.responsible_employee_id])).rows[0];
-      if(!employee)return res.status(400).json({error:'Verantwortlicher Mitarbeiter nicht gefunden'});
-    }
-    if(body.site_id){
-      const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.site_id])).rows[0];
-      if(!site)return res.status(400).json({error:'Objekt nicht gefunden'});
-    }
-    if(body.customer_id){
-      const customer=(await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.customer_id])).rows[0];
-      if(!customer)return res.status(400).json({error:'Kunde nicht gefunden'});
-      if(nextSiteId&&!((await query('SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND site_id=$3',[req.user!.tenantId,body.customer_id,nextSiteId])).rows[0]))return res.status(400).json({error:'Objekt des Dokuments muss zum Kunden gehören'});
-      const category='customer_document_category' in body?body.customer_document_category:document.customer_document_category;
-      if(!category)return res.status(400).json({error:'Für ein Kundendokument ist eine Kategorie erforderlich'});
-    }
-    if(body.employee_id){
-      const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.employee_id])).rows[0];
-      if(!employee)return res.status(400).json({error:'Mitarbeiter nicht gefunden'});
-      const category='employee_document_category' in body?body.employee_document_category:document.employee_document_category;
-      if(!category)return res.status(400).json({error:'Für eine Personalunterlage ist eine Kategorie erforderlich'});
-    }
-    if(body.location_id){
-      const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[req.user!.tenantId,nextSiteId,body.location_id])).rows[0];
-      if(!location)return res.status(400).json({error:'Objektbereich nicht gefunden'});
-    }
-    if(body.device_id){
-      const device=(await query('SELECT id,site_id FROM devices WHERE tenant_id=$1 AND id=$2 AND device_kind=\'operational\'',[req.user!.tenantId,body.device_id])).rows[0];
-      if(!device)return res.status(400).json({error:'Gerät nicht gefunden'});
-      if(nextSiteId&&device.site_id!==nextSiteId)return res.status(400).json({error:'Gerät gehört zu einem anderen Objekt'});
-    }
-    if(body.nfc_device_id){
-      const device=(await query(`SELECT n.id,n.site_id,cp.site_id control_point_site_id FROM nfc_devices n
-        LEFT JOIN control_points cp ON cp.tenant_id=n.tenant_id AND cp.id=n.control_point_id
-        WHERE n.tenant_id=$1 AND n.id=$2`,[req.user!.tenantId,body.nfc_device_id])).rows[0];
-      if(!device)return res.status(400).json({error:'NFC-Gerät nicht gefunden'});
-      const deviceSiteId=(device.site_id??device.control_point_site_id??null) as string|null;
-      if(nextSiteId&&deviceSiteId&&deviceSiteId!==nextSiteId)return res.status(400).json({error:'NFC-Gerät gehört zu einem anderen Objekt'});
-    }
-    const columns:Record<string,string>={title:'title',description:'description',document_number:'document_number',document_type:'document_type',site_id:'site_id',customer_id:'customer_id',employee_id:'employee_id',employee_document_category:'employee_document_category',customer_document_category:'customer_document_category',responsible_employee_id:'responsible_employee_id',location_id:'location_id',device_id:'device_id',nfc_device_id:'nfc_device_id',valid_from:'valid_from',valid_until:'valid_until',review_on:'review_on'};
-    const entries=Object.entries(body);
-    const assignments=entries.map(([key],index)=>`${columns[key]}=$${index+3}`).join(',');
-    const row=(await query(
-      `UPDATE dms_documents SET ${assignments},updated_at=now()
-       WHERE tenant_id=$1 AND id=$2 RETURNING *`,
-      [req.user!.tenantId,documentId,...entries.map(([,value])=>value)],
-    )).rows[0];
-    await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.updated','dms_document',documentId,{changed_fields:Object.keys(body),nfc_device_id:body.nfc_device_id??document.nfc_device_id??null});
-    res.json(row);
+    }).strict().refine(value=>Object.keys(value).length>0).parse(req.body);
+    const day=(value:unknown):string|null=>value instanceof Date?value.toISOString().slice(0,10):typeof value==='string'?value.slice(0,10):null;
+    const reject=(message:string,status=400,fields?:Record<string,string>):never=>{
+      throw Object.assign(new Error(message),{status,expose:true,...(fields?{fields}:{})});
+    };
+    const updated=await withTransaction(async tx=>{
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${req.user!.tenantId}:${documentId}`]);
+      const found=(await tx.query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
+      if(!found)reject('Dokument nicht gefunden',404);
+      const document=found as Record<string,unknown>;
+      if(document.document_status!=='active')reject('Gelöschte Dokumente können nicht bearbeitet werden',409);
+      const value=<T,>(key:string,_fallback:T):T=>key in body?(body as Record<string,unknown>)[key] as T:document[key] as T;
+      const target={
+        title:value<string>('title',document.title as string),description:value<string|null>('description',null),
+        document_number:value<string|null>('document_number',null),document_type:value<string|null>('document_type',null),
+        site_id:value<string|null>('site_id',null),customer_id:value<string|null>('customer_id',null),
+        customer_document_category:value<string|null>('customer_document_category',null),
+        employee_id:value<string|null>('employee_id',null),employee_document_category:value<string|null>('employee_document_category',null),
+        responsible_employee_id:value<string|null>('responsible_employee_id',null),location_id:value<string|null>('location_id',null),
+        device_id:value<string|null>('device_id',null),nfc_device_id:value<string|null>('nfc_device_id',null),
+        valid_from:'valid_from' in body?day(body.valid_from):day(document.valid_from),
+        valid_until:'valid_until' in body?day(body.valid_until):day(document.valid_until),
+        review_on:'review_on' in body?day(body.review_on):day(document.review_on),
+      };
+      const invalid=validateDmsMetadataTarget(target);
+      if(invalid)reject(invalid,400,dmsMetadataFieldErrors(target));
+      // Alte und neue Objektzuordnung müssen autorisiert sein: ein
+      // site-scoped Benutzer darf ein fremdes Dokument nicht in sein Objekt
+      // umhängen.
+      siteAccess(req,(document.site_id as string|null)??null,'dms:write');
+      siteAccess(req,target.site_id??null,'dms:write');
+      if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))reject('Unzureichende Berechtigungen für Kundendokumente',403,{customer_id:'Für Kundendokumente ist die Berechtigung erforderlich'});
+      if(target.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))reject('Unzureichende Berechtigungen für Kundendokumente',403,{customer_id:'Für Kundendokumente ist die Berechtigung erforderlich'});
+      if(target.site_id&&'site_id' in body){
+        if(!(await tx.query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,target.site_id])).rows[0])reject('Objekt nicht gefunden',400,{site_id:'Das ausgewählte Objekt ist nicht verfügbar'});
+      }
+      if(target.customer_id){
+        if(!(await tx.query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,target.customer_id])).rows[0])reject('Kunde nicht gefunden',400,{customer_id:'Der ausgewählte Kunde ist nicht verfügbar'});
+        if(target.site_id&&!(await tx.query(`SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND site_id=$3
+          AND relationship_status='active' AND (starts_on IS NULL OR starts_on<=CURRENT_DATE)
+          AND (ends_on IS NULL OR ends_on>=CURRENT_DATE)`,[req.user!.tenantId,target.customer_id,target.site_id])).rows[0])reject('Objekt des Dokuments muss zum Kunden gehören',400,{site_id:'Das Objekt ist dem Kunden nicht zugeordnet',customer_id:'Der Kunde ist dem Objekt nicht zugeordnet'});
+      }
+      if(target.employee_id){
+        if(!(await tx.query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,target.employee_id])).rows[0])reject('Mitarbeiter nicht gefunden',400,{employee_id:'Der ausgewählte Mitarbeiter ist nicht verfügbar'});
+      }
+      if(target.responsible_employee_id){
+        if(!(await tx.query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,target.responsible_employee_id])).rows[0])reject('Verantwortlicher Mitarbeiter nicht gefunden',400,{responsible_employee_id:'Der ausgewählte Verantwortliche ist nicht verfügbar'});
+      }
+      if(target.location_id){
+        if(!target.site_id)reject('Für den Objektbereich ist ein Objekt erforderlich');
+        if(!(await tx.query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[req.user!.tenantId,target.site_id,target.location_id])).rows[0])reject('Objektbereich nicht gefunden',400,{location_id:'Der Objektbereich gehört nicht zum ausgewählten Objekt'});
+      }
+      if(target.device_id){
+        const device=(await tx.query('SELECT id,site_id FROM devices WHERE tenant_id=$1 AND id=$2 AND device_kind=\'operational\'',[req.user!.tenantId,target.device_id])).rows[0] as {site_id:string|null}|undefined;
+        if(!device)reject('Gerät nicht gefunden',400,{device_id:'Das ausgewählte Gerät ist nicht verfügbar'});
+        const foundDevice=device as {site_id:string|null};
+        if(target.site_id&&foundDevice.site_id!==target.site_id)reject('Gerät gehört zu einem anderen Objekt',400,{device_id:'Das Gerät gehört zu einem anderen Objekt'});
+      }
+      if(target.nfc_device_id){
+        const device=(await tx.query(`SELECT n.id,n.site_id,cp.site_id control_point_site_id FROM nfc_devices n
+          LEFT JOIN control_points cp ON cp.tenant_id=n.tenant_id AND cp.id=n.control_point_id
+          WHERE n.tenant_id=$1 AND n.id=$2 AND n.archived_at IS NULL AND n.status='active'`,[req.user!.tenantId,target.nfc_device_id])).rows[0] as {site_id:string|null;control_point_site_id:string|null}|undefined;
+        if(!device)reject('NFC-Gerät nicht gefunden oder nicht aktiv',400,{nfc_device_id:'Das NFC-Gerät ist nicht aktiv oder nicht verfügbar'});
+        const foundNfc=device as {site_id:string|null;control_point_site_id:string|null};
+        const deviceSiteId=foundNfc.site_id??foundNfc.control_point_site_id??null;
+        if(target.site_id&&deviceSiteId&&deviceSiteId!==target.site_id)reject('NFC-Gerät gehört zu einem anderen Objekt',400,{nfc_device_id:'Das NFC-Gerät gehört zu einem anderen Objekt'});
+      }
+      const columns:Record<string,string>={title:'title',description:'description',document_number:'document_number',document_type:'document_type',site_id:'site_id',customer_id:'customer_id',employee_id:'employee_id',employee_document_category:'employee_document_category',customer_document_category:'customer_document_category',responsible_employee_id:'responsible_employee_id',location_id:'location_id',device_id:'device_id',nfc_device_id:'nfc_device_id',valid_from:'valid_from',valid_until:'valid_until',review_on:'review_on'};
+      const entries=Object.entries(body);
+      const changedEntries=entries.filter(([key,entry])=>document[key]!==entry);
+      const assignments=entries.map(([key],index)=>`${columns[key]}=$${index+3}`).join(',');
+      const relevant=approvalRelevantChanges(Object.fromEntries(changedEntries));
+      const resetApproval=relevant.length>0&&document.approval_status==='approved';
+      // Jede fachlich relevante Metadatenänderung entzieht die Freigabe
+      // transaktional. Sonst bliebe eine freigegebene Fassung mit geänderten
+      // Gültigkeits-, Zuordnungs- oder Identitätsdatendownloadbar.
+      const resetSql=resetApproval?",approval_status='pending_approval',approved_by=NULL,approved_at=NULL,approved_version_id=NULL,reviewed_at=NULL,approval_feedback=NULL,rejection_reason=NULL":'';
+      const row=(await tx.query(
+        `UPDATE dms_documents SET ${assignments},updated_at=now()${resetSql}
+         WHERE tenant_id=$1 AND id=$2 AND document_status='active' RETURNING *`,
+        [req.user!.tenantId,documentId,...entries.map(([,entry])=>entry)],
+      )).rows[0] as Record<string,unknown>;
+      const changes=Object.fromEntries(changedEntries.map(([key,entry])=>[key,{before:document[key]??null,after:entry??null}]));
+      await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.updated','dms_document',documentId,
+        {changed_fields:changedEntries.map(([key])=>key),changes,approval_reset:resetApproval},tx);
+      if(resetApproval)await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.approval_invalidated','dms_document',documentId,
+        {reason:'metadata_changed',fields:relevant,previous_status:'approved',previous_approved_version_id:document.approved_version_id??null},tx);
+      return row;
+    });
+    res.json({...updated,...classifyDocument(updated)});
   }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dokumentmetadaten'});next(error);}
 });
 
+/** DMS-Berichtsexport mit exakt denselben Filtern und Berechtigungen wie die
+ *  Dokumentenliste. Es wird keine zweite Abfrage- oder Rechte logik aufgebaut. */
 dmsRouter.post('/dms/documents/:documentId/request-review',requirePermission('dms:write',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
     const documentId=uuid.parse(String(req.params.documentId));

@@ -22,6 +22,7 @@ describe('object management OpenAPI coverage', () => {
     ['/maintenance-orders/{id}/documents/{documentId}', 'delete', true],
     ['/dms/documents', 'get', false],
     ['/dms/documents/query', 'get', false],
+    ['/dms/documents/export', 'get', false],
     ['/dms/overview', 'get', false],
     ['/dms/documents', 'post', true],
     ['/dms/documents/{documentId}', 'get', false],
@@ -62,6 +63,30 @@ describe('object management OpenAPI coverage', () => {
   it('keeps approval off the generic metadata update description', () => {
     expect(paths['/dms/documents/{documentId}'].patch.summary).toContain('dafür vorgesehenen Workflow-Endpunkte');
     expect(paths['/dms/documents'].post.summary ?? '').toBeTruthy();
+  });
+
+  it('documents every metadata patch field, forbidden approval fields and DMS export', () => {
+    type Schema = {additionalProperties?: boolean; properties?: Record<string, unknown>};
+    const patch = paths['/dms/documents/{documentId}'].patch as unknown as {
+      requestBody: {content: {'application/json': {schema: Schema}}};responses: Record<string, {description?: string}>;
+    };
+    const schema = patch.requestBody.content['application/json'].schema;
+    expect(schema.additionalProperties).toBe(false);
+    expect(Object.keys(schema.properties ?? {})).toEqual(expect.arrayContaining([
+      'title','description','document_number','document_type','site_id','location_id','customer_id','employee_id',
+      'customer_document_category','employee_document_category','responsible_employee_id','device_id',
+      'nfc_device_id','valid_from','valid_until','review_on',
+    ]));
+    expect(Object.keys(schema.properties ?? {})).not.toContain('approval_status');
+    expect(Object.keys(patch.responses)).toEqual(expect.arrayContaining(['400', '403', '409']));
+
+    const exportOperation = paths['/dms/documents/export'].get as unknown as {
+      parameters: Array<{name: string}>;responses: Record<string, {description?: string}>;
+    };
+    expect(exportOperation.parameters.map(parameter => parameter.name)).toEqual(expect.arrayContaining([
+      'format','q','site_id','location_id','customer_id','employee_id','device_id','nfc_device_id','deadline',
+    ]));
+    expect(exportOperation.responses['200']?.description).toContain('X-Report-Row-Count');
   });
 });
 

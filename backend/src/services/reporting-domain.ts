@@ -194,7 +194,7 @@ const MODULE_SQL:Record<ReportingModuleSlug,string>={
       AND (c.id=q.catalog_id OR (q.catalog_id IS NULL AND c.code=q.code))
     WHERE q.tenant_id=$1`,
   documents:`SELECT d.id::text AS id,d.title AS label,d.approval_status AS status,
-    d.site_id,NULL::uuid AS customer_id,d.responsible_employee_id AS employee_id,
+    d.site_id,d.customer_id,d.responsible_employee_id AS employee_id,
     d.created_at AS occurred_at,
     jsonb_build_object('Dokumentart',d.document_type,'Version',v.version_no,'Groesse (KiB)',round(v.size_bytes/1024.0,2)) AS details,
     round(v.size_bytes/1024.0,2) AS metric,'KiB' AS metric_label
@@ -209,7 +209,7 @@ const MODULE_SQL:Record<ReportingModuleSlug,string>={
   retention:`SELECT d.id::text AS id,d.title AS label,
     CASE WHEN d.valid_until<${berlinDay} THEN 'ueberfaellig'
       WHEN d.valid_until<=${berlinDay}+30 THEN 'bald faellig' ELSE 'aktiv' END AS status,
-    d.site_id,NULL::uuid AS customer_id,d.responsible_employee_id AS employee_id,
+    d.site_id,d.customer_id,d.responsible_employee_id AS employee_id,
     (d.valid_until::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
     jsonb_build_object('Gueltig ab',to_char(d.valid_from,'YYYY-MM-DD'),'Gueltig bis',to_char(d.valid_until,'YYYY-MM-DD')) AS details,
     (d.valid_until-${berlinDay}) AS metric,'Tage' AS metric_label
@@ -294,8 +294,13 @@ export interface ReportingRow {
  * Ein einziger SQL-Vertrag für alle 13 Module. Filter, Sortierung, Pagination
  * und Site-Scope werden ausschließlich hier angewandt.
  */
-export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:ReportingFilters,siteScope:string[]|null,limit?:number){
+export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:ReportingFilters,siteScope:string[]|null,limit?:number,customerDocumentsVisible=true){
   const inner=MODULE_SQL[slug];
+  // Die DMS-Module dürfen Kundendokumente nur zeigen, wenn das Recht
+  // customer_documents:read auf Mandantenebene present ist. Site-Scope reicht
+  // dafür nicht aus – identisch zur DMS-Routenlogik.
+  const dmsCustomerClause=(slug==='documents'||slug==='retention')&&!customerDocumentsVisible
+    ?'AND n.customer_id IS NULL':'';
   const rowLimit=limit??filters.pageSize;
   const offset=limit===undefined?(filters.page-1)*filters.pageSize:0;
   const text=`WITH normalized AS (${inner}),
@@ -310,6 +315,7 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
         OR COALESCE(n.status,'') ILIKE '%'||$7||'%'
         OR n.details::text ILIKE '%'||$7||'%')
       AND ($10::uuid[] IS NULL OR n.site_id=ANY($10::uuid[]))
+      ${dmsCustomerClause}
   )
   SELECT count(*) OVER()::integer AS total,
     f.id,f.label,f.status,f.site_id,f.customer_id,f.employee_id,f.occurred_at,
@@ -346,7 +352,11 @@ export function reportHeaders(_rows:ReportingRow[]):string[]{
 
 export function reportCsv(rows:ReportingRow[]):string{
   const header=reportHeaders(rows).join(';');
-  const cell=(value:unknown)=>`"${String(value??'').replaceAll('"','""').replaceAll('\r',' ').replaceAll('\n',' ')}"`;
+  // CSV-Injektion verhindern: Formelzeichen am Zellbeginn entschärfen.
+  const cell=(value:unknown)=>{
+    const text=String(value??'').replaceAll('"','""').replaceAll('\r',' ').replaceAll('\n',' ');
+    return `"${/^[=+\-@]/.test(text)?`'${text}`:text}"`;
+  };
   const lines=rows.map(row=>[
     row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',
     row.customer_name??row.customer_id??'',row.employee_name??row.employee_id??'',

@@ -93,6 +93,30 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   const listed=await queryDocuments(operator,{site_id:siteId,q:title});
   expect(listed.total).toBe(1);
 
+  // Zielzustandsprüfung: eine unzulässige Kombination wird mit Feldfehlern
+  // abgewiesen und bleibt ohne Wirkung auf die gespeicherte Akte.
+  const berlinDay=(date:Date)=>new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'}).format(date);
+  const today=berlinDay(new Date());
+  const reviewDate=berlinDay(new Date(Date.now()+7*86_400_000));
+  const invalidPatch=await operator.context.patch(`/api/v1/dms/documents/${documentId}`,{
+    headers:operator.headers,data:{valid_from:'2030-01-01',valid_until:'2029-01-01'},
+  });
+  const invalidBody=JSON.parse(await invalidPatch.text()) as Row;
+  expect(invalidPatch.status()).toBe(400);
+  expect(invalidBody.fields.valid_until).toBeTruthy();
+  const validPatch=await operator.context.patch(`/api/v1/dms/documents/${documentId}`,{
+    headers:operator.headers,data:{description:'Vollständig geprüfte E2E-Akte',valid_from:today,valid_until:today,review_on:reviewDate},
+  });
+  await expectStatus(validPatch,200,'Vollständige Metadaten speichern');
+  const patchedBody=await readJson(validPatch,'Gespeicherte Metadaten');
+  expect(patchedBody.description).toBe('Vollständig geprüfte E2E-Akte');
+  expect(berlinDay(new Date(String(patchedBody.valid_until)))).toBe(today);
+
+  const todayList=await queryDocuments(operator,{site_id:siteId,q:title,deadline:'today'});
+  expect(todayList.total).toBe(1);
+  expect(todayList.rows[0].id).toBe(documentId);
+  expect(todayList.stats.frist_today).toBeGreaterThan(0);
+
   await send(operator,'/api/v1/dms/documents',{...replayBody,title:`${title} verändert`},409);
 
   const beforeApproval=await operator.context.get(
@@ -116,12 +140,8 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   expect(directBody.versions[0].original_filename).toBe('dms-e2e.txt');
 
   // P0-Regression: die Kennzahl „Prüfung fällig“ filtert tatsächlich, und die
-  // Kennzahlen bleiben unabhängig von der aktuellen Tabellenauswahl.
-  const reviewDate=new Date(Date.now()+7*86_400_000).toISOString().slice(0,10);
-  const patched=await admin.context.patch(`/api/v1/dms/documents/${documentId}`,{
-    headers:admin.headers,data:{review_on:reviewDate},
-  });
-  await expectStatus(patched,200,'Prüfdatum setzen');
+  // Kennzahlen bleiben unabhängig von der aktuellen Tabellenauswahl. Das
+  // Prüfdatum wurde vor der Freigabe gesetzt, damit die Freigabe erhalten bleibt.
   const all=await queryDocuments(operator,{site_id:siteId,q:title});
   const due=await queryDocuments(operator,{site_id:siteId,q:title,review_status:'due_soon'});
   expect(due.total).toBeGreaterThan(0);
@@ -134,6 +154,15 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   );
   await expectStatus(download,200,'Viewer-Download nach Freigabe');
   expect(await download.text()).toBe(cleanContent);
+
+  // Exporte nutzen exakt die aktiven Filter und werden revisionssicher auditiert.
+  for(const format of ['csv','xlsx','pdf']){
+    const params=new URLSearchParams({format,site_id:String(siteId),q:title});
+    const exported=await operator.context.get(`/api/v1/dms/documents/export?${params.toString()}`,{headers:operator.headers});
+    expect(exported.status(),`Export ${format}`).toBe(200);
+    expect(Number(exported.headers()['x-report-row-count'])).toBeGreaterThanOrEqual(1);
+    expect(Buffer.from(await exported.body()).byteLength).toBeGreaterThan(0);
+  }
 
   const version=await post(operator,`/api/v1/dms/documents/${documentId}/versions`,{
     content_base64:base64,content_type:'text/plain',file_name:'dms-e2e-v2.txt',client_mutation_id:randomUUID(),
@@ -172,7 +201,7 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   const eventTypes=events.map((row:Row)=>String(row.event_type));
   for(const event of [
     'dms.document.uploaded','dms.document.approved','dms.document.approval_invalidated',
-    'dms.document.archived','dms.document.restored',
+    'dms.document.archived','dms.document.restored','dms.report.exported',
   ])expect(eventTypes).toContain(event);
 
   const deleted=await admin.context.delete(`/api/v1/dms/documents/${documentId}`,{
@@ -214,6 +243,33 @@ test('DMS-Oberfläche zeigt Kennzahlen, Filter und Freigaben ohne Browserfehler'
     await expect(page.getByLabel('Freigabestatus')).toHaveValue('');
     await page.getByRole('button',{name:'Nach Gesamt filtern'}).click();
     await expect(page.getByLabel('Prüfstatus')).toHaveValue('');
+
+    // Die Akte ist in Fachsektionen gegliedert und vollständig bearbeitbar.
+    await page.getByRole('table',{name:'Gefilterte Dokumente'}).getByRole('button',{name:uiTitle}).click();
+    const dialog=page.getByRole('dialog');
+    await expect(dialog.getByText('Stammdaten').first()).toBeVisible();
+    await expect(dialog.getByText('Zuordnungen').first()).toBeVisible();
+    await expect(dialog.getByText('Dateiinformationen')).toBeVisible();
+    await dialog.locator('input[type="date"]').nth(0).fill('2030-01-01');
+    await dialog.locator('input[type="date"]').nth(1).fill('2029-01-01');
+    await dialog.getByRole('button',{name:'Änderungen speichern'}).click();
+    await expect(dialog.getByRole('alert').first()).toContainText('Gültig bis');
+    // Die absichtlich ungültige Prüfung erzeugt genau einen erwarteten HTTP-400-
+    // Konsoleneintrag. Alle weiteren Browserfehler bleiben fehlerhaft.
+    const expectedValidationError='Failed to load resource: the server responded with a status of 400 (Bad Request)';
+    const expectedIndex=errors.indexOf(expectedValidationError);
+    if(expectedIndex>=0)errors.splice(expectedIndex,1);
+    await dialog.locator('input[type="date"]').nth(0).fill('');
+    await dialog.locator('input[type="date"]').nth(1).fill('');
+    await dialog.locator('input').first().fill(`${uiTitle} bearbeitet`);
+    await dialog.getByRole('button',{name:'Änderungen speichern'}).click();
+    await expect(dialog.getByLabel('Titel')).toHaveValue(`${uiTitle} bearbeitet`);
+    await dialog.getByRole('button',{name:'Dialog schließen'}).click();
+
+    const downloadPromise=page.waitForEvent('download');
+    await page.getByRole('button',{name:'CSV exportieren'}).click();
+    const downloadFile=await downloadPromise;
+    expect(downloadFile.suggestedFilename()).toContain('dms-bericht');
     expect(errors,`Browserfehler auf der DMS-Seite: ${errors.join(' | ')}`).toEqual([]);
   }finally{
     if(uiDocumentId&&admin){
