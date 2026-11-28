@@ -140,6 +140,7 @@ Die Analyse ergab folgende reproduzierbare Defizite:
 | E2E isoliert (`customer-reports.spec.ts`, `reporting-center.spec.ts`, `dms.spec.ts`) | **5 Tests bestanden** |
 | Migration `072` lokal angewendet | bestanden |
 | Echte Browserabnahme `/dms` inklusive Konsole und Netzwerk | bestanden |
+| GitHub-Checks an PR [#73] | **10/10 erfolgreich** |
 
 Neue bzw. erweiterte Testdateien:
 
@@ -217,4 +218,5 @@ aktualisiert.
 Die Änderungen liegen auf `feature/dms-master-professionalization` (Commit
 `1ee5ece`) und wurden als Review-PR
 [#73 – Vollständige DMS-Professionalisierung: Metadaten, Fristen, Exporte und Akten](https://github.com/Xonni-star/SecurityOps-Platform/pull/73)
-eingereicht. Ein Merge in `master` erfolgt nicht durch die ausführende Instanz.
+eingereicht. Zum Abschluss waren dort **10 von 10 Checks erfolgreich**. Ein
+Merge in `master` erfolgt nicht durch die ausführende Instanz.
