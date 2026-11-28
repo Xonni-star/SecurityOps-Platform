@@ -214,6 +214,7 @@ aktualisiert.
 
 ## 9. Review-Übergabe
 
-Die Änderungen liegen auf `feature/dms-master-professionalization` und werden
-nach dem Push als Review-PR eingereicht. Ein Merge in `master` erfolgt nicht
-durch die ausführende Instanz.
+Die Änderungen liegen auf `feature/dms-master-professionalization` (Commit
+`1ee5ece`) und wurden als Review-PR
+[#73 – Vollständige DMS-Professionalisierung: Metadaten, Fristen, Exporte und Akten](https://github.com/Xonni-star/SecurityOps-Platform/pull/73)
+eingereicht. Ein Merge in `master` erfolgt nicht durch die ausführende Instanz.
