@@ -110,6 +110,34 @@ describe('DMS upload security and provider failures',()=>{
     expect(audit?.[1]?.[2]).toBe('dms.document.uploaded');
   });
 
+  it('does not commit the idempotency receipt when the upload audit fails',async()=>{
+    const previous=queryMock.getMockImplementation() as (...args:unknown[])=>Promise<unknown>;
+    queryMock.mockImplementation(async(...args:unknown[])=>{
+      const sql=String(args[0]);
+      const values=args[1] as unknown[]|undefined;
+      if(sql.includes('INSERT INTO audit_events')&&values?.[2]==='dms.document.uploaded')throw new Error('audit store unavailable');
+      return previous(...args);
+    });
+    const response=await postUpload(uploadBody());
+    expect(response.status).toBe(500);
+    expect(storage.delete).toHaveBeenCalledTimes(1);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE sync_receipts'))).toBe(false);
+  });
+
+  it('does not commit the version receipt when the version audit fails',async()=>{
+    const previous=queryMock.getMockImplementation() as (...args:unknown[])=>Promise<unknown>;
+    queryMock.mockImplementation(async(...args:unknown[])=>{
+      const sql=String(args[0]);
+      const values=args[1] as unknown[]|undefined;
+      if(sql.includes('INSERT INTO audit_events')&&values?.[2]==='dms.version.uploaded')throw new Error('audit store unavailable');
+      return previous(...args);
+    });
+    const response=await postVersion(versionBody());
+    expect(response.status).toBe(500);
+    expect(storage.delete).toHaveBeenCalledTimes(1);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE sync_receipts'))).toBe(false);
+  });
+
   it('rejects the upload safely when ClamAV is unreachable',async()=>{
     scanner.scan.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:3310'));
     const response=await postUpload(uploadBody());

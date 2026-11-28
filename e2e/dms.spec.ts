@@ -517,6 +517,13 @@ test.describe('DMS-Ausbaustufe 2 – echte API-Abläufe',()=>{
   test('06 Zuweisung: verantwortliche und betroffene Mitarbeitende',async()=>{
     const {id}=await stage2Upload({title:`E2E DMS2 Zuweisung ${stage2RunId}`});
     const employeeId=fixture.employeeId;
+    // Die isolierte Akte liegt auf einem eigens angelegten Objekt; der Fixture-
+    // Mitarbeiter muss dort real zugeordnet sein, damit die serverseitige
+    // Zuordnungsprüfung greift (wie in der Zielumgebung).
+    await stage2Json(operator,'POST',`/api/v1/employees/${employeeId}/object-assignments`,{
+      site_id:String(siteId),assignment_type:'operational',starts_on:berlinDate(0),primary_assignment:false,
+      reason:`E2E DMS2 Zuweisung ${stage2RunId}`,
+    },201,'Mitarbeiter am Isolationsobjekt zugeordnet');
     const task=await stage2Json(operator,'POST','/api/v1/dms/tasks',{
       title:`Zuordnung prüfen ${stage2RunId}`,document_id:id,source_type:'quality',
       assigned_employee_id:employeeId,affected_employee_ids:[employeeId],

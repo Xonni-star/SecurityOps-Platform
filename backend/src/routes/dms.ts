@@ -1,19 +1,21 @@
 import {Router,Request,Response,NextFunction} from 'express';
+import rateLimit from 'express-rate-limit';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
+import type {PoolClient} from 'pg';
 import {query,withTransaction} from '../db/pool.js';
 import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {logger} from '../middleware/errors.js';
 import {recordAudit} from '../services/audit.js';
 import {BlobStorageAdapter,MalwareScannerAdapter,configuredDmsBackupContract,createDmsAdapters,sha256} from '../services/dms-providers.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
-import {runIdempotentMutation,setIdempotentMutationResponse} from '../services/offline-sync.js';
+import {runIdempotentMutation} from '../services/offline-sync.js';
 import {env} from '../config/env.js';
 import {canDownloadDmsVersion,nextDmsVersion,retentionDue,scanLifecycle,validateDmsUpload} from '../services/dms-domain.js';
 import {classifyDocument,documentStatusCounts} from '../services/dms-document-status.js';
 import {classifyDmsQuality,dmsQualityLabels,dmsQualityStatuses,dmsEscalationStatuses} from '../services/dms-stage2.js';
 import {approvalRelevantChanges,dmsMetadataFieldErrors,validateDmsMetadataTarget} from '../services/dms-metadata.js';
-import {reportCsv,reportHeaders,type ReportingRow} from '../services/reporting-domain.js';
+import {csvCell,reportCsv,reportHeaders,type ReportingRow} from '../services/reporting-domain.js';
 import {pdfReportLines} from '../services/pdf.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
 
@@ -55,13 +57,58 @@ function decodeContent(value:unknown){
   if(!content.length)throw Object.assign(new Error('Dokumentinhalt darf nicht leer sein'),{status:400});
   return content;
 }
-function safeFilename(title:string,versionNo:number,contentType:string){
-  const extensions:Record<string,string>={
-    'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp','text/plain':'txt',
-  };
-  const extension=extensions[contentType]??'bin';
-  return `${title.replace(/[^a-zA-Z0-9._-]+/g,'_').slice(0,120)||'dokument'}-v${versionNo}.${extension}`;
+const dmsDownloadExtensions:Record<string,string>={
+  'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp','text/plain':'txt',
+  'application/json':'json','application/zip':'zip','video/mp4':'mp4',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'xlsx',
+};
+function asciiFilenamePart(value:string|null|undefined){
+  // Pfadanteile und Umlaute werden entfernt, damit der Header-Wert stabil und
+  // für den Frontend-Parser eindeutig bleibt.
+  return String(value??'').replace(/\\/g,'/').split('/').pop()??'';
 }
+/** Einzige Quelle für Content-Disposition-Namen: Originaldateiname vor Titel,
+ *  `-vN` unmittelbar vor der Endung, MIME-Ergänzung nur wenn keine Endung
+ *  vorhanden ist. Die Funktion ist exportiert, damit andere DMS-Stränge den
+ *  genau gleichen Namen erzeugen. */
+export function dmsDownloadFilename(originalFilename:string|null|undefined,title:string|null|undefined,versionNo:number,contentType:string|null|undefined){
+  const mime=String(contentType??'').trim().toLowerCase().split(';')[0];
+  const fallbackExtension=dmsDownloadExtensions[mime]??'bin';
+  const source=asciiFilenamePart(originalFilename)||asciiFilenamePart(title)||'dokument';
+  const normalized=source.replace(/ä/g,'ae').replace(/ö/g,'oe').replace(/ü/g,'ue')
+    .replace(/Ä/g,'Ae').replace(/Ö/g,'Oe').replace(/Ü/g,'Ue').replace(/ß/g,'ss')
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^a-zA-Z0-9._-]+/g,'_').replace(/^\.+/,'').replace(/_+/g,'_').replace(/[._-]+$/,'').slice(0,120)||'dokument';
+  const match=normalized.match(/\.([a-zA-Z0-9]{1,10})$/);
+  const base=match?normalized.slice(0,-match[0].length):normalized;
+  const extension=match?match[1].toLowerCase():fallbackExtension;
+  const version=Number.isSafeInteger(versionNo)&&versionNo>0?versionNo:1;
+  return `${base||'dokument'}-v${version}.${extension}`;
+}
+
+function dmsConfiguredRateLimit(value:string|undefined,fallback:number){
+  const parsed=Number(value);
+  if(!Number.isSafeInteger(parsed)||parsed<=0)return fallback;
+  // Eine DMS-spezifische Grenze darf niemals über die globale API-Grenze
+  // hinausgehen; die globale Grenze selbst bleibt unverändert.
+  return Math.min(parsed,Math.max(1,env.API_RATE_LIMIT_MAX));
+}
+export const dmsRateLimitConfig={
+  windowMs:60_000,
+  mutation: dmsConfiguredRateLimit(process.env.DMS_MUTATION_RATE_LIMIT_MAX,60),
+  export: dmsConfiguredRateLimit(process.env.DMS_EXPORT_RATE_LIMIT_MAX,30),
+};
+const dmsRateLimitKey=(req:Request)=>`${req.user?.tenantId??'anonymous'}:${req.user?.id??req.ip??'unknown'}`;
+const dmsMutationRateLimit=rateLimit({
+  windowMs:dmsRateLimitConfig.windowMs,limit:dmsRateLimitConfig.mutation,
+  standardHeaders:true,legacyHeaders:false,keyGenerator:dmsRateLimitKey,
+  message:{error:'Zu viele DMS-Änderungen. Bitte kurz warten.'},
+});
+const dmsExportRateLimit=rateLimit({
+  windowMs:dmsRateLimitConfig.windowMs,limit:dmsRateLimitConfig.export,
+  standardHeaders:true,legacyHeaders:false,keyGenerator:dmsRateLimitKey,
+  message:{error:'Zu viele DMS-Exporte. Bitte kurz warten.'},
+});
 
 // Download und Preview teilen sich exakt dieselben Zugriffs-, Freigabe- und
 // Integritätsprüfungen. Ein Preview darf niemals eine ungeprüfte oder
@@ -90,6 +137,18 @@ async function loadDmsVersionForRead(req:Request,res:Response,documentId:string,
   return {row,blob};
 }
 function dmsVersionIds(req:Request){return z.object({documentId:uuid,versionId:uuid}).safeParse(req.params);}
+
+/** Klassifizierbare Fassungen direkt aus derselben UPDATE-Abgabe laden, damit
+ *  Antworten nach Statuswechsel nicht fälschlich `has_available_version=false`
+ *  melden. Die Unterabfrage ist Bestandteil des RETURNING und damit atomar. */
+function dmsVersionsReturningSql(){
+  return `(SELECT COALESCE(json_agg(json_build_object(
+    'id',v.id,'version_no',v.version_no,'lifecycle_state',v.lifecycle_state,
+    'content_type',v.content_type,'original_filename',v.original_filename,
+    'sha256',v.sha256,'retention_until',v.retention_until
+  ) ORDER BY v.version_no DESC),'[]'::json) FROM dms_versions v
+    WHERE v.tenant_id=$1 AND v.document_id=$2 AND v.lifecycle_state='available') AS versions`;
+}
 
 export const dmsApprovalStatuses=['draft','pending_approval','approved','rejected','archived'] as const;
 const dmsScanStatuses=['quarantined','scanning','available','rejected','deleted','missing'] as const;
@@ -205,21 +264,23 @@ async function loadDmsAggregates(conditions:string[],bindings:unknown[],loadBase
   const directConditions=conditions.join(' AND ').replace(/\ba\./g,'d.');
   const row=(await query(`WITH authorized AS (
       SELECT * FROM dms_documents a WHERE ${conditions.join(' AND ')}
-    ), latest AS (
-      SELECT DISTINCT ON (v.document_id) v.document_id,v.lifecycle_state
-      FROM dms_versions v WHERE v.tenant_id=$1 ORDER BY v.document_id,v.version_no DESC
-    ), counted AS (
-      SELECT a.*,l.lifecycle_state latest_state,
+    ), counted AS MATERIALIZED (
+      -- Die neuste Fassung wird pro Dokument über den Fassungsindex gelesen.
+      -- Ein JOIN gegen eine DISTINCT-ON-Menge wurde bei reltuples=-1 als
+      -- Nested Loop mit 50.000 Wiederholungen der inneren Menge geplant.
+      SELECT a.*,(SELECT v.lifecycle_state FROM dms_versions v
+        WHERE v.tenant_id=a.tenant_id AND v.document_id=a.id
+        ORDER BY v.version_no DESC LIMIT 1) latest_state,
         (a.valid_until-${dmsTodaySql}) days_until,
         CASE
           WHEN a.approval_status='pending_approval' THEN 'pending'
-          WHEN a.review_on IS NOT NULL AND (a.reviewed_at IS NULL OR a.reviewed_at<a.review_on)
+          WHEN a.review_on IS NOT NULL AND (a.reviewed_at IS NULL OR (a.reviewed_at AT TIME ZONE 'Europe/Berlin')::date<a.review_on)
             AND a.review_on<${dmsTodaySql} THEN 'overdue'
-          WHEN a.review_on IS NOT NULL AND (a.reviewed_at IS NULL OR a.reviewed_at<a.review_on)
+          WHEN a.review_on IS NOT NULL AND (a.reviewed_at IS NULL OR (a.reviewed_at AT TIME ZONE 'Europe/Berlin')::date<a.review_on)
             AND a.review_on<=${dmsTodaySql}+30 THEN 'due_soon'
           ELSE 'none'
         END computed_review
-      FROM authorized a LEFT JOIN latest l ON l.document_id=a.id
+      FROM authorized a
     )
     SELECT json_build_object(
       'total',count(*)::integer,
@@ -251,34 +312,52 @@ async function loadDmsAggregates(conditions:string[],bindings:unknown[],loadBase
       'responsibility_missing',count(*) FILTER (WHERE a.responsible_employee_id IS NULL)::integer
     ) stats,
     json_build_object(
+      -- Erst die autorisierten Dokumente auf ihre Fremdschlüssel reduzieren,
+      -- dann die Stammdaten joinen. Ein direkter Join oder ein korreliertes
+      -- EXISTS würde bei reltuples=-1 einen Nested Loop über 50.000 Dokumente
+      -- pro Stammdatensatz erzeugen (rund 190 s im Kaltstart-Test).
       'sites',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT s.id,s.name FROM dms_documents d
-        JOIN sites s ON s.tenant_id=d.tenant_id AND s.id=d.site_id
-        WHERE ${directConditions} AND s.name IS NOT NULL ORDER BY s.name LIMIT 200) x),'[]'::jsonb),
+        SELECT s.id,s.name FROM (
+          SELECT DISTINCT d.site_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.site_id IS NOT NULL
+        ) ids JOIN sites s ON s.tenant_id=$1 AND s.id=ids.id
+        WHERE s.name IS NOT NULL ORDER BY s.name LIMIT 200) x),'[]'::jsonb),
       'customers',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT c.id,c.name FROM dms_documents d
-        JOIN customers c ON c.tenant_id=d.tenant_id AND c.id=d.customer_id
-        WHERE ${directConditions} AND c.name IS NOT NULL ORDER BY c.name LIMIT 200) x),'[]'::jsonb),
+        SELECT c.id,c.name FROM (
+          SELECT DISTINCT d.customer_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.customer_id IS NOT NULL
+        ) ids JOIN customers c ON c.tenant_id=$1 AND c.id=ids.id
+        WHERE c.name IS NOT NULL ORDER BY c.name LIMIT 200) x),'[]'::jsonb),
       'employees',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT e.id,e.name FROM dms_documents d
-        JOIN employees e ON e.tenant_id=d.tenant_id AND e.id=d.employee_id
-        WHERE ${directConditions} AND e.name IS NOT NULL ORDER BY e.name LIMIT 200) x),'[]'::jsonb),
+        SELECT e.id,e.name FROM (
+          SELECT DISTINCT d.employee_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.employee_id IS NOT NULL
+        ) ids JOIN employees e ON e.tenant_id=$1 AND e.id=ids.id
+        WHERE e.name IS NOT NULL ORDER BY e.name LIMIT 200) x),'[]'::jsonb),
       'responsible_employees',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT e.id,e.name FROM dms_documents d
-        JOIN employees e ON e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id
-        WHERE ${directConditions} AND e.name IS NOT NULL ORDER BY e.name LIMIT 200) x),'[]'::jsonb),
+        SELECT e.id,e.name FROM (
+          SELECT DISTINCT d.responsible_employee_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.responsible_employee_id IS NOT NULL
+        ) ids JOIN employees e ON e.tenant_id=$1 AND e.id=ids.id
+        WHERE e.name IS NOT NULL ORDER BY e.name LIMIT 200) x),'[]'::jsonb),
       'locations',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT l.id,l.name FROM dms_documents d
-        JOIN object_locations l ON l.tenant_id=d.tenant_id AND l.id=d.location_id
-        WHERE ${directConditions} AND l.name IS NOT NULL ORDER BY l.name LIMIT 200) x),'[]'::jsonb),
+        SELECT l.id,l.name FROM (
+          SELECT DISTINCT d.location_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.location_id IS NOT NULL
+        ) ids JOIN object_locations l ON l.tenant_id=$1 AND l.id=ids.id
+        WHERE l.name IS NOT NULL ORDER BY l.name LIMIT 200) x),'[]'::jsonb),
       'devices',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT dev.id,dev.name FROM dms_documents d
-        JOIN devices dev ON dev.tenant_id=d.tenant_id AND dev.id=d.device_id
-        WHERE ${directConditions} AND dev.name IS NOT NULL ORDER BY dev.name LIMIT 200) x),'[]'::jsonb),
+        SELECT dev.id,dev.name FROM (
+          SELECT DISTINCT d.device_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.device_id IS NOT NULL
+        ) ids JOIN devices dev ON dev.tenant_id=$1 AND dev.id=ids.id
+        WHERE dev.name IS NOT NULL ORDER BY dev.name LIMIT 200) x),'[]'::jsonb),
       'nfc_devices',COALESCE((SELECT jsonb_agg(json_build_object('id',x.id,'name',x.name)::jsonb) FROM (
-        SELECT DISTINCT n.id,n.identifier AS name FROM dms_documents d
-        JOIN nfc_devices n ON n.tenant_id=d.tenant_id AND n.id=d.nfc_device_id
-        WHERE ${directConditions} AND n.identifier IS NOT NULL ORDER BY n.identifier LIMIT 200) x),'[]'::jsonb),
+        SELECT n.id,n.identifier AS name FROM (
+          SELECT DISTINCT d.nfc_device_id AS id FROM dms_documents d
+          WHERE ${directConditions} AND d.nfc_device_id IS NOT NULL
+        ) ids JOIN nfc_devices n ON n.tenant_id=$1 AND n.id=ids.id
+        WHERE n.identifier IS NOT NULL ORDER BY n.identifier LIMIT 200) x),'[]'::jsonb),
       'employee_categories',COALESCE((SELECT json_agg(x.employee_document_category) FROM (
         SELECT DISTINCT d.employee_document_category FROM dms_documents d
         WHERE ${directConditions} AND d.employee_document_category IS NOT NULL
@@ -348,8 +427,10 @@ export async function loadDmsDocuments(req:Request,rawQuery:unknown,options:DmsL
     if(filters.scan_status==='missing')where.push('NOT EXISTS (SELECT 1 FROM dms_versions sv WHERE sv.tenant_id=d.tenant_id AND sv.document_id=d.id)');
     else where.push(`(SELECT sv.lifecycle_state FROM dms_versions sv WHERE sv.tenant_id=d.tenant_id AND sv.document_id=d.id ORDER BY sv.version_no DESC LIMIT 1)=${param(filters.scan_status)}`);
   }
-  if(filters.created_from)where.push(`d.created_at>=${param(`${filters.created_from}T00:00:00+02:00`)}`);
-  if(filters.created_to)where.push(`d.created_at<${param(`${filters.created_to}T23:59:59.999+02:00`)}`);
+  // Kalendertage sind Berliner Tage: die feste +02:00-Verschiebung würde im
+  // Winter boundaries um eine Stunde verrücken und Sommer/Winter vermischen.
+  if(filters.created_from)where.push(`(d.created_at AT TIME ZONE 'Europe/Berlin')::date >= ${param(filters.created_from)}::date`);
+  if(filters.created_to)where.push(`(d.created_at AT TIME ZONE 'Europe/Berlin')::date < ${param(filters.created_to)}::date + 1`);
   if(filters.expiry_from)where.push(`d.valid_until>=${param(filters.expiry_from)}`);
   if(filters.expiry_to)where.push(`d.valid_until<=${param(filters.expiry_to)}`);
   if(filters.validity){
@@ -362,13 +443,15 @@ export async function loadDmsDocuments(req:Request,rawQuery:unknown,options:DmsL
     }
   }
   if(filters.review_status){
-    const outstanding='(d.reviewed_at IS NULL OR d.reviewed_at<d.review_on)';
+    const outstanding=`(d.reviewed_at IS NULL OR (d.reviewed_at AT TIME ZONE 'Europe/Berlin')::date < d.review_on)`;
     switch(filters.review_status){
-      case 'due':where.push(`(d.approval_status='pending_approval' OR (d.review_on IS NOT NULL AND ${outstanding} AND d.review_on<=${dmsTodaySql}+30))`);break;
+      // "due" means overdue or due_soon (see matchesReview). Pending approvals
+      // are a separate status and must not inflate the count or leave empty pages.
+      case 'due':where.push(`(d.review_on IS NOT NULL AND ${outstanding} AND d.review_on<=${dmsTodaySql}+30)`);break;
       case 'overdue':where.push(`(d.review_on<${dmsTodaySql} AND ${outstanding})`);break;
       case 'due_soon':where.push(`(d.review_on>=${dmsTodaySql} AND d.review_on<=${dmsTodaySql}+30 AND ${outstanding})`);break;
       case 'pending':where.push("d.approval_status='pending_approval'");break;
-      case 'none':where.push(`(d.approval_status<>'pending_approval' AND (d.review_on IS NULL OR d.reviewed_at>=d.review_on))`);break;
+      case 'none':where.push(`(d.approval_status<>'pending_approval' AND (d.review_on IS NULL OR (d.reviewed_at AT TIME ZONE 'Europe/Berlin')::date >= d.review_on))`);break;
     }
   }
   if(filters.deadline){
@@ -377,12 +460,12 @@ export async function loadDmsDocuments(req:Request,rawQuery:unknown,options:DmsL
       case 'within_7d':where.push(`d.valid_until>=${dmsTodaySql} AND d.valid_until<=${dmsTodaySql}+7`);break;
       case 'within_30d':where.push(`d.valid_until>=${dmsTodaySql}+8 AND d.valid_until<=${dmsTodaySql}+30`);break;
       case 'within_60d':where.push(`d.valid_until>=${dmsTodaySql} AND d.valid_until<=${dmsTodaySql}+60`);break;
-      case 'overdue':where.push(`(d.review_on<${dmsTodaySql} AND (d.reviewed_at IS NULL OR d.reviewed_at<d.review_on))`);break;
+      case 'overdue':where.push(`(d.review_on<${dmsTodaySql} AND (d.reviewed_at IS NULL OR (d.reviewed_at AT TIME ZONE 'Europe/Berlin')::date < d.review_on))`);break;
       case 'expired':where.push(`d.valid_until<${dmsTodaySql}`);break;
       case 'not_yet_valid':where.push(`d.valid_from>${dmsTodaySql}`);break;
       case 'unlimited':where.push('d.valid_from IS NOT NULL AND d.valid_until IS NULL');break;
       case 'no_validity':where.push('d.valid_from IS NULL AND d.valid_until IS NULL');break;
-      case 'review_pending':where.push("(d.approval_status='pending_approval' OR (d.review_on IS NOT NULL AND (d.reviewed_at IS NULL OR d.reviewed_at<d.review_on)))");break;
+      case 'review_pending':where.push(`(d.approval_status='pending_approval' OR (d.review_on IS NOT NULL AND (d.reviewed_at IS NULL OR (d.reviewed_at AT TIME ZONE 'Europe/Berlin')::date < d.review_on)))`);break;
       case 'no_responsible':where.push('d.responsible_employee_id IS NULL');break;
     }
   }
@@ -438,11 +521,18 @@ export async function loadDmsDocuments(req:Request,rawQuery:unknown,options:DmsL
   const select=async(conditions:string[],bindings:unknown[],limit?:number,offset?:number):Promise<Array<Record<string,unknown>>>=>{
     const sqlBindings=[...bindings];
     let pagination='';
+    let limitGuard='';
     if(limit!==undefined){
       const limitParam=`$${sqlBindings.length+1}`;
       const offsetParam=`$${sqlBindings.length+2}`;
       sqlBindings.push(limit,offset??0);
-      pagination=` LIMIT ${limitParam} OFFSET ${offsetParam}`;
+      // Der Export-Cap ist eine harte, geprüfte Konstante und steht deshalb
+      // literal in der SQL. Der Parameter bleibt als Guard gebunden, damit die
+      // Bindings für bestehende Aufrufer stabil bleiben.
+      const literalLimit=Number.isSafeInteger(limit)&&limit>0&&limit<=100000?String(limit):null;
+      const limitSql=literalLimit??limitParam;
+      if(literalLimit)limitGuard=`${limitParam}::integer > 0 AND `;
+      pagination=` LIMIT ${limitSql} OFFSET ${offsetParam}`;
     }
     // Fassungen werden als skalare Unterabfrage geladen. Damit bleibt eine
     // Akte genau eine Zeile und der sortierte Seitenindex kann ORDER BY ohne
@@ -451,7 +541,7 @@ export async function loadDmsDocuments(req:Request,rawQuery:unknown,options:DmsL
     // laufen dann nur für die tatsächlich gelieferten Zeilen, nicht für alle
     // übersprungenen Datensätze eines tiefen OFFSET.
     const pageCte=limit!==undefined
-      ? `WITH page AS MATERIALIZED (SELECT d.id FROM dms_documents d WHERE ${conditions.join(' AND ')} ORDER BY ${sortColumn} ${direction} NULLS LAST, d.id DESC${pagination}) `
+      ? `WITH page AS MATERIALIZED (SELECT d.id FROM dms_documents d WHERE ${limitGuard}${conditions.join(' AND ')} ORDER BY ${sortColumn} ${direction} NULLS LAST, d.id DESC${pagination}) `
       : '';
     const fromSql=limit!==undefined?'FROM page p JOIN dms_documents d ON d.id=p.id':'FROM dms_documents d';
     const whereSql=limit!==undefined?'':`WHERE ${conditions.join(' AND ')}`;
@@ -599,6 +689,12 @@ export async function dmsDocumentForAction(req:Request,documentId:string,permiss
 
 export const dmsRouter=Router();
 dmsRouter.use((req,res,next)=>/^\/dms/.test(req.path)?requireAuth(req,res,()=>['POST','PATCH','PUT','DELETE'].includes(req.method)?requireCsrf(req,res,next):next()):next());
+// Gezielte DMS-Limits liegen nach Authentifizierung/CSRF und zählen pro
+// Benutzer. Die globale API-Grenze wird davon nicht verändert.
+dmsRouter.use((req,res,next)=>{
+  if(/^\/dms/.test(req.path)&&['POST','PATCH','PUT','DELETE'].includes(req.method))return dmsMutationRateLimit(req,res,next);
+  next();
+});
 
 dmsRouter.get('/dms/documents',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
@@ -623,14 +719,16 @@ dmsRouter.get('/dms/documents/query',requirePermission('dms:read',{allowedScopes
 
 /** Direkter, autorisierter Abruf einer Dokumentenakte – unabhängig von
  *  Pagination und aktiven Suchfiltern der Übersicht. */
-dmsRouter.get('/dms/documents/export',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
+dmsRouter.get('/dms/documents/export',dmsExportRateLimit,requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
     const {format,...query}=req.query as Record<string,unknown>;
     const parsedFormat=z.enum(['csv','pdf','xlsx']).safeParse(format);
     if(!parsedFormat.success)throw Object.assign(new Error('Ungültiges Exportformat'),{status:400,expose:true});
-    const result=await loadDmsDocuments(req,query);
     const exportLimit=5000;
-    const rows:ReportingRow[]=result.filtered.slice(0,exportLimit).map(row=>{
+    // Der Cap gehört in die Abfrage: ohne Limit würden alle Treffer in den
+    // Speicher geladen und erst danach gekürzt.
+    const result=await loadDmsDocuments(req,query,{limit:exportLimit});
+    const rows:ReportingRow[]=result.filtered.map(row=>{
       const version=(row.current_version??null) as Record<string,unknown>|null;
       return {
         id:String(row.id),
@@ -663,7 +761,9 @@ dmsRouter.get('/dms/documents/export',requirePermission('dms:read',{allowedScope
     let body:Buffer|string;
     if(parsedFormat.data==='csv'){
       const csv=reportCsv(rows);
-      body=`\uFEFF${title}\r\nAktive Filter: ${filterText}\r\n${csv.slice(1)}`;
+      // Titel und Filterzeile sind ebenfalls CSV-Zellen: benutzerkontrollierte
+      // Filter dürfen weder Formeln noch Zeilenumbrüche einbringen.
+      body=`\uFEFF${csvCell(title)}\r\n${csvCell(`Aktive Filter: ${filterText}`)}\r\n${csv.slice(1)}`;
       res.setHeader('content-type','text/csv; charset=utf-8');
     }else if(parsedFormat.data==='xlsx'){
       const table=[reportHeaders(rows),...rows.map(row=>[
@@ -824,16 +924,47 @@ dmsRouter.post('/dms/documents',requirePermission('dms:write',{allowedScopes:['t
     validateDmsUpload(content,body.content_type,maxBytes,allowedTypes);
     const documentId=randomUUID();const versionId=randomUUID();const objectKey=`${req.user!.tenantId}/${documentId}/${versionId}`;
     await dmsStorage.put(objectKey,content,body.content_type);
-    type UploadReceipt={document:Record<string,unknown>;version:Record<string,unknown>;state?:'rejected'|'scan_provider_error';error?:string;signature?:string|null};
+    type UploadReceipt={document:Record<string,unknown>;version:Record<string,unknown>;state?:'rejected'|'scan_provider_error';error?:string|null;signature?:string|null};
+    type ScanOutcome={state?:'rejected'|'scan_provider_error';error?:string;signature?:string|null;reason?:string};
     const receiptInput={tenantId:req.user!.tenantId,userId:req.user!.id,mutationId:body.client_mutation_id,action:'dms.document' as const,payload:req.body};
+    // Der Scan wird vor dem Idempotenz-Commit durchgeführt. Damit können
+    // Fachdaten, Audit und Empfangsbestätigung in einer einzigen Transaktion
+    // committet oder gemeinsam zurückgerollt. Bei einem Auditfehler bleibt kein
+    // erfolgreicher Receipt mit bereits gelöschtem Blob zurück.
+    let scanOutcome:ScanOutcome={};
+    try{
+      const scan=await dmsScanner.scan(content);
+      const lifecycle=scanLifecycle(scan);
+      scanOutcome=lifecycle.state==='rejected'
+        ? {state:'rejected',error:'Dokument durch Virenscan abgelehnt',signature:scan.signature??null,reason:lifecycle.rejectionReason}
+        : {signature:scan.signature??null};
+    }catch(error){
+      const reason=scanFailureDetails(error);
+      scanOutcome={state:'scan_provider_error',error:'Virenscan-Anbieter ist nicht erreichbar. Das Dokument wurde nicht freigegeben.',reason};
+      logger.error({event:'dms.scan.provider_error',version_id:versionId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,message:reason},'DMS malware scan provider failed');
+    }
     try{
       const result=await withTransaction(client=>runIdempotentMutation<UploadReceipt>(client,receiptInput,async tx=>{
         const document=(await tx.query(`INSERT INTO dms_documents(id,tenant_id,site_id,employee_id,employee_document_category,customer_id,customer_document_category,title,description,document_number,document_type,responsible_employee_id,location_id,valid_from,valid_until,review_on,approval_status,created_by,created_session_id,device_id,nfc_device_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
           [documentId,req.user!.tenantId,documentSiteId,body.employee_id??null,body.employee_document_category??null,body.customer_id??null,body.customer_document_category??null,body.title,body.description??null,body.document_number??null,body.document_type??null,body.responsible_employee_id??null,body.location_id??null,body.valid_from??null,body.valid_until??null,body.review_on??null,'draft',req.user!.id,session(req),body.device_id??null,body.nfc_device_id??null])).rows[0];
-        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
+        await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
           VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,'quarantined',$9,$10,(SELECT device_id FROM sessions WHERE id=$10),$11) RETURNING *`,
-          [versionId,req.user!.tenantId,documentId,objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
-        return {document,version};
+          [versionId,req.user!.tenantId,documentId,objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null]);
+        let version:Record<string,unknown>;
+        if(scanOutcome.state==='scan_provider_error'){
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,'scan_provider_error'])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.provider_error','dms_version',versionId,
+            {document_id:documentId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,reason:scanOutcome.reason??null},tx);
+        }else if(scanOutcome.state==='rejected'){
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,scanOutcome.reason??'malware'])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.rejected','dms_version',versionId,
+            {document_id:documentId,signature:scanOutcome.signature??null,sha256:sha256(content)},tx);
+        }else{
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='available',scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.uploaded','dms_document',documentId,
+            {version_id:versionId,sha256:version.sha256,size_bytes:version.size_bytes,customer_id:body.customer_id??null},tx);
+        }
+        return {document,version,...(scanOutcome.state?{state:scanOutcome.state,error:scanOutcome.error??null,signature:scanOutcome.signature??null}:{})};
       }));
       if(result.replayed){
         await dmsStorage.delete(objectKey).catch(()=>undefined);
@@ -841,32 +972,12 @@ dmsRouter.post('/dms/documents',requirePermission('dms:write',{allowedScopes:['t
         if(result.response.state==='rejected')return res.status(422).json(result.response);
         return res.status(200).json(result.response);
       }
-      await query(`UPDATE dms_versions SET lifecycle_state='scanning' WHERE tenant_id=$1 AND id=$2`,[req.user!.tenantId,versionId]);
-      let scan;
-      try{scan=await dmsScanner.scan(content);}catch(error){
-        const rejected=(await query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,'scan_provider_error'])).rows[0];
-        const failed:UploadReceipt={document:result.response.document,version:rejected,state:'scan_provider_error',error:'Virenscan-Anbieter ist nicht erreichbar. Das Dokument wurde nicht freigegeben.'};
-        await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,failed)).catch(()=>undefined);
-        await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.provider_error','dms_version',versionId,
-          {document_id:documentId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,reason:scanFailureDetails(error)}).catch(()=>undefined);
-        logger.error({event:'dms.scan.provider_error',version_id:versionId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,message:scanFailureDetails(error)},'DMS malware scan provider failed');
-        throw Object.assign(new Error(failed.error),{status:502,expose:true,cause:error});
-      }
-      const lifecycle=scanLifecycle(scan);
-      if(lifecycle.state==='rejected'){
-        const rejected=(await query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,lifecycle.rejectionReason])).rows[0];
-        const failed:UploadReceipt={document:result.response.document,version:rejected,state:'rejected',error:'Dokument durch Virenscan abgelehnt',signature:scan.signature??null};
-        await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,failed)).catch(()=>undefined);
+      if(scanOutcome.state==='rejected'){
         await dmsStorage.delete(objectKey);
-        await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.rejected','dms_version',versionId,
-          {document_id:documentId,signature:scan.signature??null,sha256:sha256(content)}).catch(()=>undefined);
-        return res.status(422).json(failed);
+        return res.status(422).json(result.response);
       }
-      const available=(await query(`UPDATE dms_versions SET lifecycle_state='available',scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId])).rows[0];
-      const finalResponse:UploadReceipt={...result.response,version:available};
-      await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,finalResponse)).catch(()=>undefined);
-      await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.uploaded','dms_document',documentId,{version_id:versionId,sha256:available.sha256,size_bytes:available.size_bytes,customer_id:body.customer_id??null});
-      return res.status(201).json(finalResponse);
+      if(scanOutcome.state==='scan_provider_error')throw Object.assign(new Error(scanOutcome.error!),{status:502,expose:true});
+      return res.status(201).json(result.response);
     }catch(error){await dmsStorage.delete(objectKey).catch(()=>undefined);throw error;}
   }catch(error){next(error);}
 });
@@ -900,6 +1011,8 @@ export type DmsDocumentPatchOptions={
   auditDetails?:Record<string,unknown>;
   extraAssignments?:Array<{column:string;value:unknown}>;
   requireReason?:boolean;
+  /** Folgeschreibungen (z. B. Erinnerungsstatus) in derselben Transaktion. */
+  afterUpdate?:(tx:PoolClient,row:Record<string,unknown>,previous:Record<string,unknown>)=>Promise<void>;
 };
 
 /** Einzige Implementierung für Metadaten-, Fristen- und Eskalationsänderungen.
@@ -1000,7 +1113,7 @@ export async function updateDmsDocument(req:Request,input:unknown,options:DmsDoc
     const resetSql=resetApproval?",approval_status='pending_approval',approved_by=NULL,approved_at=NULL,approved_version_id=NULL,reviewed_at=NULL,approval_feedback=NULL,rejection_reason=NULL":'';
     const row=(await tx.query(
       `UPDATE dms_documents SET ${assignments},updated_at=now()${resetSql}
-       WHERE tenant_id=$1 AND id=$2 AND document_status='active' RETURNING *`,
+       WHERE tenant_id=$1 AND id=$2 AND document_status='active' RETURNING *, ${dmsVersionsReturningSql()}`,
       [req.user!.tenantId,documentId,...entries.map(([,entry])=>entry),...extra.map(({value})=>value)],
     )).rows[0] as Record<string,unknown>;
     const changes=Object.fromEntries(changedEntries.map(([key,entry])=>[key,{before:document[key]??null,after:entry??null}]));
@@ -1016,6 +1129,7 @@ export async function updateDmsDocument(req:Request,input:unknown,options:DmsDoc
       {changed_fields:changedEntries.map(([key])=>key),changes,approval_reset:resetApproval,...options.auditDetails},tx);
     if(resetApproval)await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.approval_invalidated','dms_document',documentId,
       {reason:'metadata_changed',fields:relevant,previous_status:'approved',previous_approved_version_id:document.approved_version_id??null},tx);
+    if(options.afterUpdate)await options.afterUpdate(tx,row,document);
     return row;
   });
   return {...updated,...classifyDocument(updated)};
@@ -1038,7 +1152,7 @@ dmsRouter.post('/dms/documents/:documentId/request-review',requirePermission('dm
     if(document.document_status!=='active'||!['draft','rejected'].includes(document.approval_status))return res.status(409).json({error:'Dokument kann nicht zur Prüfung eingereicht werden'});
     const row=(await query(`UPDATE dms_documents SET approval_status='pending_approval',reviewed_at=NULL,approval_feedback=NULL,
       submitted_at=now(),submitted_by=$3,updated_at=now()
-      WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('draft','rejected') RETURNING *`,[req.user!.tenantId,documentId,req.user!.id])).rows[0];
+      WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('draft','rejected') RETURNING *, ${dmsVersionsReturningSql()}`,[req.user!.tenantId,documentId,req.user!.id])).rows[0];
     if(!row)return res.status(409).json({error:'Dokument wurde zwischenzeitlich geändert'});
     await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.review_requested','dms_document',documentId,{previous_status:document.approval_status});
     res.json({...row,...classifyDocument(row)});
@@ -1059,10 +1173,13 @@ dmsRouter.post('/dms/documents/:documentId/approve',requirePermission('dms:write
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${req.user!.tenantId}:${documentId}`]);
       const current=(await tx.query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
       if(!current)throw Object.assign(new Error('Dokument nicht gefunden'),{status:404,expose:true});
-      // Unabhängige Prüfung: auch Systemadministratoren dürfen eigene Uploads
-      // nicht freigeben. Es gibt keine Ausnahme, die einer Rolle implizit ein
-      // Sonderrecht gibt.
-      if(current.created_by===req.user!.id)throw Object.assign(new Error('Hochladende dürfen eigene Dokumente nicht freigeben'),{status:403,expose:true});
+      // Die Rechteprüfung wird auf dem gesperten Datensatz wiederholt: eine
+      // betweenzeitliche Standortänderung darf keine Freigabe ermöglichen.
+      siteAccess(req,current.site_id??null,'dms:write');
+      // Vier-Augen-Prinzip ohne Rollenausnahme: weder Hochladende noch die
+      // Person, die zur Prüfung eingereicht hat, dürfen selbst freigeben.
+      if(current.created_by===req.user!.id||current.submitted_by===req.user!.id)
+        throw Object.assign(new Error('Prüfung: Hochladende und Einreichende dürfen eigene Dokumente nicht freigeben'),{status:403,expose:true});
       if(current.document_status!=='active'||!['draft','pending_approval','rejected'].includes(current.approval_status))throw Object.assign(new Error('Dokument befindet sich nicht in einem freigabefähigen Status'),{status:409,expose:true});
       const latest=(await tx.query(`SELECT * FROM dms_versions WHERE tenant_id=$1 AND document_id=$2 AND lifecycle_state='available' ORDER BY version_no DESC LIMIT 1`,[req.user!.tenantId,documentId])).rows[0];
       if(!latest||latest.lifecycle_state!=='available')throw Object.assign(new Error('Für die Freigabe ist keine freigegebene Dokumentversion verfügbar'),{status:409,expose:true});
@@ -1088,13 +1205,22 @@ dmsRouter.post('/dms/documents/:documentId/return-for-revision',requirePermissio
     if(!document)return res.status(404).json({error:'Dokument nicht gefunden'});
     siteAccess(req,document.site_id??null,'dms:write');
     if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
-    if(document.created_by===req.user!.id&&req.user!.isSystemAdmin!==true)return res.status(403).json({error:'Hochladende dürfen über eigene Dokumente nicht entscheiden'});
+    if(document.created_by===req.user!.id||document.submitted_by===req.user!.id)return res.status(403).json({error:'Hochladende und Einreichende dürfen nicht über eigene Dokumente entscheiden'});
     if(document.document_status!=='active'||!['pending_approval','approved'].includes(document.approval_status))return res.status(409).json({error:'Dokument kann nicht zur Überarbeitung zurückgegeben werden'});
-    const row=(await query(`UPDATE dms_documents SET approval_status='rejected',approval_feedback=$3,rejection_reason=$3,reviewed_at=now(),
-      approved_by=NULL,approved_at=NULL,approved_version_id=NULL,updated_at=now()
-      WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('pending_approval','approved') RETURNING *`,[req.user!.tenantId,documentId,body.reason])).rows[0];
-    if(!row)return res.status(409).json({error:'Dokument wurde zwischenzeitlich geändert'});
-    await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.returned_for_revision','dms_document',documentId,{previous_status:document.approval_status,reason:body.reason});
+    const row=await withTransaction(async tx=>{
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${req.user!.tenantId}:${documentId}`]);
+      const locked=(await tx.query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
+      if(!locked)throw Object.assign(new Error('Dokument nicht gefunden'),{status:404,expose:true});
+      siteAccess(req,locked.site_id??null,'dms:write');
+      if(locked.created_by===req.user!.id||locked.submitted_by===req.user!.id)
+        throw Object.assign(new Error('Hochladende und Einreichende dürfen nicht über eigene Dokumente entscheiden'),{status:403,expose:true});
+      const updated=(await tx.query(`UPDATE dms_documents SET approval_status='rejected',approval_feedback=$3,rejection_reason=$3,reviewed_at=now(),
+        approved_by=NULL,approved_at=NULL,approved_version_id=NULL,updated_at=now()
+        WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('pending_approval','approved') RETURNING *, ${dmsVersionsReturningSql()}`,[req.user!.tenantId,documentId,body.reason])).rows[0];
+      if(!updated)throw Object.assign(new Error('Dokument wurde zwischenzeitlich geändert'),{status:409,expose:true});
+      await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.returned_for_revision','dms_document',documentId,{previous_status:locked.approval_status,reason:body.reason},tx);
+      return updated as Record<string,unknown>;
+    });
     res.json({...row,...classifyDocument(row)});
   }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültiger Überarbeitungsantrag'});next(error);}
 });
@@ -1110,17 +1236,32 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
     const body=z.object({content_base64:z.string(),content_type:z.string().trim().min(1).max(160),file_name:z.string().trim().max(240).optional(),retention_until:z.string().datetime({offset:true}).nullable().optional(),client_mutation_id:uuid}).strict().parse(req.body);
     const content=decodeContent(body.content_base64);validateDmsUpload(content,body.content_type,env.DMS_MAX_BYTES,allowedTypes);
     const versionId=randomUUID();const objectKey=`${req.user!.tenantId}/${documentId}/${versionId}`;await dmsStorage.put(objectKey,content,body.content_type);
-    type VersionReceipt=Record<string,unknown>&{state?:'rejected'|'scan_provider_error';error?:string;signature?:string|null};
+    type VersionReceipt=Record<string,unknown>&{state?:'rejected'|'scan_provider_error';error?:string|null;signature?:string|null};
+    type ScanOutcome={state?:'rejected'|'scan_provider_error';error?:string;signature?:string|null;reason?:string};
     const receiptInput={tenantId:req.user!.tenantId,userId:req.user!.id,mutationId:body.client_mutation_id,action:'dms.document.version' as const,payload:req.body};
+    // Wie beim Erstupload werden Scan und Audit vor den Idempotenz-Commit
+    // gezogen; Version, Freigabeentzug, Audit und Receipt fallen gemeinsam.
+    let scanOutcome:ScanOutcome={};
+    try{
+      const scan=await dmsScanner.scan(content);
+      const lifecycle=scanLifecycle(scan);
+      scanOutcome=lifecycle.state==='rejected'
+        ? {state:'rejected',error:'Dokument durch Virenscan abgelehnt',signature:scan.signature??null,reason:lifecycle.rejectionReason}
+        : {signature:scan.signature??null};
+    }catch(error){
+      const reason=scanFailureDetails(error);
+      scanOutcome={state:'scan_provider_error',error:'Virenscan-Anbieter ist nicht erreichbar. Die neue Version wurde nicht freigegeben.',reason};
+      logger.error({event:'dms.scan.provider_error',version_id:versionId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,message:reason},'DMS malware scan provider failed');
+    }
     try{
       const result=await withTransaction(client=>runIdempotentMutation<VersionReceipt>(client,receiptInput,async tx=>{
         await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${req.user!.tenantId}:${documentId}`]);
         const locked=(await tx.query('SELECT id,document_status,approval_status FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
         if(!locked||locked.document_status!=='active')throw Object.assign(new Error('Dokument nicht verfügbar'),{status:409,expose:true});
         const current=(await tx.query<{current:number|null}>('SELECT MAX(version_no) AS current FROM dms_versions WHERE tenant_id=$1 AND document_id=$2',[req.user!.tenantId,documentId])).rows[0]?.current;
-        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
+        await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'quarantined',$10,$11,(SELECT device_id FROM sessions WHERE id=$11),$12) RETURNING *`,
-          [versionId,req.user!.tenantId,documentId,nextDmsVersion(current??undefined),objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
+          [versionId,req.user!.tenantId,documentId,nextDmsVersion(current??undefined),objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null]);
         // Neue Inhalte dürfen nicht unter dem alten Freigabestempel veröffentlicht
         // werden: die Freigabe wird mit dem Anlegen der Version in derselben
         // Transaktion entzogen und muss erneut durch den Workflow erfolgen.
@@ -1129,7 +1270,22 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
               approval_feedback=NULL,rejection_reason=NULL,approved_version_id=NULL,updated_at=now()
           WHERE tenant_id=$1 AND id=$2 AND approval_status='approved' RETURNING id`,
           [req.user!.tenantId,documentId])).rows[0];
-        return {...version,approval_invalidated:Boolean(invalidated)};
+        if(invalidated)await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.approval_invalidated','dms_document',documentId,
+          {reason:'new_version_uploaded',version_id:versionId},tx);
+        let version:Record<string,unknown>;
+        if(scanOutcome.state==='scan_provider_error'){
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,'scan_provider_error'])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.provider_error','dms_version',versionId,
+            {document_id:documentId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,reason:scanOutcome.reason??null},tx);
+        }else if(scanOutcome.state==='rejected'){
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,scanOutcome.reason??'malware'])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.rejected','dms_version',versionId,
+            {document_id:documentId,signature:scanOutcome.signature??null,sha256:sha256(content)},tx);
+        }else{
+          version=(await tx.query(`UPDATE dms_versions SET lifecycle_state='available',scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId])).rows[0];
+          await recordAudit(req.user!.tenantId,req.user!.id,'dms.version.uploaded','dms_version',versionId,{document_id:documentId,version_no:version.version_no},tx);
+        }
+        return {...version,approval_invalidated:Boolean(invalidated),...(scanOutcome.state?{state:scanOutcome.state,error:scanOutcome.error??null,signature:scanOutcome.signature??null}:{})};
       }));
       if(result.replayed){
         await dmsStorage.delete(objectKey).catch(()=>undefined);
@@ -1137,34 +1293,12 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
         if(result.response.state==='rejected')return res.status(422).json(result.response);
         return res.status(200).json(result.response);
       }
-      if(result.response.approval_invalidated===true)await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.approval_invalidated','dms_document',documentId,
-        {reason:'new_version_uploaded',version_id:versionId});
-      await query(`UPDATE dms_versions SET lifecycle_state='scanning' WHERE tenant_id=$1 AND id=$2`,[req.user!.tenantId,versionId]);
-      let scan;
-      try{scan=await dmsScanner.scan(content);}catch(error){
-        const rejected=(await query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason='scan_provider_error',scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId])).rows[0];
-        const failed:VersionReceipt={...rejected,state:'scan_provider_error',error:'Virenscan-Anbieter ist nicht erreichbar. Die neue Version wurde nicht freigegeben.'};
-        await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,failed)).catch(()=>undefined);
-        await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.provider_error','dms_version',versionId,
-          {document_id:documentId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,reason:scanFailureDetails(error)}).catch(()=>undefined);
-        logger.error({event:'dms.scan.provider_error',version_id:versionId,host:env.CLAMAV_HOST,port:env.CLAMAV_PORT,message:scanFailureDetails(error)},'DMS malware scan provider failed');
-        throw Object.assign(new Error(failed.error),{status:502,expose:true,cause:error});
-      }
-      const lifecycle=scanLifecycle(scan);
-      if(lifecycle.state==='rejected'){
-        const rejected=(await query(`UPDATE dms_versions SET lifecycle_state='rejected',rejection_reason=$3,scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId,lifecycle.rejectionReason])).rows[0];
-        const failed:VersionReceipt={...rejected,state:'rejected',error:'Dokument durch Virenscan abgelehnt',signature:scan.signature??null};
-        await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,failed)).catch(()=>undefined);
+      if(scanOutcome.state==='rejected'){
         await dmsStorage.delete(objectKey);
-        await recordAudit(req.user!.tenantId,req.user!.id,'dms.scan.rejected','dms_version',versionId,
-          {document_id:documentId,signature:scan.signature??null,sha256:sha256(content)}).catch(()=>undefined);
-        return res.status(422).json(failed);
+        return res.status(422).json(result.response);
       }
-      const available=(await query(`UPDATE dms_versions SET lifecycle_state='available',scanned_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *`,[req.user!.tenantId,versionId])).rows[0];
-      const finalResponse:VersionReceipt={...available,approval_invalidated:result.response.approval_invalidated===true};
-      await withTransaction(tx=>setIdempotentMutationResponse(tx,receiptInput,finalResponse)).catch(()=>undefined);
-      await recordAudit(req.user!.tenantId,req.user!.id,'dms.version.uploaded','dms_version',versionId,{document_id:documentId,version_no:available.version_no});
-      return res.status(201).json(finalResponse);
+      if(scanOutcome.state==='scan_provider_error')throw Object.assign(new Error(scanOutcome.error!),{status:502,expose:true});
+      return res.status(201).json(result.response);
     }catch(error){await dmsStorage.delete(objectKey).catch(()=>undefined);throw error;}
   }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültiger Versions-Upload'});next(error);}
 });
@@ -1200,6 +1334,9 @@ export async function changeDocumentState(req:Request,res:Response,next:NextFunc
     }
     // Rechtssperren blockieren jede statusändernde Archivierung, Wiederherstellung
     // und Löschung. Eine Wiederherstellung darf eine Sperre nicht still aufheben.
+    // Richtlinien-Sperren sind dabei gleichwertig mit direkten Dokumentensperren.
+    // Die erste Prüfung ist nur ein schneller Vorabcheck; die entscheidende
+    // Prüfung läuft nach FOR UPDATE in derselben Transaktion wie der Update.
     if(current.legal_hold===true||current.deletion_hold===true)throw Object.assign(new Error('Für dieses Dokument besteht eine Rechtssperre'),{status:409,expose:true});
     const update=target==='archive'
       ? `approval_status='archived',archived_at=now(),approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approval_feedback=NULL,approved_version_id=NULL`
@@ -1209,6 +1346,17 @@ export async function changeDocumentState(req:Request,res:Response,next:NextFunc
     const guard=target==='archive'?"approval_status<>'archived'":target==='restore'?"approval_status='archived'"
       :"document_status='active' AND NOT COALESCE(legal_hold,false) AND NOT COALESCE(deletion_hold,false)";
     const row=await withTransaction(async tx=>{
+      const locked=(await tx.query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',
+        [req.user!.tenantId,documentId])).rows[0] as Record<string,unknown>|undefined;
+      if(!locked)throw Object.assign(new Error('Dokument befindet sich nicht im erwarteten Zustand'),{status:409,expose:true});
+      if(locked.legal_hold===true||locked.deletion_hold===true)throw Object.assign(new Error('Für dieses Dokument besteht eine Rechtssperre'),{status:409,expose:true});
+      //bool_or über alle passenden Richtlinien: eine neuere typspezifische
+      //Richtlinie darf eine allgemeine Sperre nicht verdecken.
+      const holds=(await tx.query(`SELECT bool_or(p.legal_hold) legal_hold,bool_or(p.deletion_hold) deletion_hold
+        FROM dms_retention_policies p
+        WHERE p.tenant_id=$1 AND p.enabled=true AND (p.document_type=$2 OR p.document_type IS NULL)`,
+        [req.user!.tenantId,locked.document_type??null])).rows[0] as {legal_hold?:boolean;deletion_hold?:boolean}|undefined;
+      if(holds?.legal_hold===true||holds?.deletion_hold===true)throw Object.assign(new Error('Für dieses Dokument besteht eine Richtlinien-Rechtssperre'),{status:409,expose:true});
       const updated=(await tx.query(`UPDATE dms_documents SET ${update},updated_at=now()
         WHERE tenant_id=$1 AND id=$2 AND ${guard} RETURNING *`,[req.user!.tenantId,documentId])).rows[0];
       if(!updated)throw Object.assign(new Error('Dokument befindet sich nicht im erwarteten Zustand'),{status:409,expose:true});
@@ -1238,7 +1386,7 @@ dmsRouter.get('/dms/documents/:documentId/versions/:versionId/download',requireP
     const loaded=await loadDmsVersionForRead(req,res,ids.data.documentId,ids.data.versionId,'dms.document.downloaded');
     if(!loaded)return;
     const {row,blob}=loaded;
-    res.setHeader('Content-Type',row.content_type);res.setHeader('Content-Length',String(blob.content.byteLength));res.setHeader('Content-Disposition',`attachment; filename="${safeFilename(row.title,row.version_no,row.content_type)}"`);
+    res.setHeader('Content-Type',row.content_type);res.setHeader('Content-Length',String(blob.content.byteLength));res.setHeader('Content-Disposition',`attachment; filename="${dmsDownloadFilename(row.original_filename,row.title,row.version_no,row.content_type)}"`);
     return res.send(blob.content);
   }catch(error){next(error);}
 });
@@ -1252,7 +1400,7 @@ dmsRouter.get('/dms/documents/:documentId/versions/:versionId/preview',requirePe
     const {row,blob}=loaded;
     // Identische Prüfungen wie beim Download, nur mit inline-Disposition für
     // die Wiedergabe im Browser (u. a. Audio/Video). Kein latest-Alias.
-    res.setHeader('Content-Type',row.content_type);res.setHeader('Content-Length',String(blob.content.byteLength));res.setHeader('Content-Disposition',`inline; filename="${safeFilename(row.title,row.version_no,row.content_type)}"`);
+    res.setHeader('Content-Type',row.content_type);res.setHeader('Content-Length',String(blob.content.byteLength));res.setHeader('Content-Disposition',`inline; filename="${dmsDownloadFilename(row.original_filename,row.title,row.version_no,row.content_type)}"`);
     return res.send(blob.content);
   }catch(error){next(error);}
 });
@@ -1263,16 +1411,27 @@ dmsRouter.get('/dms/documents/:documentId/versions/:versionId/preview',requirePe
 dmsRouter.post('/dms/retention/apply',requirePermission('dms:delete'),async(req,res,next)=>{
   try{
     const rows=(await query(`SELECT v.id version_id,v.document_id,v.retention_until,v.object_key,
+      p.start_basis,p.retention_days,p.retention_planned_end,
       COALESCE(d.legal_hold,false) legal_hold,COALESCE(d.deletion_hold,false) deletion_hold,
       COALESCE(p.legal_hold,false) policy_legal_hold,COALESCE(p.deletion_hold,false) policy_deletion_hold
       FROM dms_versions v JOIN dms_documents d ON d.tenant_id=v.tenant_id AND d.id=v.document_id
       LEFT JOIN LATERAL (
-        SELECT p.legal_hold,p.deletion_hold FROM dms_retention_policies p
-        WHERE p.tenant_id=d.tenant_id AND p.enabled=true AND p.document_type IS NOT DISTINCT FROM d.document_type
-        ORDER BY p.updated_at DESC LIMIT 1
+        -- Sperren wirken aus allen passenden Richtlinien; der Ablauftermin
+        -- bleibt bewusst bei der prioritären (typspezifischen) Richtlinie.
+        SELECT bool_or(p.legal_hold) legal_hold,bool_or(p.deletion_hold) deletion_hold,
+          (array_agg(p.start_basis ORDER BY (p.document_type IS NULL) ASC, p.updated_at DESC, p.name DESC))[1] start_basis,
+          (array_agg(p.retention_days ORDER BY (p.document_type IS NULL) ASC, p.updated_at DESC, p.name DESC))[1] retention_days,
+          (array_agg((CASE p.start_basis WHEN 'valid_until' THEN d.valid_until::timestamptz
+             WHEN 'review_on' THEN d.review_on::timestamptz
+             ELSE v.created_at END + make_interval(days => p.retention_days))
+             ORDER BY (p.document_type IS NULL) ASC, p.updated_at DESC, p.name DESC))[1] retention_planned_end
+        FROM dms_retention_policies p
+        WHERE p.tenant_id=d.tenant_id AND p.enabled=true AND (p.document_type=d.document_type OR p.document_type IS NULL)
       ) p ON TRUE
-      WHERE v.tenant_id=$1 AND v.lifecycle_state='available' AND v.retention_until IS NOT NULL
-        AND v.retention_until<=now()`,[req.user!.tenantId])).rows.filter(row=>retentionDue(row.retention_until));
+      WHERE v.tenant_id=$1 AND v.lifecycle_state='available'
+        AND (v.retention_until IS NOT NULL OR p.retention_planned_end IS NOT NULL)
+        AND (v.retention_until<=now() OR p.retention_planned_end<=now())`,[req.user!.tenantId]))
+      .rows.filter(row=>retentionDue(row.retention_until)||retentionDue(row.retention_planned_end));
     let proposed=0;let blocked=0;
     for(const row of rows){
       if(row.legal_hold===true||row.deletion_hold===true
