@@ -23,7 +23,7 @@ test('DMS professionalisierung migration sichert Löschstatus und Performance in
   expect(sql).toContain('BEFORE UPDATE ON dms_documents');
 });
 
-const reviewMigrationPath=join(process.cwd(),'migrations','070_dms_review_metadata.sql');
+const reviewMigrationPath=join(process.cwd(),'migrations','071_dms_review_metadata.sql');
 
 test('DMS-Review-Migration ergänzt Einreich-, Freigabe- und Dateimetadaten additiv',async()=>{
   const sql=await readFile(reviewMigrationPath,'utf8');

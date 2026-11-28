@@ -3,10 +3,10 @@
 ## 1. Auftrag und Stand
 
 Der Bereich **Dokumente & Auswertungen → Dokumente** wurde auf dem eigenen Branch
-`feature/dms-professionalization` (Basis: `origin/master` / `1148cc6`, Stand 28.11.2026)
-fachlich und technisch vervollständigt. Die vorausgegangenen Arbeiten aus PR [#68],
-PR [#69] und PR [#70] sind bereits in `master` gemergt; der offene Kundenberichte-PR
-[#71] wurde nicht verändert.
+`feature/dms-professionalization` (Basis nach Merge von `origin/master` /
+`8fbe8e3`, Stand 28.11.2026) fachlich und technisch vervollständigt. Die
+vorausgegangenen Arbeiten aus PR [#68], PR [#69], PR [#70] und PR [#71] sind in
+`master` gemergt; der Branch wurde nach dem Merge von PR [#71] integriert.
 
 Der Fokus dieses Follow-ups lag auf den reproduzierbaren P0-Fehlern und den
 P1-Anforderungen aus der Bestandsaufnahme:
@@ -29,7 +29,9 @@ Deployments ausgeführt. `iptv-android/` blieb untracked und unberührt.
 
 ### 2.1 Backend und Datenbank
 
-- Neue additive Migration `backend/migrations/070_dms_review_metadata.sql`:
+- Neue additive Migration `backend/migrations/071_dms_review_metadata.sql`
+  (nach dem Merge von PR [#71] von `070` auf `071` umnummeriert, damit die
+  Kundenberichte-Migration `070` ihre eigene Version behält):
   `submitted_at`, `submitted_by`, `approved_version_id`, `original_filename`,
   Fremdschlüssel `dms_documents_approved_version_fkey` sowie Indizes. Die Migration
   wurde lokal angewendet (`Applied 1 migration(s)`); bestehende Migrationen wurden
@@ -90,13 +92,14 @@ Formatierungshelper wurden weiterverwendet.
 
 | Prüfung | Ergebnis |
 | --- | --- |
-| Backend vollständig (`npm test -w backend -- --runInBand`) | **65 Suites / 626 Tests bestanden**, 11 Suites / 65 Tests übersprungen |
-| Frontend vollständig (`npm test -w frontend`) | **19 Dateien / 198 Tests bestanden** |
+| Backend vollständig (`npm test -w backend -- --runInBand`) | **67 Suites / 643 Tests bestanden**, 11 Suites / 65 Tests übersprungen |
+| Frontend vollständig (`npm test -w frontend`) | **19 Dateien / 201 Tests bestanden** |
 | Typecheck Backend + Frontend | bestanden |
 | ESLint (`npm run lint`) | 0 Fehler, 0 Warnungen |
 | Build Backend + Frontend | bestanden (nur bekannter Chunk-Größenhinweis) |
-| E2E isoliert (`dms.spec.ts`, `reporting-center.spec.ts`) | **4 Tests bestanden** |
-| Migration `070` lokal angewendet | bestanden |
+| Production-Compose-Integration (`npm run test:production-compose`) | bestanden; Migrationen `070`/`071` ohne Versionskollision |
+| E2E isoliert (`customer-reports.spec.ts`, `dms.spec.ts`, `reporting-center.spec.ts`) | **5 Tests bestanden** |
+| Migration `071` lokal angewendet | bestanden |
 | Browserabnahme `/dms` (reload, KPI, Rückweg, Konsole, Netzwerk) | bestanden |
 
 Neue bzw. erweiterte Testdateien:
