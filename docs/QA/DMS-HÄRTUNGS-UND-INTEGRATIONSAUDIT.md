@@ -47,6 +47,7 @@ Bewertungsskala:
 | Suche / Export / Upload | Datumsgrenzen, CSV-Injektion, Dateinamen, MIME-Grenzen, Rate-Limits | P1/P2/P3 | implementiert, automatisiert getestet, teils browser-geprüft |
 | Performance | Kaltstart-Explosion der Filteroptionen und Aggregation | P2 | implementiert, automatisiert getestet, lokal gemessen |
 | Frontend | Upload-Typen, Größenprüfung, Content-Disposition, Anzeige | P2/P3 | implementiert, automatisiert getestet, browser-geprüft |
+| E2E-Fixture | Mitarbeiter nicht am Isolationsobjekt zugeordnet | P3 | implementiert, automatisiert getestet |
 | Zielumgebung | keine echte Zielumgebung geprüft | – | nicht verifiziert |
 
 Die wichtigsten Nachweise:
@@ -58,7 +59,7 @@ Die wichtigsten Nachweise:
 - Query-Before/After: `query-before.log` 13 Fehler, `query-after.log` 2 Fehler, `query-perf-test2.log` **16 bestandene Tests** inklusive Performance-Regressionsschutz.
 - Stage-2-Before/After: `stage2-before.log` und `followup-before.log` jeweils 10 Fehler, danach `focused-after3.log` **36 bestanden** und `followup-after1.log` **45 bestanden**; die isolierte Härtungssuite umfasst 17 Tests.
 - Frontend-Upload-Before/After: `frontend-hardening-before.log` 9 Fehler, `frontend-hardening-after.log` **10 bestandene Tests**.
-- DMS-E2E: `e2e-dms-final-after-build.log` mit **17 bestandenen Tests** gegen den finalen Build-Stand; der frühere Lauf `e2e-dms-final.log` datierte vor der letzten SQL-Änderung.
+- DMS-E2E: Der erste 17/17-Lauf (`e2e-dms-final-after-build.log`) nutzte unbemerkt einen veralteten lokalen API-Prozess. Nach Neustart mit dem finalen Build und den CI-Diensten: **17/17** in `e2e-dms-fresh-server.log` und **70/70** im vollständigen E2E-Lauf `e2e-full-fresh-services.log`.
 - Backend-Gesamtsuite: **850/850 bestanden** im ruhigen Endlauf `backend-final-quiet.log`. Ein früherer 5-Sekunden-Timeout von `tests/keys-rls.integration.test.ts` trat nur unter paralleler Lastmessung auf und ist kein DMS-Befund.
 - Frontend-Gesamtsuite: **227/227 bestanden** mit zwei Workern; Zeitüberschreitungen bei 21 Workern traten nur unter paralleler Lastmessung auf und sind keine DMS-Regression.
 
@@ -231,6 +232,14 @@ Korrektur: `exportLimit + 1` als Grenze und `LEFT JOIN` für Dokumentverknüpfun
 
 Alle Tests liegen in `backend/tests/dms-stage2-hardening.test.ts` und sind nach der Korrektur grün.
 
+### E2E-1 (P3) – fehlende Objektzuordnung im Isolationsobjekt
+
+Der CI-Lauf von PR #75 (`browser-e2e`) schlug mit `Zugewiesene Aufgabe: HTTP 400 {"error":"Mitarbeiter nicht am Zielobjekt zugeordnet"}` fehl. Die neue serverseitige Prüfung für Aufgabenzuordnungen verlangt eine echte Objektzuordnung; die E2E-Fixture hatte den Mitarbeiter jedoch nur am Fixture-Objekt, nicht am eigens für den Lauf angelegten Isolationsobjekt zugeordnet. Ein lokaler 17/17-Lauf hatte dies verdeckt, weil er gegen einen veralteten API-Prozess ohne die neue Prüfung lief.
+
+Erster fehlschlagender Test: `e2e/dms.spec.ts:517 › DMS-Ausbaustufe 2 – echte API-Abläufe › 06 Zuweisung: verantwortliche und betroffene Mitarbeitende` (CI-Retry ebenfalls fehlgeschlagen).
+
+Korrektur: Der Test legt vor der Aufgabenerstellung über `POST /api/v1/employees/:id/object-assignments` eine reale Zuordnung zum Isolationsobjekt an. Nach Neustart des API mit dem finalen Build und den CI-Diensten: `e2e-dms-fresh-server.log` 17/17 und `e2e-full-fresh-services.log` 70/70. Die Produktionslogik wurde nicht abgeschwächt; lediglich die Test-Fixture wurde realistischer.
+
 ## 8. Erinnerungen und Worker-Leases
 
 ### M6 (P1) / M8 (P2) – doppelte Eskalation und Lease-Fehler
@@ -274,7 +283,7 @@ Zehn neue Frontend-Tests in `frontend/tests/dms-upload-hardening.test.tsx` decke
 
 ## 11. Performance
 
-### P2 (P2) – Kaltstart-Explosion der DMS-Abfragen
+### PERF-1 (P2) – Kaltstart-Explosion der DMS-Abfragen
 
 Nach einem Bulk-Load ohne frisches `ANALYZE` stand `reltuples=-1`. Der Planner schätzte `dms_documents`-Scans auf eine Zeile und wählte Nested Loops mit `actual rows=50000 loops=1` je Filteroption. Der erste `EXPLAIN (ANALYZE)`-Plan lag bei **189.876,431 ms**.
 
@@ -310,7 +319,7 @@ Diese Werte stammen aus dem ungestörten Abschlusslauf `perf-run-clean.log` / `p
 | `query-before.log` / `query-perf-test2.log` | 13 Fehler, Kaltstart-Plan 189.876 ms | 16 bestanden, Kaltplan 1.081 ms |
 | `stage2-before.log` / `focused-after3.log` | 10 Fehler | 36 bestanden; isolierte Härtung 17 bestanden |
 | `frontend-hardening-before.log` / `frontend-hardening-after.log` | 9 Fehler, falsche MIME-/Größenprüfung | 10 bestanden |
-| DMS-E2E | – | 17 bestanden |
+| DMS-E2E / Gesamt-E2E | CI: 1 Fehler (E2E-1), lokaler 17/17-Lauf gegen veralteten API-Prozess | 17/17 gegen frischen Build, 70/70 Gesamt-E2E |
 | Root `npm run typecheck` | – | bestanden |
 | Root `npm run build` | – | bestanden, nur bekannter Chunk-Size-Hinweis |
 | Root `npm run lint` | – | bestanden |
@@ -327,7 +336,7 @@ Die Oberfläche wurde praktisch in einer lokal gestarteten Anwendung mit den Rol
 - Viewer: Lesebestätigung und beschränkte Aktionen; Screenshot `docs/QA/screenshots/dms-audit-viewer-dms.jpeg`.
 - Operator: Upload- und Bearbeitungspfad ohne Browserkonsole-Fehler.
 - Browserkonsole: keine DMS-bezogenen Fehlermeldungen.
-- E2E: `npm run test:e2e -- e2e/dms.spec.ts` mit isolierter Fixture nach dem finalen Build, 17/17 bestanden (`e2e-dms-final-after-build.log`).
+- E2E: `npm run test:e2e -- e2e/dms.spec.ts` mit isolierter Fixture gegen den frisch gestarteten finalen Build, 17/17 bestanden (`e2e-dms-fresh-server.log`); vollständiger Lauf `npm run test:e2e` 70/70 (`e2e-full-fresh-services.log`).
 
 Die Browserprüfung ist eine praktische Prüfung in der lokalen Entwicklungsumgebung. Sie ist **nicht** mit einer Verifikation in der echten Zielumgebung gleichzusetzen.
 
@@ -342,6 +351,7 @@ Die Browserprüfung ist eine praktische Prüfung in der lokalen Entwicklungsumge
 | CSV/Dateinamen/Rate-Limits | ja | ja | nein | nein |
 | Frontend-Upload-Härtung | ja | ja | ja | nein |
 | Performance-Kaltstart | ja | ja | nein | nein |
+| E2E-Fixture Objektzuordnung | ja | ja (17/17, 70/70) | ja | nein |
 | M14 Schieberegel | nein (offen) | nein | nein | nein |
 
 Offene Punkte:
@@ -350,6 +360,7 @@ Offene Punkte:
 2. Der Ausreißer von 1.196 s in einem parallelen Lastlauf ist auf Ressourcenkonkurrenz zurückzuführen; der ungestörte Endlauf und der Kaltstart mit `reltuples=-1` sind grün. Eine echte Produktionslastmessung liegt nicht vor.
 3. Die echte Zielumgebung (Produktionsmigration, echte Provider, echte Rollen) wurde nicht geprüft; dafür ist eine gesonderte Freigabe erforderlich.
 4. Der einmalige Backend-Timeout in `keys-rls.integration.test.ts` ist kein DMS-Befund; der ruhige Endlauf ist mit 850/850 bestanden bestätigt.
+5. Der rote CI-Check `browser-e2e` in PR #75 war ein Fixture- und Testumgebungsproblem (E2E-1), kein Produktionsfehler; die Korrektur ist lokal mit frischem Build und vollständigem E2E-Lauf bestätigt und wird im PR erneut durch CI geprüft.
 
 ## 15. After-Action-Meldung
 
@@ -368,4 +379,4 @@ Offene Punkte:
 13. CSV-, Export-, Dateinamen- und Upload-Grenzen serverseitig und im Frontend vereinheitlicht.
 14. DMS-Rate-Limits für Mutationen und Exporte ergänzt.
 15. Performance-Kaltstart durch mastergetriebene Filteroptionen und materialisierte Aggregation behoben; Regressionstest ergänzt.
-16. Bericht, Screenshots und Review-PR ohne Produktions-, Deploy- oder Audit-Datenänderung erstellt.
+16. Bericht, Screenshots, E2E-Fixture-Korrektur und Review-PR ohne Produktions-, Deploy- oder Audit-Datenänderung erstellt.
