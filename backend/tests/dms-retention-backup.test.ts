@@ -43,38 +43,52 @@ beforeEach(()=>{
   queryMock.mockImplementation(async(sql:string)=>{
     const text=String(sql);
     if(text.includes('FROM sessions'))return result([activeUser]);
-    if(text.includes('FROM dms_versions WHERE tenant_id'))return result(versionRows);
+    if(text.includes('FROM dms_versions v JOIN dms_documents'))return result(versionRows);
     if(text.includes('FROM dms_blob_backup_status'))return result(backupRow?[backupRow]:[]);
+    if(text.includes('INSERT INTO dms_deletion_requests'))return result([],1);
     if(text.includes('INSERT INTO audit_events'))return result([],1);
     return result([]);
   });
 });
 
 describe('DMS-Aufbewahrung und Backup-Status',()=>{
-  it('löscht nur fällige verfügbare Versionen und protokolliert die Anwendung',async()=>{
+  it('schlägt nur fällige verfügbare Versionen vor, ohne Blob oder Fassung zu löschen',async()=>{
     versionRows=[
-      {id:'00000000-0000-4000-8000-0000000000c1',object_key:'dms/due',retention_until:'2020-01-01T00:00:00Z'},
+      {version_id:'00000000-0000-4000-8000-0000000000c1',document_id:'00000000-0000-4000-8000-0000000000b1',
+        object_key:'dms/due',retention_until:'2020-01-01T00:00:00Z',legal_hold:false,deletion_hold:false},
     ];
     const response=await request(app).post('/api/v1/dms/retention/apply').set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({deleted:1});
-    expect(deletedKeys).toEqual(['dms/due']);
-    const update=queryMock.mock.calls.find(([sql])=>String(sql).includes('UPDATE dms_versions SET lifecycle_state'));
-    expect(String(update?.[0])).toContain("lifecycle_state='deleted'");
-    expect(update?.[1]).toEqual([tenant,versionRows[0].id]);
+    expect(response.body).toEqual({proposed:1,blocked:0,deleted:0});
+    expect(deletedKeys).toEqual([]);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_versions'))).toBe(false);
+    const proposal=queryMock.mock.calls.find(([sql])=>String(sql).includes('INSERT INTO dms_deletion_requests'));
+    expect(proposal?.[1]).toEqual([tenant,versionRows[0].document_id,versionRows[0].version_id,'Aufbewahrungsfrist abgelaufen',admin.id]);
+    expect(String(proposal?.[0])).toContain('ON CONFLICT(tenant_id,version_id) WHERE version_id IS NOT NULL DO NOTHING');
     const audit=queryMock.mock.calls.find(([sql])=>String(sql).includes('INSERT INTO audit_events'));
-    expect(audit?.[1]?.[2]).toBe('dms.retention.applied');
-    expect(audit?.[1]?.[5]).toEqual({deleted:1});
+    expect(audit?.[1]?.[2]).toBe('dms.retention.proposed');
+    expect(audit?.[1]?.[5]).toEqual({proposed:1,blocked:0,deleted:0});
   });
 
-  it('lässt nicht fällige Versionen unangetastet',async()=>{
+  it('blockiert fällige Versionen mit Rechtssperre und lässt nicht fällige unangetastet',async()=>{
     versionRows=[
-      {id:'00000000-0000-4000-8000-0000000000c2',object_key:'dms/keep',retention_until:'2099-01-01T00:00:00Z'},
+      {id:'00000000-0000-4000-8000-0000000000c2',document_id:'00000000-0000-4000-8000-0000000000b1',
+        object_key:'dms/hold',retention_until:'2020-01-01T00:00:00Z',legal_hold:true,deletion_hold:false},
     ];
-    const response=await request(app).post('/api/v1/dms/retention/apply').set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
-    expect(response.status).toBe(200);
-    expect(response.body).toEqual({deleted:0});
+    const blocked=await request(app).post('/api/v1/dms/retention/apply').set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(blocked.status).toBe(200);
+    expect(blocked.body).toEqual({proposed:0,blocked:1,deleted:0});
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO dms_deletion_requests'))).toBe(false);
+    queryMock.mockClear();
+    versionRows=[
+      {id:'00000000-0000-4000-8000-0000000000c3',document_id:'00000000-0000-4000-8000-0000000000b1',
+        object_key:'dms/keep',retention_until:'2099-01-01T00:00:00Z',legal_hold:false,deletion_hold:false},
+    ];
+    const keep=await request(app).post('/api/v1/dms/retention/apply').set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(keep.status).toBe(200);
+    expect(keep.body).toEqual({proposed:0,blocked:0,deleted:0});
     expect(deletedKeys).toEqual([]);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO dms_deletion_requests'))).toBe(false);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_versions'))).toBe(false);
   });
 
@@ -102,7 +116,7 @@ describe('DMS-Aufbewahrung und Backup-Status',()=>{
     const backup=await request(app).get('/api/v1/dms/backup/status').set('Cookie',csrf);
     expect(backup.status).toBe(403);
     expect(deletedKeys).toEqual([]);
-    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM dms_versions WHERE tenant_id'))).toBe(false);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM dms_versions v JOIN dms_documents'))).toBe(false);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM dms_blob_backup_status'))).toBe(false);
   });
 });

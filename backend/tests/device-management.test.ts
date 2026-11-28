@@ -50,7 +50,7 @@ beforeEach(()=>{
     if(sql.includes('total_devices'))return result([metrics]);
     if(sql.includes('count(*)::int AS count FROM devices'))return result([{count:12}]);
     if(sql.includes('SELECT DISTINCT d.category'))return result([{category:'Zutritt',manufacturer:'Secura'}]);
-    if(sql.includes('FROM dms_documents d LEFT JOIN'))return result([{
+    if(sql.includes('/* dms:documents-select */'))return result([{
       id:'doc-1',title:'Prüfprotokoll',description:null,document_number:null,document_type:'Prüfung',
       document_status:'active',approval_status:'approved',valid_until:null,latest_version_id:'version-1',created_at:'2026-01-01',
     }]);
@@ -209,7 +209,7 @@ describe('central device management routes',()=>{
     const response=await request(app).get(`/api/v1/dms/documents?device_id=${device}`).set('Cookie',csrf);
     expect(response.status).toBe(200);
     expect(response.body[0].title).toBe('Prüfprotokoll');
-    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('/* dms:documents-select */'));
     const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('AND d.device_id=$2');
     expect(call?.[1]).toEqual(expect.arrayContaining([tenant,device]));

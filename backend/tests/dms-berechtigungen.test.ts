@@ -61,7 +61,7 @@ beforeEach(()=>{
   queryMock.mockImplementation(async(sql:string)=>{
     const text=String(sql);
     if(text.includes('FROM sessions'))return result([activeUser]);
-    if(text.includes('FROM dms_documents d LEFT JOIN dms_versions'))return result([currentDocument]);
+    if(text.includes('/* dms:documents-select */'))return result([currentDocument]);
     if(text.includes('FROM dms_documents d JOIN dms_versions v'))return result(currentVersion?[currentVersion]:[]);
     if(text.includes('FROM dms_documents WHERE'))return result([currentDocument]);
     if(text.includes('retention_until')&&text.includes('FROM dms_versions WHERE tenant_id'))return result([]);

@@ -60,7 +60,7 @@ beforeEach(()=>{
         {id:'a2',event_type:'dms.document.approved',entity_type:'dms_document',entity_id:otherDocumentId,details:{document_id:otherDocumentId},created_at:'2026-01-03T00:00:00Z',actor_email:baseUser.email},
       ].filter(event=>allowed.has(String(event.entity_id))));
     }
-    if(text.includes('FROM dms_documents d LEFT JOIN dms_versions')){
+    if(text.includes('/* dms:documents-select */')){
       if(text.includes('d.id=$'))return result(rows.filter(row=>row.id===values?.[values.length-1]));
       // First call is the unfiltered base; second call applies user filters.
       const isBase=!text.includes('d.title ILIKE')&&!text.includes('d.review_on')&&!text.includes('d.approval_status=$');

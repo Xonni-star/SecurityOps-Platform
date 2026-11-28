@@ -6,6 +6,15 @@ import {isUuid} from '../lib/validation';
 import {requiredUuidMessage} from '../lib/text';
 import {uuid} from '../lib/uuid';
 import {Badge,EmptyState,ErrorState,LoadingSkeleton,Modal,Pagination,ResponsiveTable,Section} from '../components/operative/Common';
+import {DmsStage2,type WorkspaceKey} from '../components/dms2/DmsStage2';
+
+const dms2Tabs:Array<[string,WorkspaceKey|null]>=[
+  ['Dokumente',null],['Fristen','fristen'],['Aufgaben','aufgaben'],
+  ['Berichte','berichte'],['Qualität','qualitaet'],['Archiv','archiv'],
+];
+function parseWorkspace(value:string|null):WorkspaceKey|null{
+  return value==='fristen'||value==='aufgaben'||value==='berichte'||value==='qualitaet'||value==='archiv'?value:null;
+}
 
 type Version={
   id:string;version_no:number;size_bytes:number;content_type:string;lifecycle_state:string;
@@ -560,6 +569,27 @@ export function Dms(){
   ];
   const activeKpi=(patch:Partial<Filters>)=>Object.entries(patch).every(([key,value])=>filters[key as keyof Filters]===value);
 
+  // Ausbaustufe 2: fünf umschaltbare Arbeitsbereiche. Ohne `bereich` bleibt
+  // die bisherige Dokumentenansicht unverändert; der Deep-Link `?document=`
+  // funktioniert in jedem Arbeitsbereich weiter.
+  const workspace=parseWorkspace(searchParams.get('bereich'));
+  const switchWorkspace=(next:WorkspaceKey|null)=>{
+    const params=new URLSearchParams(searchParams);
+    if(next)params.set('bereich',next);else params.delete('bereich');
+    params.delete('document');
+    setSearchParams(params);
+    closePreview();
+    setSelected(null);setDraft(null);setFieldErrors({});setDetailLoading(false);
+    setReasonAction(null);setReason('');setFeedback('');
+    setError('');setSuccess('');
+  };
+  const openWorkspaceDocument=(id:string)=>{
+    const params=new URLSearchParams(searchParams);
+    params.set('document',id);
+    setSearchParams(params);
+    setDetailLoading(true);setError('');setSuccess('');
+  };
+
   // Download und Vorschau folgen genau der freigegebenen Fassung – nicht
   // automatisch der höchsten Fassung, wenn Metadaten zwischenzeitlich weichen.
   const releasedVersion=(row:DmsDocument)=>row.versions?.find(version=>version.id===(row.approved_version_id??row.current_version?.id))??null;
@@ -573,6 +603,18 @@ export function Dms(){
     {error&&<ErrorState message={error} onRetry={()=>void load()}/>}
     {success&&<p role="status" className="dms-success">{success}</p>}
 
+    <nav className="ops-tabs dms2-tabs" aria-label="DMS-Arbeitsbereiche">
+      {dms2Tabs.map(([label,value])=><button
+        type="button"
+        key={label}
+        data-testid={`dms2-tab-${value??'dokumente'}`}
+        className={workspace===value?'active':''}
+        aria-current={workspace===value?'page':undefined}
+        onClick={()=>switchWorkspace(value)}
+      >{label}</button>)}
+    </nav>
+
+    {workspace?<DmsStage2 bereich={workspace} onOpenDocument={openWorkspaceDocument}/>:<>
     <Section id="dms-kennzahlen" title="Kennzahlen" description="Ein Klick auf eine Kennzahl filtert die Dokumentliste. Die Werte stammen ausschließlich aus den autorisierten Dokumentdaten.">
       <div className="ops-kpis">
         {kpis.map(([label,value,patch],index)=><article className={`ops-kpi${activeKpi(patch)&&index>0?' active':''}`} key={label}>
@@ -798,6 +840,7 @@ export function Dms(){
         <Pagination page={page} pages={data?.pages??1} total={data?.total??0} label="Dokumente" onChange={setPage}/>
       </>}
     </Section>
+    </>}
 
     {selected&&<Modal title={selected.title} subtitle={`${selected.document_number??'Ohne Nummer'} · erstellt am ${formatDateTime(selected.created_at)}`} wide onClose={closeDetails}>
       <div className="dms-detail">
