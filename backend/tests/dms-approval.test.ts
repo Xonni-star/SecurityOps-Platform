@@ -32,7 +32,7 @@ const document={
   approval_status:'pending_approval',created_by:uploader,valid_from:null,valid_until:null,review_on:null,
 };
 const approved={...document,approval_status:'approved',approved_by:reviewer,approved_at:'2026-01-01T00:00:00Z'};
-const availableVersion={lifecycle_state:'available'};
+const availableVersion={id:'00000000-0000-4000-8000-0000000000c1',lifecycle_state:'available'};
 const listRow={...approved,versions:[{id:'00000000-0000-4000-8000-0000000000c1',version_no:1,lifecycle_state:'available'}]};
 const employee='00000000-0000-4000-8000-0000000000d1';
 
@@ -57,7 +57,9 @@ describe('DMS approval workflow',()=>{
     expect(response.body.approved_by).toBe(reviewer);
     const update=queryMock.mock.calls.find(([sql])=>String(sql).includes('UPDATE dms_documents'));
     expect(String(update?.[0])).toContain("approval_status='approved'");
-    expect(update?.[1]).toEqual([tenant,documentId,reviewer]);
+    expect(String(update?.[0])).toContain('approved_version_id=$6');
+    expect(update?.[1]?.slice(0,3)).toEqual([tenant,documentId,reviewer]);
+    expect(update?.[1]?.[5]).toBe(availableVersion.id);
     const audit=queryMock.mock.calls.find(([sql])=>String(sql).includes('INSERT INTO audit_events'));
     expect(audit?.[1]?.[2]).toBe('dms.document.approved');
   });
@@ -66,6 +68,14 @@ describe('DMS approval workflow',()=>{
     activeUser={...baseUser,id:uploader};
     const response=await request(app).post(`/api/v1/dms/documents/${documentId}/approve`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
     expect(response.status).toBe(403);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
+  });
+
+  it('blocks self approval even for a system administrator',async()=>{
+    activeUser={...baseUser,id:uploader,is_system_admin:true,role:'superadmin'};
+    const response=await request(app).post(`/api/v1/dms/documents/${documentId}/approve`).set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(response.status).toBe(403);
+    expect(response.body.error).toContain('eigene Dokumente');
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE dms_documents'))).toBe(false);
   });
 
@@ -113,7 +123,8 @@ describe('DMS approval workflow',()=>{
       title:'Security plan',approval_status:'approved',computed_status:'gueltig',
     }));
     expect(response.body[0].versions).toEqual([expect.objectContaining({version_no:1,lifecycle_state:'available'})]);
-    const call=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('d.site_id = ANY($2::uuid[])');
     expect(String(call?.[0])).toContain('d.employee_id=$');
     expect(call?.[1]).toEqual([tenant,[site],employee]);

@@ -72,7 +72,7 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
       DMS_MAX_BYTES: ${DMS_MAX_BYTES:-52428800}
-      DMS_ALLOWED_CONTENT_TYPES: ${DMS_ALLOWED_CONTENT_TYPES:-application/pdf,image/jpeg,image/png,text/plain}
+      DMS_ALLOWED_CONTENT_TYPES: ${DMS_ALLOWED_CONTENT_TYPES:-application/pdf,image/jpeg,image/png,image/webp,text/plain}
       CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
       CLAMAV_PORT: ${CLAMAV_PORT:-3310}
       CLAMAV_TIMEOUT_MS: ${CLAMAV_TIMEOUT_MS:-15000}

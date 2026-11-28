@@ -69,7 +69,8 @@ describe('DMS Professionalisierung – Abfrage, Kennzahlen und Workflow',()=>{
     expect(response.body.rows[0]).toEqual(expect.objectContaining({title:'Sicherheitskonzept',computed_status:'gueltig',status_label:'Gültig'}));
     expect(response.body.stats).toEqual(expect.objectContaining({total:1,draft:0,approved:1}));
     expect(response.body.filter_options.sites).toEqual([{id:site,name:'Objekt Nord'}]);
-    const call=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('d.title ILIKE');
     expect(String(call?.[0])).toContain('d.approval_status=$');
   });

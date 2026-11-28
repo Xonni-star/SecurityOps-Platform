@@ -63,7 +63,11 @@ function safeFilename(title:string,versionNo:number,contentType:string){
 // nicht freigegebene Version sichtbar machen.
 async function loadDmsVersionForRead(req:Request,res:Response,documentId:string,versionId:string,action:'dms.document.downloaded'|'dms.document.previewed'){
   const row=(await query(`SELECT d.*,v.* FROM dms_documents d JOIN dms_versions v ON v.tenant_id=d.tenant_id AND v.document_id=d.id
-    WHERE d.tenant_id=$1 AND d.id=$2 AND v.id=$3 AND d.document_status='active'`,[req.user!.tenantId,documentId,versionId])).rows[0];
+    WHERE d.tenant_id=$1 AND d.id=$2 AND v.id=$3 AND d.document_status='active'
+      AND ((d.approved_version_id IS NOT NULL AND v.id=d.approved_version_id)
+        OR (d.approved_version_id IS NULL AND v.id=(
+          SELECT sv.id FROM dms_versions sv WHERE sv.tenant_id=d.tenant_id AND sv.document_id=d.id
+            AND sv.lifecycle_state='available' ORDER BY sv.version_no DESC LIMIT 1)))`,[req.user!.tenantId,documentId,versionId])).rows[0];
   if(!row){res.status(404).json({error:'Dokumentversion nicht gefunden'});return null;}
   // Freigabe ist dokumentweit verbindlich: eine gescannte, aber nicht
   // freigegebene Version darf auch mit dms:read nicht gelesen werden.
@@ -86,14 +90,16 @@ const dmsApprovalStatuses=['draft','pending_approval','approved','rejected','arc
 const dmsScanStatuses=['quarantined','scanning','available','rejected','deleted','missing'] as const;
 const dmsValidityFilters=['valid','expiring','expired','not_yet_valid','undefined'] as const;
 const dmsSortFields=['created_at','updated_at','title','document_number','valid_until','review_on'] as const;
+const dmsReviewFilters=['due','overdue','due_soon','pending','none'] as const;
 const booleanParam=z.enum(['true','false']).transform(value=>value==='true');
 const dmsListQuery=z.object({
   q:z.string().trim().max(200).optional(),
+  document_id:uuid.optional(),
   site_id:uuid.optional(),customer_id:uuid.optional(),employee_id:uuid.optional(),
   responsible_employee_id:uuid.optional(),device_id:uuid.optional(),nfc_device_id:uuid.optional(),
   document_type:z.string().trim().max(160).optional(),document_number:z.string().trim().max(100).optional(),
   approval_status:z.enum(dmsApprovalStatuses).optional(),scan_status:z.enum(dmsScanStatuses).optional(),
-  validity:z.enum(dmsValidityFilters).optional(),
+  validity:z.enum(dmsValidityFilters).optional(),review_status:z.enum(dmsReviewFilters).optional(),
   created_from:z.string().date().optional(),created_to:z.string().date().optional(),
   expiry_from:z.string().date().optional(),expiry_to:z.string().date().optional(),
   sort:z.enum(dmsSortFields).optional(),order:z.enum(['asc','desc']).optional(),
@@ -122,9 +128,22 @@ function matchesValidity(row:Record<string,unknown>,validity:(typeof dmsValidity
   }
 }
 
+function matchesReview(row:Record<string,unknown>,review:(typeof dmsReviewFilters)[number]):boolean{
+  const state=row.review_state;
+  switch(review){
+    case 'due':return state==='overdue'||state==='due_soon';
+    case 'overdue':return state==='overdue';
+    case 'due_soon':return state==='due_soon';
+    case 'pending':return state==='pending';
+    case 'none':return state==='none';
+    default:return true;
+  }
+}
+
 /** Einzige, autorisierte Dokumentabfrage für Liste, Kennzahlen und Freigaben.
- *  Alle Filter werden serverseitig validiert; Mandanten-, Objekt- und
- *  Kundengrenzen gelten unabhängig von der UI. */
+ *  `base` enthält den vollständigen autorisierten Bestand und ist damit die
+ *  Grundlage für Kennzahlen, Filteroptionen und offene Freigaben. `filtered`
+ *  enthält zusätzlich die vom Benutzer gesetzten Fachfilter. */
 async function loadDmsDocuments(req:Request,rawQuery:unknown){
   const parsed=dmsListQuery.safeParse(rawQuery);
   if(!parsed.success)throw Object.assign(new Error('Ungültige Dokumentfilter'),{status:400,expose:true});
@@ -134,13 +153,17 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
     normalizePermissionGrants(user.permissionGrants,user.permissions),
     'dms:read',{role:user.role,isSystemAdmin:user.isSystemAdmin===true},
   );
-  const values:unknown[]=[user.tenantId];
-  const where=['d.tenant_id=$1'];
-  const param=(value:unknown)=>{values.push(value);return `$${values.length}`;};
-  if(scope==='site')where.push(`d.site_id = ANY(${param(user.siteIds??[])}::uuid[])`);
-  if(!customerDocumentPermission(req,'customer_documents:read'))where.push('d.customer_id IS NULL');
-  if(!(filters.include_deleted===true&&hasTenantOrSystem(req,'dms:delete')))where.push("d.document_status='active'");
+  const baseValues:unknown[]=[user.tenantId];
+  const baseWhere=['d.tenant_id=$1'];
+  const baseParam=(value:unknown)=>{baseValues.push(value);return `$${baseValues.length}`;};
+  if(scope==='site')baseWhere.push(`d.site_id = ANY(${baseParam(user.siteIds??[])}::uuid[])`);
+  if(!customerDocumentPermission(req,'customer_documents:read'))baseWhere.push('d.customer_id IS NULL');
+  if(!(filters.include_deleted===true&&hasTenantOrSystem(req,'dms:delete')))baseWhere.push("d.document_status='active'");
 
+  const values=[...baseValues];
+  const where=[...baseWhere];
+  const param=(value:unknown)=>{values.push(value);return `$${values.length}`;};
+  if(filters.document_id)where.push(`d.id=${param(filters.document_id)}`);
   for(const [key,column] of [
     ['site_id','site_id'],['customer_id','customer_id'],['employee_id','employee_id'],
     ['responsible_employee_id','responsible_employee_id'],['device_id','device_id'],['nfc_device_id','nfc_device_id'],
@@ -164,10 +187,12 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
     const p=param(needle);
     where.push(`(d.title ILIKE ${p} OR COALESCE(d.document_number,'') ILIKE ${p} OR COALESCE(d.description,'') ILIKE ${p}
       OR COALESCE(d.document_type,'') ILIKE ${p}
-      OR EXISTS (SELECT 1 FROM dms_versions sv WHERE sv.tenant_id=d.tenant_id AND sv.document_id=d.id AND sv.content_type ILIKE ${p})
+      OR EXISTS (SELECT 1 FROM dms_versions sv WHERE sv.tenant_id=d.tenant_id AND sv.document_id=d.id
+        AND (sv.content_type ILIKE ${p} OR COALESCE(sv.original_filename,'') ILIKE ${p}))
       OR COALESCE((SELECT s.name FROM sites s WHERE s.tenant_id=d.tenant_id AND s.id=d.site_id),'') ILIKE ${p}
       OR COALESCE((SELECT c.name FROM customers c WHERE c.tenant_id=d.tenant_id AND c.id=d.customer_id),'') ILIKE ${p}
-      OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.employee_id),'') ILIKE ${p})`);
+      OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.employee_id),'') ILIKE ${p}
+      OR COALESCE((SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id),'') ILIKE ${p})`);
   }
 
   const sortColumn={
@@ -175,35 +200,47 @@ async function loadDmsDocuments(req:Request,rawQuery:unknown){
     document_number:'d.document_number',valid_until:'d.valid_until',review_on:'d.review_on',
   }[filters.sort??'created_at'];
   const direction=filters.order==='asc'?'ASC':'DESC';
-  const rows=(await query(`SELECT d.*,
-    COALESCE(json_agg(json_build_object(
-      'id',v.id,'version_no',v.version_no,'size_bytes',v.size_bytes,'content_type',v.content_type,
-      'sha256',v.sha256,'lifecycle_state',v.lifecycle_state,'rejection_reason',v.rejection_reason,
-      'created_at',v.created_at,'scanned_at',v.scanned_at,'uploaded_by',v.uploaded_by,
-      'retention_until',v.retention_until,'deleted_at',v.deleted_at
-    ) ORDER BY v.version_no DESC) FILTER (WHERE v.id IS NOT NULL),'[]') versions,
-    (SELECT s.name FROM sites s WHERE s.tenant_id=d.tenant_id AND s.id=d.site_id) site_name,
-    (SELECT c.name FROM customers c WHERE c.tenant_id=d.tenant_id AND c.id=d.customer_id) customer_name,
-    (SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.employee_id) employee_name,
-    (SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id) responsible_employee_name,
-    (SELECT e.email FROM users e WHERE e.id=d.created_by) created_by_email
-    FROM dms_documents d LEFT JOIN dms_versions v ON v.tenant_id=d.tenant_id AND v.document_id=d.id
-    WHERE ${where.join(' AND ')}
-    GROUP BY d.id ORDER BY ${sortColumn} ${direction} NULLS LAST, d.id DESC`,values)).rows;
-
-  const classified=rows.map((row:Record<string,unknown>)=>{
-    const versions=(row.versions as Array<Record<string,unknown>>)??[];
-    return {...row,...classifyDocument(row),current_version:versions[0]??null,scan_status:versions[0]?.lifecycle_state??'missing'};
-  });
-  const filtered=filters.validity?classified.filter(row=>matchesValidity(row,filters.validity!)):classified;
+  const select=async(conditions:string[],bindings:unknown[]):Promise<Array<Record<string,unknown>>>=>{
+    const rows=(await query(`SELECT d.*,
+      COALESCE(json_agg(json_build_object(
+        'id',v.id,'version_no',v.version_no,'size_bytes',v.size_bytes,'content_type',v.content_type,
+        'sha256',v.sha256,'lifecycle_state',v.lifecycle_state,'rejection_reason',v.rejection_reason,
+        'created_at',v.created_at,'scanned_at',v.scanned_at,'uploaded_by',v.uploaded_by,
+        'original_filename',v.original_filename,
+        'retention_until',v.retention_until,'deleted_at',v.deleted_at
+      ) ORDER BY v.version_no DESC) FILTER (WHERE v.id IS NOT NULL),'[]') versions,
+      (SELECT s.name FROM sites s WHERE s.tenant_id=d.tenant_id AND s.id=d.site_id) site_name,
+      (SELECT c.name FROM customers c WHERE c.tenant_id=d.tenant_id AND c.id=d.customer_id) customer_name,
+      (SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.employee_id) employee_name,
+      (SELECT e.name FROM employees e WHERE e.tenant_id=d.tenant_id AND e.id=d.responsible_employee_id) responsible_employee_name,
+      (SELECT l.name FROM object_locations l WHERE l.tenant_id=d.tenant_id AND l.id=d.location_id) location_name,
+      (SELECT dev.name FROM devices dev WHERE dev.tenant_id=d.tenant_id AND dev.id=d.device_id) device_name,
+      (SELECT n.identifier FROM nfc_devices n WHERE n.tenant_id=d.tenant_id AND n.id=d.nfc_device_id) nfc_device_name,
+      (SELECT appr.email FROM users appr WHERE appr.id=d.approved_by) approved_by_email,
+      (SELECT sub.email FROM users sub WHERE sub.id=d.submitted_by) submitted_by_email,
+      (SELECT ver.version_no FROM dms_versions ver WHERE ver.tenant_id=d.tenant_id AND ver.id=d.approved_version_id) approved_version_no,
+      (SELECT e.email FROM users e WHERE e.id=d.created_by) created_by_email
+      FROM dms_documents d LEFT JOIN dms_versions v ON v.tenant_id=d.tenant_id AND v.document_id=d.id
+      WHERE ${conditions.join(' AND ')}
+      GROUP BY d.id ORDER BY ${sortColumn} ${direction} NULLS LAST, d.id DESC`,bindings)).rows;
+    return rows.map((row:Record<string,unknown>)=>{
+      const versions=(row.versions as Array<Record<string,unknown>>)??[];
+      return {...row,...classifyDocument(row),current_version:versions[0]??null,scan_status:versions[0]?.lifecycle_state??'missing'};
+    });
+  };
+  const base=await select(baseWhere,baseValues);
+  const selected=await select(where,values);
+  const reviewed=filters.review_status?selected.filter(row=>matchesReview(row,filters.review_status!)):selected;
+  const filtered=filters.validity?reviewed.filter(row=>matchesValidity(row,filters.validity!)):reviewed;
   const page=filters.page??1;
   const pageSize=filters.page_size??25;
-  return {rows:filtered,filtered,total:filtered.length,page,page_size:pageSize,pages:Math.max(1,Math.ceil(filtered.length/pageSize)),filters};
+  return {rows:filtered,filtered,base,total:filtered.length,page,page_size:pageSize,pages:Math.max(1,Math.ceil(filtered.length/pageSize)),filters};
 }
 
 function dmsStats(rows:Array<Record<string,unknown>>){
   const counts=documentStatusCounts(rows);
   const by=(key:string,value:unknown)=>rows.filter(row=>row[key]===value).length;
+  const days=(row:Record<string,unknown>)=>typeof row.days_until_expiry==='number'?row.days_until_expiry:null;
   return {
     total:rows.length,
     approved:by('approval_status','approved'),
@@ -212,11 +249,18 @@ function dmsStats(rows:Array<Record<string,unknown>>){
     returned:by('approval_status','rejected'),
     archived:by('approval_status','archived'),
     expired:counts.abgelaufen,
-    expiring_30d:rows.filter(row=>{const days=row.days_until_expiry;return typeof days==='number'&&days>=0&&days<=30;}).length,
+    expiring_30d:rows.filter(row=>{const d=days(row);return d!==null&&d>=0&&d<=30;}).length,
     missing_file:rows.filter(row=>row.has_available_version!==true).length,
-    scan_pending:rows.filter(row=>row.scan_status==='scanning'||row.scan_status==='quarantined').length,
+    scan_pending:rows.filter(row=>row.scan_status==='scanning').length,
+    scan_error:rows.filter(row=>row.scan_status==='rejected').length,
     quarantined:rows.filter(row=>row.scan_status==='quarantined').length,
     review_due:rows.filter(row=>row.review_state==='overdue'||row.review_state==='due_soon').length,
+    review_overdue:by('review_state','overdue'),
+    // Fristenübersicht der Gültigkeit: exakt einBucket pro Dokument.
+    frist_today:rows.filter(row=>days(row)===0).length,
+    frist_7d:rows.filter(row=>{const d=days(row);return d!==null&&d>=0&&d<=7;}).length,
+    frist_30d:rows.filter(row=>{const d=days(row);return d!==null&&d>=8&&d<=30;}).length,
+    frist_overdue:rows.filter(row=>{const d=days(row);return d!==null&&d<0;}).length,
   };
 }
 
@@ -237,12 +281,12 @@ function dmsFilterOptions(rows:Array<Record<string,unknown>>){
   };
 }
 
-async function dmsDocumentForAction(req:Request,documentId:string,permission:'dms:write'|'dms:delete'){
+async function dmsDocumentForAction(req:Request,documentId:string,permission:'dms:read'|'dms:write'|'dms:delete'){
   const document=(await query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,documentId])).rows[0];
   if(!document)throw Object.assign(new Error('Dokument nicht gefunden'),{status:404,expose:true});
   if(document.document_status!=='active')throw Object.assign(new Error('Dokument ist gelöscht'),{status:409,expose:true});
   siteAccess(req,document.site_id??null,permission==='dms:delete'?'dms:write':permission);
-  if(document.customer_id&&!customerDocumentPermission(req,permission==='dms:delete'?'customer_documents:write':'customer_documents:write')){
+  if(document.customer_id&&!customerDocumentPermission(req,permission==='dms:read'?'customer_documents:read':'customer_documents:write')){
     throw Object.assign(new Error('Unzureichende Berechtigungen für Kundendokumente'),{status:403,expose:true});
   }
   return document;
@@ -267,23 +311,53 @@ dmsRouter.get('/dms/documents/query',requirePermission('dms:read',{allowedScopes
     res.json({
       rows:result.filtered.slice(start,start+result.page_size),
       total:result.total,page:result.page,pages:result.pages,page_size:result.page_size,
-      stats:dmsStats(result.rows),filter_options:dmsFilterOptions(result.rows),filters:result.filters,
+      // Kennzahlen und Filteroptionen bleiben unabhängig von der aktuellen
+      // Tabellenauswahl: ein Klick darf die eigene Zahl nicht verändern.
+      stats:dmsStats(result.base),filter_options:dmsFilterOptions(result.base),filters:result.filters,
     });
   }catch(error){next(error);}
+});
+
+/** Direkter, autorisierter Abruf einer Dokumentenakte – unabhängig von
+ *  Pagination und aktiven Suchfiltern der Übersicht. */
+dmsRouter.get('/dms/documents/:documentId',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
+  try{
+    const documentId=uuid.parse(String(req.params.documentId));
+    const result=await loadDmsDocuments(req,{document_id:documentId});
+    const row=result.filtered[0];
+    if(!row)return res.status(404).json({error:'Dokument nicht gefunden oder keine Berechtigung'});
+    res.json(row);
+  }catch(error){
+    if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dokument-ID'});
+    next(error);
+  }
 });
 
 dmsRouter.get('/dms/overview',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
     const result=await loadDmsDocuments(req,req.query);
+    // Der Feed darf nur Ereignisse autorisierter Dokumente enthalten; sonst
+    // würde eine site-scoped Rolle Details fremder Objekte sehen.
+    const authorizedIds=result.base.map(row=>String(row.id));
+    const activities=authorizedIds.length===0?[]:(await query(`SELECT a.id,a.event_type,a.created_at,a.details,a.entity_id,a.entity_type,
+      u.email actor_email FROM audit_events a LEFT JOIN users u ON u.id=a.actor_user_id
+      WHERE a.tenant_id=$1 AND a.event_type LIKE 'dms.%'
+        AND (a.entity_id=ANY($2::uuid[]) OR a.details->>'document_id'=ANY($2::text[]))
+      ORDER BY a.created_at DESC LIMIT 20`,[req.user!.tenantId,authorizedIds])).rows;
     res.json({
-      stats:dmsStats(result.rows),
-      filter_options:dmsFilterOptions(result.rows),
-      approvals:result.rows.filter((row:Record<string,unknown>)=>row.approval_status==='pending_approval').map((row:Record<string,unknown>)=>({
-        id:row.id,title:row.title,document_type:row.document_type??null,
-        created_by_email:row.created_by_email??null,site_name:row.site_name??null,
+      stats:dmsStats(result.base),
+      filter_options:dmsFilterOptions(result.base),
+      // Freigaben kommen aus dem autorisierten Gesamtbestand, nicht aus der
+      // gerade geladenen Tabellenseite.
+      approvals:result.base.filter((row:Record<string,unknown>)=>row.approval_status==='pending_approval').map((row:Record<string,unknown>)=>({
+        id:row.id,title:row.title,document_number:row.document_number??null,document_type:row.document_type??null,
+        created_by:row.created_by??null,created_by_email:row.created_by_email??null,site_name:row.site_name??null,
         customer_name:row.customer_name??null,created_at:row.created_at,
+        submitted_at:row.submitted_at??row.updated_at??row.created_at,
+        submitted_by_email:row.submitted_by_email??row.created_by_email??null,
         current_version:row.current_version??null,scan_status:row.scan_status,
       })),
+      activities,
     });
   }catch(error){next(error);}
 });
@@ -309,6 +383,7 @@ dmsRouter.post('/dms/documents',requirePermission('dms:write',{allowedScopes:['t
       review_on:z.string().date().nullable().optional(),
       content_base64:z.string(),
       content_type:z.string().trim().min(1).max(160),
+      file_name:z.string().trim().max(240).optional(),
       retention_until:z.string().datetime({offset:true}).nullable().optional(),
       client_mutation_id:uuid,
     }).strict().refine(value=>
@@ -363,9 +438,9 @@ dmsRouter.post('/dms/documents',requirePermission('dms:write',{allowedScopes:['t
       const result=await withTransaction(client=>runIdempotentMutation<UploadReceipt>(client,receiptInput,async tx=>{
         const document=(await tx.query(`INSERT INTO dms_documents(id,tenant_id,site_id,employee_id,employee_document_category,customer_id,customer_document_category,title,description,document_number,document_type,responsible_employee_id,location_id,valid_from,valid_until,review_on,approval_status,created_by,created_session_id,device_id,nfc_device_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
           [documentId,req.user!.tenantId,documentSiteId,body.employee_id??null,body.employee_document_category??null,body.customer_id??null,body.customer_document_category??null,body.title,body.description??null,body.document_number??null,body.document_type??null,body.responsible_employee_id??null,body.location_id??null,body.valid_from??null,body.valid_until??null,body.review_on??null,'draft',req.user!.id,session(req),body.device_id??null,body.nfc_device_id??null])).rows[0];
-        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
-          VALUES($1,$2,$3,1,$4,$5,$6,$7,'quarantined',$8,$9,(SELECT device_id FROM sessions WHERE id=$9),$10) RETURNING *`,
-          [versionId,req.user!.tenantId,documentId,objectKey,content.byteLength,body.content_type,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
+        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
+          VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,'quarantined',$9,$10,(SELECT device_id FROM sessions WHERE id=$10),$11) RETURNING *`,
+          [versionId,req.user!.tenantId,documentId,objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
         return {document,version};
       }));
       if(result.replayed){
@@ -412,6 +487,11 @@ dmsRouter.patch('/dms/documents/:documentId',requireCsrf,requirePermission('dms:
       description:z.string().max(4000).nullable().optional(),
       document_number:z.string().trim().max(100).nullable().optional(),
       document_type:z.string().trim().max(160).nullable().optional(),
+      site_id:uuid.nullable().optional(),
+      customer_id:uuid.nullable().optional(),
+      employee_id:uuid.nullable().optional(),
+      employee_document_category:z.enum(['contract','qualification','training','instruction','personal','other']).nullable().optional(),
+      customer_document_category:z.enum(['contract','service','insurance','security_plan','correspondence','other']).nullable().optional(),
       responsible_employee_id:uuid.nullable().optional(),
       location_id:uuid.nullable().optional(),
       device_id:uuid.nullable().optional(),
@@ -419,24 +499,48 @@ dmsRouter.patch('/dms/documents/:documentId',requireCsrf,requirePermission('dms:
       valid_from:z.string().date().nullable().optional(),
       valid_until:z.string().date().nullable().optional(),
       review_on:z.string().date().nullable().optional(),
-    }).strict().refine(value=>Object.keys(value).length>0).refine(value=>!value.valid_from||!value.valid_until||value.valid_until>=value.valid_from).parse(req.body);
+    }).strict().refine(value=>Object.keys(value).length>0)
+      .refine(value=>!value.valid_from||!value.valid_until||value.valid_until>=value.valid_from)
+      .refine(value=>!(value.customer_id&&value.employee_id)).parse(req.body);
     const document=(await query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,documentId])).rows[0];
     if(!document)return res.status(404).json({error:'Dokument nicht gefunden'});
     if(document.document_status!=='active')return res.status(409).json({error:'Gelöschte Dokumente können nicht bearbeitet werden'});
-    siteAccess(req,document.site_id,'dms:write');
+    const nextCustomerId='customer_id' in body?body.customer_id:document.customer_id;
+    const nextEmployeeId='employee_id' in body?body.employee_id:document.employee_id;
+    if(nextCustomerId&&nextEmployeeId)return res.status(400).json({error:'Kunden- und Mitarbeiterzuordnung schließen sich aus'});
+    const nextSiteId='site_id' in body?body.site_id:document.site_id;
+    siteAccess(req,nextSiteId??null,'dms:write');
     if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
+    if(nextCustomerId&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
     if(body.responsible_employee_id){
       const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.responsible_employee_id])).rows[0];
       if(!employee)return res.status(400).json({error:'Verantwortlicher Mitarbeiter nicht gefunden'});
     }
+    if(body.site_id){
+      const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.site_id])).rows[0];
+      if(!site)return res.status(400).json({error:'Objekt nicht gefunden'});
+    }
+    if(body.customer_id){
+      const customer=(await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.customer_id])).rows[0];
+      if(!customer)return res.status(400).json({error:'Kunde nicht gefunden'});
+      if(nextSiteId&&!((await query('SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND site_id=$3',[req.user!.tenantId,body.customer_id,nextSiteId])).rows[0]))return res.status(400).json({error:'Objekt des Dokuments muss zum Kunden gehören'});
+      const category='customer_document_category' in body?body.customer_document_category:document.customer_document_category;
+      if(!category)return res.status(400).json({error:'Für ein Kundendokument ist eine Kategorie erforderlich'});
+    }
+    if(body.employee_id){
+      const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,body.employee_id])).rows[0];
+      if(!employee)return res.status(400).json({error:'Mitarbeiter nicht gefunden'});
+      const category='employee_document_category' in body?body.employee_document_category:document.employee_document_category;
+      if(!category)return res.status(400).json({error:'Für eine Personalunterlage ist eine Kategorie erforderlich'});
+    }
     if(body.location_id){
-      const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[req.user!.tenantId,document.site_id,body.location_id])).rows[0];
+      const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[req.user!.tenantId,nextSiteId,body.location_id])).rows[0];
       if(!location)return res.status(400).json({error:'Objektbereich nicht gefunden'});
     }
     if(body.device_id){
       const device=(await query('SELECT id,site_id FROM devices WHERE tenant_id=$1 AND id=$2 AND device_kind=\'operational\'',[req.user!.tenantId,body.device_id])).rows[0];
       if(!device)return res.status(400).json({error:'Gerät nicht gefunden'});
-      if(document.site_id&&device.site_id!==document.site_id)return res.status(400).json({error:'Gerät gehört zu einem anderen Objekt'});
+      if(nextSiteId&&device.site_id!==nextSiteId)return res.status(400).json({error:'Gerät gehört zu einem anderen Objekt'});
     }
     if(body.nfc_device_id){
       const device=(await query(`SELECT n.id,n.site_id,cp.site_id control_point_site_id FROM nfc_devices n
@@ -444,9 +548,9 @@ dmsRouter.patch('/dms/documents/:documentId',requireCsrf,requirePermission('dms:
         WHERE n.tenant_id=$1 AND n.id=$2`,[req.user!.tenantId,body.nfc_device_id])).rows[0];
       if(!device)return res.status(400).json({error:'NFC-Gerät nicht gefunden'});
       const deviceSiteId=(device.site_id??device.control_point_site_id??null) as string|null;
-      if(document.site_id&&deviceSiteId&&deviceSiteId!==document.site_id)return res.status(400).json({error:'NFC-Gerät gehört zu einem anderen Objekt'});
+      if(nextSiteId&&deviceSiteId&&deviceSiteId!==nextSiteId)return res.status(400).json({error:'NFC-Gerät gehört zu einem anderen Objekt'});
     }
-    const columns:Record<string,string>={title:'title',description:'description',document_number:'document_number',document_type:'document_type',responsible_employee_id:'responsible_employee_id',location_id:'location_id',device_id:'device_id',nfc_device_id:'nfc_device_id',valid_from:'valid_from',valid_until:'valid_until',review_on:'review_on'};
+    const columns:Record<string,string>={title:'title',description:'description',document_number:'document_number',document_type:'document_type',site_id:'site_id',customer_id:'customer_id',employee_id:'employee_id',employee_document_category:'employee_document_category',customer_document_category:'customer_document_category',responsible_employee_id:'responsible_employee_id',location_id:'location_id',device_id:'device_id',nfc_device_id:'nfc_device_id',valid_from:'valid_from',valid_until:'valid_until',review_on:'review_on'};
     const entries=Object.entries(body);
     const assignments=entries.map(([key],index)=>`${columns[key]}=$${index+3}`).join(',');
     const row=(await query(
@@ -467,8 +571,9 @@ dmsRouter.post('/dms/documents/:documentId/request-review',requirePermission('dm
     siteAccess(req,document.site_id??null,'dms:write');
     if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
     if(document.document_status!=='active'||!['draft','rejected'].includes(document.approval_status))return res.status(409).json({error:'Dokument kann nicht zur Prüfung eingereicht werden'});
-    const row=(await query(`UPDATE dms_documents SET approval_status='pending_approval',reviewed_at=NULL,approval_feedback=NULL,updated_at=now()
-      WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('draft','rejected') RETURNING *`,[req.user!.tenantId,documentId])).rows[0];
+    const row=(await query(`UPDATE dms_documents SET approval_status='pending_approval',reviewed_at=NULL,approval_feedback=NULL,
+      submitted_at=now(),submitted_by=$3,updated_at=now()
+      WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('draft','rejected') RETURNING *`,[req.user!.tenantId,documentId,req.user!.id])).rows[0];
     if(!row)return res.status(409).json({error:'Dokument wurde zwischenzeitlich geändert'});
     await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.review_requested','dms_document',documentId,{previous_status:document.approval_status});
     res.json({...row,...classifyDocument(row)});
@@ -489,14 +594,18 @@ dmsRouter.post('/dms/documents/:documentId/approve',requirePermission('dms:write
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${req.user!.tenantId}:${documentId}`]);
       const current=(await tx.query('SELECT * FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
       if(!current)throw Object.assign(new Error('Dokument nicht gefunden'),{status:404,expose:true});
-      if(current.created_by===req.user!.id&&req.user!.isSystemAdmin!==true)throw Object.assign(new Error('Hochladende dürfen eigene Dokumente nicht freigeben'),{status:403,expose:true});
+      // Unabhängige Prüfung: auch Systemadministratoren dürfen eigene Uploads
+      // nicht freigeben. Es gibt keine Ausnahme, die einer Rolle implizit ein
+      // Sonderrecht gibt.
+      if(current.created_by===req.user!.id)throw Object.assign(new Error('Hochladende dürfen eigene Dokumente nicht freigeben'),{status:403,expose:true});
       if(current.document_status!=='active'||!['draft','pending_approval','rejected'].includes(current.approval_status))throw Object.assign(new Error('Dokument befindet sich nicht in einem freigabefähigen Status'),{status:409,expose:true});
       const latest=(await tx.query(`SELECT * FROM dms_versions WHERE tenant_id=$1 AND document_id=$2 AND lifecycle_state='available' ORDER BY version_no DESC LIMIT 1`,[req.user!.tenantId,documentId])).rows[0];
       if(!latest||latest.lifecycle_state!=='available')throw Object.assign(new Error('Für die Freigabe ist keine freigegebene Dokumentversion verfügbar'),{status:409,expose:true});
-      const row=(await tx.query(`UPDATE dms_documents SET approval_status='approved',approved_by=$3,approved_at=now(),reviewed_at=now(),rejection_reason=NULL,updated_at=now()
+      const row=(await tx.query(`UPDATE dms_documents SET approval_status='approved',approved_by=$3,approved_at=now(),reviewed_at=now(),
+        rejection_reason=NULL,approval_feedback=$5,approved_version_id=$6,updated_at=now()
         WHERE tenant_id=$1 AND id=$2 AND approval_status<>'approved'
           AND NOT EXISTS (SELECT 1 FROM dms_versions v WHERE v.tenant_id=$1 AND v.document_id=$2 AND v.version_no>$4 AND v.lifecycle_state='available')
-        RETURNING *`,[req.user!.tenantId,documentId,req.user!.id,latest.version_no])).rows[0];
+        RETURNING *`,[req.user!.tenantId,documentId,req.user!.id,latest.version_no,body.feedback??null,latest.id])).rows[0];
       if(!row)throw Object.assign(new Error('Dokument wurde zwischenzeitlich geändert'),{status:409,expose:true});
       return {row,latest,previous:current.approval_status};
     });
@@ -516,7 +625,8 @@ dmsRouter.post('/dms/documents/:documentId/return-for-revision',requirePermissio
     if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
     if(document.created_by===req.user!.id&&req.user!.isSystemAdmin!==true)return res.status(403).json({error:'Hochladende dürfen über eigene Dokumente nicht entscheiden'});
     if(document.document_status!=='active'||!['pending_approval','approved'].includes(document.approval_status))return res.status(409).json({error:'Dokument kann nicht zur Überarbeitung zurückgegeben werden'});
-    const row=(await query(`UPDATE dms_documents SET approval_status='rejected',approval_feedback=$3,rejection_reason=$3,reviewed_at=now(),approved_by=NULL,approved_at=NULL,updated_at=now()
+    const row=(await query(`UPDATE dms_documents SET approval_status='rejected',approval_feedback=$3,rejection_reason=$3,reviewed_at=now(),
+      approved_by=NULL,approved_at=NULL,approved_version_id=NULL,updated_at=now()
       WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND approval_status IN ('pending_approval','approved') RETURNING *`,[req.user!.tenantId,documentId,body.reason])).rows[0];
     if(!row)return res.status(409).json({error:'Dokument wurde zwischenzeitlich geändert'});
     await recordAudit(req.user!.tenantId,req.user!.id,'dms.document.returned_for_revision','dms_document',documentId,{previous_status:document.approval_status,reason:body.reason});
@@ -532,7 +642,7 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
     if(document.document_status!=='active')return res.status(409).json({error:'Gelöschte Dokumente können keine neue Version erhalten'});
     if(document.customer_id&&!customerDocumentPermission(req,'customer_documents:write'))return res.status(403).json({error:'Unzureichende Berechtigungen für Kundendokumente'});
     siteAccess(req,document.site_id??null,'dms:write');
-    const body=z.object({content_base64:z.string(),content_type:z.string().trim().min(1).max(160),retention_until:z.string().datetime({offset:true}).nullable().optional(),client_mutation_id:uuid}).strict().parse(req.body);
+    const body=z.object({content_base64:z.string(),content_type:z.string().trim().min(1).max(160),file_name:z.string().trim().max(240).optional(),retention_until:z.string().datetime({offset:true}).nullable().optional(),client_mutation_id:uuid}).strict().parse(req.body);
     const content=decodeContent(body.content_base64);validateDmsUpload(content,body.content_type,env.DMS_MAX_BYTES,allowedTypes);
     const versionId=randomUUID();const objectKey=`${req.user!.tenantId}/${documentId}/${versionId}`;await dmsStorage.put(objectKey,content,body.content_type);
     type VersionReceipt=Record<string,unknown>&{state?:'rejected'|'scan_provider_error';error?:string;signature?:string|null};
@@ -543,15 +653,15 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
         const locked=(await tx.query('SELECT id,document_status,approval_status FROM dms_documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[req.user!.tenantId,documentId])).rows[0];
         if(!locked||locked.document_status!=='active')throw Object.assign(new Error('Dokument nicht verfügbar'),{status:409,expose:true});
         const current=(await tx.query<{current:number|null}>('SELECT MAX(version_no) AS current FROM dms_versions WHERE tenant_id=$1 AND document_id=$2',[req.user!.tenantId,documentId])).rows[0]?.current;
-        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'quarantined',$9,$10,(SELECT device_id FROM sessions WHERE id=$10),$11) RETURNING *`,
-          [versionId,req.user!.tenantId,documentId,nextDmsVersion(current??undefined),objectKey,content.byteLength,body.content_type,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
+        const version=(await tx.query(`INSERT INTO dms_versions(id,tenant_id,document_id,version_no,object_key,size_bytes,content_type,original_filename,sha256,lifecycle_state,uploaded_by,uploaded_session_id,uploaded_device_id,retention_until)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'quarantined',$10,$11,(SELECT device_id FROM sessions WHERE id=$11),$12) RETURNING *`,
+          [versionId,req.user!.tenantId,documentId,nextDmsVersion(current??undefined),objectKey,content.byteLength,body.content_type,body.file_name??null,sha256(content),req.user!.id,session(req),body.retention_until??null])).rows[0];
         // Neue Inhalte dürfen nicht unter dem alten Freigabestempel veröffentlicht
         // werden: die Freigabe wird mit dem Anlegen der Version in derselben
         // Transaktion entzogen und muss erneut durch den Workflow erfolgen.
         const invalidated=(await tx.query(`UPDATE dms_documents
           SET approval_status='pending_approval',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,
-              approval_feedback=NULL,rejection_reason=NULL,updated_at=now()
+              approval_feedback=NULL,rejection_reason=NULL,approved_version_id=NULL,updated_at=now()
           WHERE tenant_id=$1 AND id=$2 AND approval_status='approved' RETURNING id`,
           [req.user!.tenantId,documentId])).rows[0];
         return {...version,approval_invalidated:Boolean(invalidated)};
@@ -597,7 +707,7 @@ dmsRouter.post('/dms/documents/:documentId/versions',requirePermission('dms:writ
 dmsRouter.get('/dms/documents/:documentId/history',requirePermission('dms:read',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   try{
     const documentId=uuid.parse(String(req.params.documentId));
-    await dmsDocumentForAction(req,documentId,'dms:write');
+    await dmsDocumentForAction(req,documentId,'dms:read');
     const rows=(await query(`SELECT a.id,a.event_type,a.entity_type,a.entity_id,a.details,a.created_at,
       u.email actor_email
       FROM audit_events a LEFT JOIN users u ON u.id=a.actor_user_id
@@ -620,10 +730,10 @@ async function changeDocumentState(req:Request,res:Response,next:NextFunction,ta
       reason=body.reason;
     }
     const update=target==='archive'
-      ? `approval_status='archived',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approval_feedback=NULL`
+      ? `approval_status='archived',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approval_feedback=NULL,approved_version_id=NULL`
       : target==='restore'
-        ? `approval_status='draft',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approval_feedback=NULL,rejection_reason=NULL`
-        : `document_status='deleted',deleted_at=now(),approval_status='draft',approved_by=NULL,approved_at=NULL,reviewed_at=NULL`;
+        ? `approval_status='draft',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approval_feedback=NULL,rejection_reason=NULL,approved_version_id=NULL`
+        : `document_status='deleted',deleted_at=now(),approval_status='draft',approved_by=NULL,approved_at=NULL,reviewed_at=NULL,approved_version_id=NULL`;
     const guard=target==='archive'?"approval_status<>'archived'":target==='restore'?"approval_status='archived'":"document_status='active'";
     const row=(await query(`UPDATE dms_documents SET ${update},updated_at=now()
       WHERE tenant_id=$1 AND id=$2 AND document_status='active' AND ${guard} RETURNING *`,[req.user!.tenantId,documentId])).rows[0];

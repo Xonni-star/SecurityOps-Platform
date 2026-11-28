@@ -1,6 +1,6 @@
-import {ChangeEvent,FormEvent,useEffect,useMemo,useRef,useState} from 'react';
+import {ChangeEvent,FormEvent,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {useSearchParams} from 'react-router-dom';
-import {api,csrf,hasPermission} from '../lib/api';
+import {api,csrf,hasPermission,storedUser} from '../lib/api';
 import {formatDate,formatDateTime,formatNumber} from '../lib/format';
 import {isUuid} from '../lib/validation';
 import {requiredUuidMessage} from '../lib/text';
@@ -10,7 +10,7 @@ import {Badge,EmptyState,ErrorState,LoadingSkeleton,Modal,Pagination,ResponsiveT
 type Version={
   id:string;version_no:number;size_bytes:number;content_type:string;lifecycle_state:string;
   rejection_reason:string|null;created_at:string;scanned_at:string|null;retention_until:string|null;
-  sha256?:string;uploaded_by?:string;
+  sha256?:string;uploaded_by?:string;original_filename?:string|null;
 };
 type DmsDocument={
   id:string;title:string;description:string|null;site_id:string|null;customer_id:string|null;
@@ -19,30 +19,42 @@ type DmsDocument={
   valid_from:string|null;valid_until:string|null;review_on:string|null;approved_at:string|null;
   reviewed_at:string|null;approval_feedback:string|null;rejection_reason:string|null;
   versions:Version[];current_version:Version|null;site_name:string|null;customer_name:string|null;
-  employee_name:string|null;responsible_employee_name:string|null;created_by_email:string|null;
+  employee_name:string|null;responsible_employee_name:string|null;created_by:string|null;created_by_email:string|null;
+  submitted_at:string|null;submitted_by:string|null;submitted_by_email:string|null;
+  approved_by:string|null;approved_by_email:string|null;approved_version_id:string|null;approved_version_no:number|null;
+  location_name:string|null;device_name:string|null;nfc_device_name:string|null;
   computed_status:string;status_label:string;expiry_bucket:string;days_until_expiry:number|null;
   review_state:string;has_available_version:boolean;is_approved:boolean;is_currently_valid:boolean;
   is_reviewed:boolean;scan_status:string;
 };
 type NamedOption={id:string;name:string};
+type Preview={url:string;name:string;contentType:string;text?:string};
 type Stats={
   total:number;approved:number;draft:number;pending_approval:number;returned:number;archived:number;
-  expired:number;expiring_30d:number;missing_file:number;scan_pending:number;quarantined:number;review_due:number;
+  expired:number;expiring_30d:number;missing_file:number;scan_pending:number;scan_error:number;quarantined:number;
+  review_due:number;review_overdue:number;frist_today:number;frist_7d:number;frist_30d:number;frist_overdue:number;
 };
 type FilterOptions={sites:NamedOption[];customers:NamedOption[];employees:NamedOption[];responsible_employees:NamedOption[];types:string[];document_numbers:string[]};
 type QueryResponse={rows:DmsDocument[];total:number;page:number;pages:number;page_size:number;stats:Stats;filter_options:FilterOptions};
 type HistoryRow={id:string;event_type:string;entity_type:string|null;entity_id:string|null;details:Record<string,unknown>;created_at:string;actor_email:string|null};
-type ApprovalRow={id:string;title:string;document_type:string|null;created_by_email:string|null;site_name:string|null;customer_name:string|null;created_at:string;current_version:Version|null;scan_status:string};
+type ActivityRow={id:string;event_type:string;entity_type:string|null;entity_id:string|null;details:Record<string,unknown>;created_at:string;actor_email:string|null};
+type OverviewResponse={approvals:ApprovalRow[];activities:ActivityRow[];stats:Stats};
+type ApprovalRow={
+  id:string;title:string;document_number:string|null;document_type:string|null;
+  created_by:string|null;created_by_email:string|null;site_name:string|null;customer_name:string|null;
+  created_at:string;submitted_at:string|null;submitted_by_email:string|null;
+  current_version:Version|null;scan_status:string;
+};
 
 type Filters={
   q:string;site_id:string;customer_id:string;employee_id:string;document_type:string;document_number:string;
-  approval_status:string;scan_status:string;validity:string;created_from:string;created_to:string;
+  approval_status:string;scan_status:string;validity:string;review_status:string;created_from:string;created_to:string;
   expiry_from:string;expiry_to:string;sort:string;order:string;page_size:string;include_deleted:boolean;
 };
 
 const emptyFilters:Filters={
   q:'',site_id:'',customer_id:'',employee_id:'',document_type:'',document_number:'',
-  approval_status:'',scan_status:'',validity:'',created_from:'',created_to:'',expiry_from:'',expiry_to:'',
+  approval_status:'',scan_status:'',validity:'',review_status:'',created_from:'',created_to:'',expiry_from:'',expiry_to:'',
   sort:'created_at',order:'desc',page_size:'25',include_deleted:false,
 };
 
@@ -54,6 +66,17 @@ const scanLabels:Record<string,string>={
 };
 const validityLabels:Record<string,string>={
   valid:'Gültig',expiring:'Läuft bald ab',expired:'Abgelaufen',not_yet_valid:'Noch nicht gültig',undefined:'Ohne Ablaufdatum',
+};
+const reviewLabels:Record<string,string>={
+  due:'Prüfung fällig',overdue:'Prüfung überfällig',due_soon:'Bald prüfpflichtig',pending:'In Prüfung',none:'Keine Prüfung fällig',
+};
+const activityLabels:Record<string,string>={
+  'dms.document.created':'Dokument hochgeladen','dms.document.version':'Neue Fassung hochgeladen',
+  'dms.document.review_requested':'Zur Prüfung eingereicht','dms.document.approved':'Freigegeben',
+  'dms.document.returned_for_revision':'Zur Überarbeitung zurückgegeben','dms.document.archived':'Archiviert',
+  'dms.document.restored':'Wiederhergestellt','dms.document.deleted':'Gelöscht',
+  'dms.document.updated':'Metadaten geändert','dms.document.downloaded':'Fassung heruntergeladen',
+  'dms.document.previewed':'Fassung in der Vorschau geöffnet',
 };
 
 function toneForStatus(status:string):'good'|'warning'|'critical'|'info'|'neutral'{
@@ -104,13 +127,18 @@ export function Dms(){
   const [page,setPage]=useState(1);
   const [data,setData]=useState<QueryResponse|null>(null);
   const [approvals,setApprovals]=useState<ApprovalRow[]>([]);
+  const [activities,setActivities]=useState<ActivityRow[]>([]);
+  const [detailLoading,setDetailLoading]=useState(false);
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
   const [success,setSuccess]=useState('');
   const [selected,setSelected]=useState<DmsDocument|null>(null);
   const [history,setHistory]=useState<HistoryRow[]>([]);
-  const [preview,setPreview]=useState<{url:string;name:string}|null>(null);
+  const [preview,setPreview]=useState<Preview|null>(null);
+  const [previewZoom,setPreviewZoom]=useState(100);
+  const [previewFullscreen,setPreviewFullscreen]=useState(false);
   const [reason,setReason]=useState('');
+  const [feedback,setFeedback]=useState('');
   const [reasonAction,setReasonAction]=useState<'return'|'delete'|null>(null);
   const [busy,setBusy]=useState(false);
 
@@ -144,46 +172,98 @@ export function Dms(){
 
   const canWrite=hasPermission('dms:write');
   const canDelete=hasPermission('dms:delete');
+  const currentUser=storedUser();
   const query=useMemo(()=>queryString(filters,page),[filters,page]);
+  const loadSequence=useRef(0);
+  const loadAbort=useRef<AbortController|null>(null);
 
-  const load=async()=>{
+  const load=useCallback(async()=>{
+    const sequence=++loadSequence.current;
+    loadAbort.current?.abort();
+    const controller=new AbortController();loadAbort.current=controller;
     setLoading(true);setError('');
     try{
       const [result,overview,siteRows,customerRows,employeeRows]=await Promise.all([
-        api<QueryResponse>(`/dms/documents/query?${query}`),
-        api<{approvals:ApprovalRow[]}>(`/dms/overview?${query}`),
-        hasPermission('sites:read')?api<NamedOption[]>('/sites'):Promise.resolve([]),
-        hasPermission('customers:read')?api<NamedOption[]>('/customers'):Promise.resolve([]),
-        hasPermission('employees:read')?api<NamedOption[]>('/employees'):Promise.resolve([]),
+        api<QueryResponse>(`/dms/documents/query?${query}`,{signal:controller.signal}),
+        api<OverviewResponse>(`/dms/overview?${query}`,{signal:controller.signal}),
+        hasPermission('sites:read')?api<NamedOption[]>('/sites',{signal:controller.signal}):Promise.resolve([]),
+        hasPermission('customers:read')?api<NamedOption[]>('/customers',{signal:controller.signal}):Promise.resolve([]),
+        hasPermission('employees:read')?api<NamedOption[]>('/employees',{signal:controller.signal}):Promise.resolve([]),
       ]);
+      // Verspätete Antworten früherer Filter dürfen den aktuellen Stand nicht überschreiben.
+      if(controller.signal.aborted||sequence!==loadSequence.current)return;
       if(!result)throw new Error('Die Dokumentliste konnte nicht geladen werden.');
-      setData(result);setApprovals(overview?.approvals??[]);
+      setData(result);setApprovals(overview?.approvals??[]);setActivities(overview?.activities??[]);
       setSites(result.filter_options?.sites??siteRows??[]);
       setCustomers(result.filter_options?.customers??customerRows??[]);
       setEmployees(result.filter_options?.employees??employeeRows??[]);
-    }catch(cause){setError((cause as Error).message);}
-    finally{setLoading(false);}
-  };
+    }catch(cause){
+      if(controller.signal.aborted||sequence!==loadSequence.current)return;
+      setError((cause as Error).message);
+    }finally{
+      if(sequence===loadSequence.current)setLoading(false);
+    }
+  },[query]);
 
-  useEffect(()=>{void load();},[query]);
+  // Suche entprellen, damit nicht pro Tastendruck eine Anfrage startet.
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>{void load();},250);
+    return ()=>window.clearTimeout(timer);
+  },[load]);
+
+  useEffect(()=>()=>loadAbort.current?.abort(),[]);
+
+  const loadHistory=async(id:string)=>{
+    try{setHistory((await api<HistoryRow[]>(`/dms/documents/${id}/history`))??[]);}
+    catch(cause){setError((cause as Error).message);setHistory([]);}
+  };
 
   const focusedId=searchParams.get('document');
   useEffect(()=>{
-    if(!focusedId||!data?.rows.length){if(!focusedId)setSelected(null);return;}
-    const row=data.rows.find(item=>item.id===focusedId);
-    if(row)setSelected(row);
-  },[focusedId,data]);
+    if(!focusedId){setSelected(null);return;}
+    // Die Akte wird immer direkt per ID geladen – auch wenn das Dokument nicht
+    // auf der aktuellen Seite oder unter den aktiven Filtern sichtbar ist.
+    if(selected?.id===focusedId)return;
+    let cancelled=false;
+    setDetailLoading(true);
+    api<DmsDocument>(`/dms/documents/${focusedId}`).then(async row=>{
+      if(cancelled)return;
+      if(!row)throw new Error('Die Dokumentenakte konnte nicht geladen werden.');
+      setSelected(row);
+      await loadHistory(focusedId);
+    }).catch(cause=>{
+      if(cancelled)return;
+      setSelected(null);setError((cause as Error).message);
+    }).finally(()=>{if(!cancelled)setDetailLoading(false);});
+    return ()=>{cancelled=true;};
+    // Der Effekt hängt nur an der ID; manuelle Aufrufe setzen `selected` selbst.
+  },[focusedId]);
 
   const openDetails=async(row:DmsDocument)=>{
-    setSelected(row);setError('');setSuccess('');
+    setSelected(row);setError('');setSuccess('');setPreview(null);
     const next=new URLSearchParams(searchParams);next.set('document',row.id);
     setSearchParams(next,{replace:true});
-    if(!canWrite){setHistory([]);return;}
-    try{setHistory((await api<HistoryRow[]>(`/dms/documents/${row.id}/history`))??[]);}
-    catch(cause){setError((cause as Error).message);setHistory([]);}
+    await loadHistory(row.id);
+  };
+
+  const openDetailsById=async(id:string)=>{
+    setError('');setSuccess('');setDetailLoading(true);setPreview(null);
+    try{
+      const row=await api<DmsDocument>(`/dms/documents/${id}`);
+      if(!row)throw new Error('Die Dokumentenakte konnte nicht geladen werden.');
+      setSelected(row);setHistory([]);
+      const next=new URLSearchParams(searchParams);next.set('document',id);
+      setSearchParams(next,{replace:true});
+      await loadHistory(id);
+    }catch(cause){setError((cause as Error).message);}
+    finally{setDetailLoading(false);}
+  };
+  const closePreview=()=>{
+    if(preview)URL.revokeObjectURL(preview.url);
+    setPreview(null);setPreviewZoom(100);setPreviewFullscreen(false);
   };
   const closeDetails=()=>{
-    setSelected(null);setPreview(null);setReason('');setReasonAction(null);
+    setSelected(null);closePreview();setReason('');setReasonAction(null);
     const next=new URLSearchParams(searchParams);next.delete('document');
     setSearchParams(next,{replace:true});
   };
@@ -198,6 +278,13 @@ export function Dms(){
       return updated;
     }catch(cause){setError((cause as Error).message);return null;}
     finally{setBusy(false);}
+  };
+
+  const isOwnUpload=(createdBy:string|null|undefined)=>!!currentUser?.id&&createdBy===currentUser.id;
+
+  const approveFromList=async(id:string)=>{
+    const updated=await mutate(`/dms/documents/${id}/approve`,{feedback:null});
+    if(updated)await openDetailsById(id);
   };
 
   const upload=async(event:FormEvent)=>{
@@ -222,7 +309,7 @@ export function Dms(){
         document_number:documentNumber||null,document_type:documentType||null,
         valid_from:validFrom||null,valid_until:validUntil||null,review_on:reviewOn||null,
         retention_until:retentionUntil?new Date(`${retentionUntil}T23:59:59`).toISOString():null,
-        content_type:file.type,content_base64:content,client_mutation_id:mutationId,
+        content_type:file.type,file_name:file.name,content_base64:content,client_mutation_id:mutationId,
       })});
       setUploadProgress(100);
       setSuccess('Das Dokument wurde hochgeladen und durchläuft die Virenprüfung.');
@@ -244,7 +331,7 @@ export function Dms(){
       const content=await toBase64(versionFile,setVersionProgress,controller.signal);
       setVersionProgress(95);
       const updated=await api<Version>(`/dms/documents/${selected.id}/versions`,{method:'POST',signal:controller.signal,body:JSON.stringify({
-        content_base64:content,content_type:versionFile.type,
+        content_base64:content,content_type:versionFile.type,file_name:versionFile.name,
         retention_until:retentionUntil?new Date(`${retentionUntil}T23:59:59`).toISOString():null,
         client_mutation_id:mutationId,
       })});
@@ -257,6 +344,9 @@ export function Dms(){
     finally{setVersionUploading(false);versionAbort.current=null;}
   };
 
+  const safeDownloadName=(row:DmsDocument,version:Version)=>
+    `${(version.original_filename??row.title).replace(/[^a-zA-Z0-9._-]+/g,'_')||'dokument'}-v${version.version_no}`;
+
   const download=async(row:DmsDocument,version:Version,inline=false)=>{
     try{
       const response=await fetch(`/api/v1/dms/documents/${row.id}/versions/${version.id}/${inline?'preview':'download'}`,{
@@ -266,12 +356,15 @@ export function Dms(){
       const blob=await response.blob();
       if(inline){
         if(preview)URL.revokeObjectURL(preview.url);
-        setPreview({url:URL.createObjectURL(blob),name:row.title});
+        const contentType=version.content_type;
+        const text=contentType==='text/plain'?await blob.text():undefined;
+        setPreview({url:URL.createObjectURL(blob),name:safeDownloadName(row,version),contentType,text});
+        setPreviewZoom(100);setPreviewFullscreen(false);
         return;
       }
       const url=URL.createObjectURL(blob);
       const link=window.document.createElement('a');
-      link.href=url;link.download=`${row.title.replace(/[^a-zA-Z0-9._-]+/g,'_')||'dokument'}-v${version.version_no}`;
+      link.href=url;link.download=safeDownloadName(row,version);
       link.click();URL.revokeObjectURL(url);
       setSuccess('Der Download wurde im Audit protokolliert.');
     }catch(cause){setError((cause as Error).message);}
@@ -312,12 +405,22 @@ export function Dms(){
     ['Läuft bald ab',stats?.expiring_30d??0,{validity:'expiring'}],
     ['Datei fehlt',stats?.missing_file??0,{scan_status:'missing'}],
     ['Virenprüfung offen',stats?.scan_pending??0,{scan_status:'scanning'}],
-    ['In Quarantäne',stats?.quarantined??0,{scan_status:'quarantined'}],
-    ['Prüfung fällig',stats?.review_due??0,{}],
+    ['Virenscanfehler',stats?.scan_error??0,{scan_status:'rejected'}],
+    ['Prüfung fällig',stats?.review_due??0,{review_status:'due'}],
+    ['Prüfung überfällig',stats?.review_overdue??0,{review_status:'overdue'}],
+  ];
+  const deadlines:[string,number][]=[
+    ['Heute fällig',stats?.frist_today??0],
+    ['Innerhalb 7 Tage',stats?.frist_7d??0],
+    ['Innerhalb 30 Tage',stats?.frist_30d??0],
+    ['Überfällig',stats?.frist_overdue??0],
   ];
   const activeKpi=(patch:Partial<Filters>)=>Object.entries(patch).every(([key,value])=>filters[key as keyof Filters]===value);
 
-  const downloadable=(row:DmsDocument)=>row.document_status==='active'&&row.is_approved&&row.scan_status==='available'&&row.current_version;
+  // Download und Vorschau folgen genau der freigegebenen Fassung – nicht
+  // automatisch der höchsten Fassung, wenn Metadaten zwischenzeitlich weichen.
+  const releasedVersion=(row:DmsDocument)=>row.versions?.find(version=>version.id===(row.approved_version_id??row.current_version?.id))??null;
+  const downloadable=(row:DmsDocument)=>row.document_status==='active'&&row.is_approved&&row.scan_status==='available'&&releasedVersion(row)!==null;
 
   return <section className="dms-page">
     <h2>Dokumentenmanagement</h2>
@@ -334,6 +437,28 @@ export function Dms(){
           </button>
         </article>)}
       </div>
+    </Section>
+
+    <Section id="dms-fristen" title="Fristen und Sicherheit" description="Die Fristen beziehen sich auf das Gültigkeitsende und werden in Europe/Berlin berechnet. Jedes Dokument wird genau einem Zeitraum zugeordnet.">
+      <div className="ops-kpis">
+        {deadlines.map(([label,value])=><article className="ops-kpi" key={label}>
+          <strong>{formatNumber(value)}</strong><span>{label}</span>
+        </article>)}
+      </div>
+      <p className="muted">{formatNumber(stats?.quarantined??0)} Dokumente befinden sich in Quarantäne und können nicht heruntergeladen werden.</p>
+    </Section>
+
+    <Section id="dms-aktivitaeten" title="Aktuelle Aktivitäten" description="Die letzten protokollierten DMS-Vorgänge aus Ihrer autorisierten Sicht.">
+      {detailLoading?<LoadingSkeleton rows={3}/>:activities.length===0?<EmptyState>Keine aktuellen Aktivitäten vorhanden.</EmptyState>:<ul className="dms-activity-list">
+        {activities.slice(0,8).map(item=>{
+          const documentId=item.entity_type==='dms_document'?item.entity_id:null;
+          const label=activityLabels[item.event_type]??item.event_type;
+          return <li key={item.id}>
+            <strong>{formatDateTime(item.created_at)}</strong> · {label} · {item.actor_email??'System'}
+            {documentId&&<button type="button" className="ops-secondary" onClick={()=>void openDetailsById(documentId)}>Akte öffnen</button>}
+          </li>;
+        })}
+      </ul>}
     </Section>
 
     <Section id="dms-upload" title="Dokument hochladen" description="Erlaubt sind PDF, JPEG, PNG, WebP und Textdateien bis zur konfigurierten Höchstgröße. Der Upload ist wiederholbar, ohne doppelte Fassungen zu erzeugen.">
@@ -382,16 +507,26 @@ export function Dms(){
       </form>}
     </Section>
 
-    <Section id="dms-freigaben" title="Offene Freigaben" description={`${formatNumber(approvals.length)} Dokumente warten derzeit auf Prüfung und Freigabe.`}>
-      {approvals.length===0?<EmptyState>Keine offenen Freigaben.</EmptyState>:<ul className="dms-approval-list">
-        {approvals.map(row=><li key={row.id}>
-          <button type="button" onClick={()=>{
-            const full=data?.rows.find(item=>item.id===row.id);
-            if(full)void openDetails(full);
-          }}>{row.title}</button>
-          <span>{row.customer_name??row.site_name??'Ohne Zuordnung'} · {row.created_by_email??'Unbekannt'} · {formatDateTime(row.created_at)}</span>
-        </li>)}
-      </ul>}
+    <Section id="dms-freigaben" title="Offene Freigaben" description={`${formatNumber(approvals.length)} Dokumente warten derzeit auf Prüfung und Freigabe. Die Akte wird unabhängig von Suche und Pagination direkt über ihre ID geladen.`}>
+      {approvals.length===0?<EmptyState>Keine offenen Freigaben.</EmptyState>:<ResponsiveTable<ApprovalRow>
+        caption="Offene Freigaben"
+        rows={approvals}
+        rowKey={row=>row.id}
+        columns={[
+          {key:'title',label:'Dokument',render:row=><><button type="button" onClick={()=>void openDetailsById(row.id)}>{row.title}</button><small>{row.document_number??row.document_type??'–'}</small></>},
+          {key:'customer',label:'Kunde',render:row=>row.customer_name??'–'},
+          {key:'site',label:'Objekt',render:row=>row.site_name??'–'},
+          {key:'creator',label:'Erstellt von',render:row=>row.created_by_email??'Unbekannt'},
+          {key:'submitted',label:'Eingereicht am',render:row=>formatDateTime(row.submitted_at??row.created_at)},
+          {key:'version',label:'Fassung',render:row=>row.current_version?`v${row.current_version.version_no}`:'–'},
+          {key:'scan',label:'Virenscan',render:row=><Badge tone={row.scan_status==='available'?'good':row.scan_status==='rejected'?'critical':'warning'}>{scanLabels[row.scan_status]??row.scan_status}</Badge>},
+          {key:'actions',label:'Aktion',render:row=><div className="dms-row-actions">
+            <button type="button" className="ops-secondary" onClick={()=>void openDetailsById(row.id)}>Akte öffnen</button>
+            {canWrite&&!isOwnUpload(row.created_by)&&<button type="button" disabled={busy} onClick={()=>void approveFromList(row.id)}>Freigeben</button>}
+          </div>},
+        ]}
+      />}
+      <p className="muted">Eine Freigabe durch die einreichende Person ist nicht möglich; die Prüfung erfolgt immer unabhängig.</p>
     </Section>
 
     <Section id="dms-liste" title="Dokumente" description="Suche, Filter, Sortierung und Seitennavigation werden serverseitig ausgeführt.">
@@ -421,10 +556,13 @@ export function Dms(){
         <label>Gültigkeit<select value={filters.validity} onChange={event=>setFilters({...filters,validity:event.target.value})}>
           <option value="">Alle</option>{Object.entries(validityLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>
+        <label>Prüfstatus<select value={filters.review_status} onChange={event=>setFilters({...filters,review_status:event.target.value})}>
+          <option value="">Alle</option>{Object.entries(reviewLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
         <label>Erstellt ab<input type="date" value={filters.created_from} onChange={event=>setFilters({...filters,created_from:event.target.value})}/></label>
         <label>Erstellt bis<input type="date" value={filters.created_to} onChange={event=>setFilters({...filters,created_to:event.target.value})}/></label>
-        <label>Gültig ab<input type="date" value={filters.expiry_from} onChange={event=>setFilters({...filters,expiry_from:event.target.value})}/></label>
-        <label>Gültig bis<input type="date" value={filters.expiry_to} onChange={event=>setFilters({...filters,expiry_to:event.target.value})}/></label>
+        <label>Ablauf ab<input type="date" value={filters.expiry_from} onChange={event=>setFilters({...filters,expiry_from:event.target.value})}/></label>
+        <label>Ablauf bis<input type="date" value={filters.expiry_to} onChange={event=>setFilters({...filters,expiry_to:event.target.value})}/></label>
         <label>Sortierung<select value={filters.sort} onChange={event=>setFilters({...filters,sort:event.target.value})}>
           <option value="created_at">Erstellungsdatum</option><option value="updated_at">Änderungsdatum</option>
           <option value="title">Titel</option><option value="document_number">Dokumentnummer</option>
@@ -461,8 +599,8 @@ export function Dms(){
             {key:'actions',label:'Aktionen',render:row=><div className="dms-row-actions">
               <button type="button" className="ops-secondary" onClick={()=>void openDetails(row)}>Details</button>
               {downloadable(row)&&<>
-                <button type="button" className="ops-secondary" onClick={()=>void download(row,row.current_version!,true)}>Vorschau</button>
-                <button type="button" onClick={()=>void download(row,row.current_version!,false)}>Download</button>
+                <button type="button" className="ops-secondary" onClick={()=>void download(row,releasedVersion(row)!,true)}>Vorschau</button>
+                <button type="button" onClick={()=>void download(row,releasedVersion(row)!,false)}>Download</button>
               </>}
             </div>},
           ]}
@@ -483,13 +621,19 @@ export function Dms(){
         {selected.approval_feedback&&<p>Freigabevermerk: {selected.approval_feedback}</p>}
         <div className="ops-grid">
           <div><strong>Objekt:</strong> {selected.site_name??'–'}</div>
+          <div><strong>Objektbereich:</strong> {selected.location_name??'–'}</div>
           <div><strong>Kunde:</strong> {selected.customer_name??'–'}</div>
           <div><strong>Mitarbeiter:</strong> {selected.employee_name??'–'}</div>
           <div><strong>Verantwortlich:</strong> {selected.responsible_employee_name??'–'}</div>
+          <div><strong>Gerät:</strong> {selected.device_name??'–'}</div>
+          <div><strong>NFC-Gerät:</strong> {selected.nfc_device_name??'–'}</div>
           <div><strong>Gültig ab:</strong> {formatDate(selected.valid_from)}</div>
           <div><strong>Gültig bis:</strong> {formatDate(selected.valid_until)}</div>
           <div><strong>Nächste Prüfung:</strong> {formatDate(selected.review_on)}</div>
-          <div><strong>Freigegeben am:</strong> {formatDateTime(selected.approved_at)}</div>
+          <div><strong>Prüfstatus:</strong> {reviewLabels[selected.review_state]??selected.review_state}</div>
+          <div><strong>Eingereicht am:</strong> {formatDateTime(selected.submitted_at)}{selected.submitted_by_email?` · ${selected.submitted_by_email}`:''}</div>
+          <div><strong>Freigegeben am:</strong> {formatDateTime(selected.approved_at)}{selected.approved_by_email?` · ${selected.approved_by_email}`:''}</div>
+          <div><strong>Freigegebene Fassung:</strong> {selected.approved_version_no?`v${selected.approved_version_no}`:'–'}</div>
           <div><strong>Erstellt von:</strong> {selected.created_by_email??'–'}</div>
           <div><strong>Letzte Änderung:</strong> {formatDateTime(selected.updated_at)}</div>
         </div>
@@ -512,15 +656,16 @@ export function Dms(){
           <h4>Fassungen</h4>
           <ResponsiveTable<Version> rows={selected.versions??[]} rowKey={version=>version.id} empty="Keine Fassungen vorhanden."
             columns={[
-              {key:'no',label:'Fassung',render:version=>`v${version.version_no}`},
+              {key:'no',label:'Fassung',render:version=><>{`v${version.version_no}`}{version.id===selected.approved_version_id&&<small>Freigegeben</small>}</>},
+              {key:'file',label:'Dateiname',render:version=>version.original_filename??'–'},
               {key:'state',label:'Scanstatus',render:version=><Badge tone={version.lifecycle_state==='available'?'good':version.lifecycle_state==='rejected'?'critical':'warning'}>{scanLabels[version.lifecycle_state]??version.lifecycle_state}</Badge>},
               {key:'size',label:'Größe',render:version=>`${formatNumber(version.size_bytes)} Byte`},
               {key:'created',label:'Hochgeladen',render:version=>formatDateTime(version.created_at)},
               {key:'retention',label:'Aufbewahrung',render:version=>formatDate(version.retention_until)},
-              {key:'actions',label:'Aktionen',render:version=>downloadable(selected)&&selected.current_version?.id===version.id?<div className="dms-row-actions">
+              {key:'actions',label:'Aktionen',render:version=>downloadable(selected)&&version.id===releasedVersion(selected)?.id?<div className="dms-row-actions">
                 <button type="button" className="ops-secondary" onClick={()=>void download(selected,version,true)}>Vorschau</button>
                 <button type="button" onClick={()=>void download(selected,version,false)}>Download</button>
-              </div>:<span>–</span>},
+              </div>:<span>{version.lifecycle_state==='quarantined'?'Quarantäne':version.lifecycle_state==='rejected'?'Abgelehnt':'Nicht freigegeben'}</span>},
             ]}/>
         </div>
 
@@ -540,22 +685,27 @@ export function Dms(){
 
         {canWrite&&selected.document_status==='active'&&<div className="dms-workflow">
           <h4>Freigabeworkflow</h4>
+          {['pending_approval','draft','rejected'].includes(selected.approval_status)&&<label>Freigabevermerk (optional)<textarea rows={2} maxLength={2000} value={feedback} onChange={event=>setFeedback(event.target.value)}/></label>}
           <div className="dms-row-actions">
             {['draft','rejected'].includes(selected.approval_status)&&<button type="button" disabled={busy} onClick={()=>void mutate(`/dms/documents/${selected.id}/request-review`)}>Zur Prüfung einreichen</button>}
-            {['pending_approval','draft','rejected'].includes(selected.approval_status)&&<button type="button" disabled={busy} onClick={()=>void mutate(`/dms/documents/${selected.id}/approve`,{feedback:null})}>Freigeben</button>}
+            {['pending_approval','draft','rejected'].includes(selected.approval_status)&&!isOwnUpload(selected.created_by)&&<button type="button" disabled={busy} onClick={async()=>{
+              const updated=await mutate(`/dms/documents/${selected.id}/approve`,{feedback:feedback||null});
+              if(updated)setFeedback('');
+            }}>Freigeben</button>}
             {['pending_approval','approved'].includes(selected.approval_status)&&<button type="button" className="ops-secondary" disabled={busy} onClick={()=>setReasonAction('return')}>Zur Überarbeitung zurückgeben</button>}
             {selected.approval_status!=='archived'&&<button type="button" className="ops-secondary" disabled={busy} onClick={()=>void mutate(`/dms/documents/${selected.id}/archive`)}>Archivieren</button>}
             {selected.approval_status==='archived'&&<button type="button" className="ops-secondary" disabled={busy} onClick={()=>void mutate(`/dms/documents/${selected.id}/restore`)}>Wiederherstellen</button>}
             {canDelete&&<button type="button" className="ops-danger" disabled={busy} onClick={()=>setReasonAction('delete')}>Dokument löschen</button>}
           </div>
-          <p className="muted">Eine Selbstfreigabe durch die hochladende Person ist ohne Systemadministratorrecht nicht möglich.</p>
+          {isOwnUpload(selected.created_by)
+            ?<p role="note" className="muted">Sie haben dieses Dokument hochgeladen. Die Freigabe muss durch eine unabhängige Prüfperson erfolgen; die Beschränkung wird auch serverseitig durchgesetzt.</p>
+            :<p className="muted">Eine Selbstfreigabe durch die hochladende Person ist nicht möglich; die Beschränkung wird auch serverseitig durchgesetzt.</p>}
         </div>}
 
         <div className="dms-history">
           <h4>Änderungshistorie</h4>
-          {!canWrite?<p>Die Änderungshistorie ist nur für Rollen mit Dokumentbearbeitungsrecht sichtbar.</p>
-            :history.length===0?<EmptyState>Keine Audit-Einträge vorhanden.</EmptyState>:<ul>{history.map(item=><li key={item.id}>
-            <strong>{formatDateTime(item.created_at)}</strong> · {item.event_type} · {item.actor_email??'System'}
+          {history.length===0?<EmptyState>Keine Audit-Einträge vorhanden.</EmptyState>:<ul>{history.map(item=><li key={item.id}>
+            <strong>{formatDateTime(item.created_at)}</strong> · {activityLabels[item.event_type]??item.event_type} · {item.actor_email??'System'}
             {item.details&&Object.keys(item.details).length>0&&<small>{JSON.stringify(item.details)}</small>}
           </li>)}</ul>}
         </div>
@@ -573,12 +723,22 @@ export function Dms(){
       </div>
     </Modal>}
 
-    {preview&&<Modal title={`Vorschau: ${preview.name}`} wide onClose={()=>{URL.revokeObjectURL(preview.url);setPreview(null);}}>
-      {selected?.current_version?.content_type==='application/pdf'
-        ?<iframe className="dms-preview" src={preview.url} title="Dokumentvorschau"/>
-        :selected?.current_version?.content_type.startsWith('image/')
-          ?<img className="dms-preview-image" src={preview.url} alt="Dokumentvorschau"/>
-          :<p>Für diesen Dateityp ist keine direkte Vorschau verfügbar. Bitte nutzen Sie den Download.</p>}
+    {preview&&<Modal title={`Vorschau: ${preview.name}`} wide onClose={closePreview}>
+      <div className="dms-preview-controls">
+        <button type="button" className="ops-secondary" disabled={previewZoom<=50} onClick={()=>setPreviewZoom(value=>Math.max(50,value-25))}>Verkleinern</button>
+        <span>{previewZoom} %</span>
+        <button type="button" className="ops-secondary" disabled={previewZoom>=200} onClick={()=>setPreviewZoom(value=>Math.min(200,value+25))}>Vergrößern</button>
+        <button type="button" className="ops-secondary" onClick={()=>setPreviewFullscreen(value=>!value)}>{previewFullscreen?'Vollbild beenden':'Vollbild'}</button>
+      </div>
+      <div className={`dms-preview-body${previewFullscreen?' fullscreen':''}`}>
+        {preview.contentType==='application/pdf'
+          ?<iframe className="dms-preview" src={preview.url} title="Dokumentvorschau" style={{width:`${previewZoom}%`}}/>
+          :preview.contentType.startsWith('image/')
+            ?<img className="dms-preview-image" src={preview.url} alt="Dokumentvorschau" style={{maxWidth:`${previewZoom}%`}}/>
+            :preview.contentType==='text/plain'
+              ?<pre className="dms-preview-text">{preview.text??''}</pre>
+              :<p>Für diesen Dateityp ist keine direkte Vorschau verfügbar. Bitte nutzen Sie den Download.</p>}
+      </div>
     </Modal>}
   </section>;
 }

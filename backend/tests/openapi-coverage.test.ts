@@ -24,6 +24,7 @@ describe('object management OpenAPI coverage', () => {
     ['/dms/documents/query', 'get', false],
     ['/dms/overview', 'get', false],
     ['/dms/documents', 'post', true],
+    ['/dms/documents/{documentId}', 'get', false],
     ['/dms/documents/{documentId}', 'patch', true],
     ['/dms/documents/{documentId}', 'delete', true],
     ['/dms/documents/{documentId}/history', 'get', false],

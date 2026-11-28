@@ -22,3 +22,18 @@ test('DMS professionalisierung migration sichert Löschstatus und Performance in
   expect(sql).toContain('CREATE TRIGGER dms_documents_touch_updated_at');
   expect(sql).toContain('BEFORE UPDATE ON dms_documents');
 });
+
+const reviewMigrationPath=join(process.cwd(),'migrations','071_dms_review_metadata.sql');
+
+test('DMS-Review-Migration ergänzt Einreich-, Freigabe- und Dateimetadaten additiv',async()=>{
+  const sql=await readFile(reviewMigrationPath,'utf8');
+  expect(sql).toContain('ADD COLUMN IF NOT EXISTS submitted_at timestamptz');
+  expect(sql).toContain('ADD COLUMN IF NOT EXISTS submitted_by uuid');
+  expect(sql).toContain('ADD COLUMN IF NOT EXISTS approved_version_id uuid');
+  expect(sql).toContain('ADD COLUMN IF NOT EXISTS original_filename text');
+  expect(sql).toContain('dms_documents_approved_version_fkey');
+  expect(sql).toContain('REFERENCES dms_versions(tenant_id, id) ON DELETE SET NULL');
+  expect(sql).toContain('CREATE INDEX IF NOT EXISTS dms_documents_submitted_idx');
+  expect(sql).toContain('CREATE INDEX IF NOT EXISTS dms_documents_approved_version_idx');
+  expect(sql).not.toMatch(/DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|UPDATE /i);
+});

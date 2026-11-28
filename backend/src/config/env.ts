@@ -98,7 +98,7 @@ const schema=z.object({
   KEY_REMINDER_INTERVAL_MS:z.coerce.number().int().min(60000).max(604800000).default(3600000),
   DMS_STORAGE_PROVIDER:z.enum(['minio']).default('minio'),
   DMS_MAX_BYTES:z.coerce.number().int().positive().max(1073741824).default(52428800),
-  DMS_ALLOWED_CONTENT_TYPES:z.string().default('application/pdf,image/jpeg,image/png,text/plain'),
+  DMS_ALLOWED_CONTENT_TYPES:z.string().default('application/pdf,image/jpeg,image/png,image/webp,text/plain'),
   MINIO_ENDPOINT:z.string().url().default('http://localhost:9000'),
   MINIO_BUCKET:z.string().min(1).default('securityops-dms'),
   MINIO_ACCESS_KEY:z.string().default(''),
