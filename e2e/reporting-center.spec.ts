@@ -23,7 +23,9 @@ test.describe('Reporting-Zentrum',()=>{
 
     await page.goto('/reports');
     await expect(page.getByRole('heading',{name:'Reporting-Zentrum'})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'Management-Dashboard'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'Zentraler Filter'})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'Verteilungen und Verläufe'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'Module A–M'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'A Schicht- und Dienstplanung'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'M Audit und Exporte'})).toBeVisible();
@@ -41,6 +43,21 @@ test.describe('Reporting-Zentrum',()=>{
     }
   });
 
+  test('öffnet KPIs und Verteilungen als gefilterte Drilldowns',async({page})=>{
+    await login(page);
+    await page.goto('/reports?modul=documents&von=2026-11-01&bis=2026-11-30');
+    const kpi=page.locator('.ops-kpi-button').first();
+    await expect(kpi).toBeVisible();
+    await expect(kpi).toContainText('Vorperiode');
+    await kpi.click();
+    await expect(page.getByRole('heading',{name:'Dokumentenmanagement'})).toBeVisible();
+    const chartButton=page.locator('.ops-chart-row').first();
+    if(await chartButton.count()){
+      await chartButton.click();
+      await expect(page).toHaveURL(/status=/);
+    }
+  });
+
   test('bleibt auf Tablet brechenfrei nutzbar',async({page})=>{
     await page.setViewportSize({width:768,height:1024});
     await login(page);
@@ -49,5 +66,14 @@ test.describe('Reporting-Zentrum',()=>{
     await expect(page.getByRole('heading',{name:'Module A–M'})).toBeVisible();
     await expect(page.getByRole('button',{name:'XLSX exportieren'})).toBeVisible();
     await page.screenshot({path:'docs/QA/screenshots/reporting-center-tablet.png',fullPage:false});
+  });
+
+  test('bleibt auf Smartphones brechenfrei nutzbar',async({page})=>{
+    await page.setViewportSize({width:390,height:844});
+    await login(page);
+    await page.goto('/reports');
+    await expect(page.getByRole('heading',{name:'Reporting-Zentrum'})).toBeVisible();
+    await expect(page.locator('.ops-kpi-button').first()).toBeVisible();
+    await page.screenshot({path:'docs/QA/screenshots/reporting-center-mobile.png',fullPage:false});
   });
 });

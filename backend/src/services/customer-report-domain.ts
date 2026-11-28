@@ -9,6 +9,7 @@
  */
 import {createHash} from 'node:crypto';
 import {query} from '../db/pool.js';
+import {csvCell} from './reporting-domain.js';
 
 export const CUSTOMER_REPORT_KINDS=[
   {slug:'control-walks',label:'Kontrollgänge',description:'Regelgerecht erfasste Kontrollgänge je Objekt und Kontrollpunkt.',metricLabel:'Kontrollgänge'},
@@ -185,7 +186,6 @@ export function customerReportFilterResponse(filters:CustomerReportFilters,range
 const berlinDateTime=new Intl.DateTimeFormat('de-DE',{
   timeZone:'Europe/Berlin',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,
 });
-const csvCell=(value:unknown)=>`"${String(value??'').replaceAll('"','""')}"`;
 export function customerReportCsvLines(rows:CustomerReportRow[]):string[]{
   return [
     ['Referenz','Zeitpunkt (Europe/Berlin)','Objekt','Kategorie','Bezeichnung','Status','Kennzahl'].map(csvCell).join(';'),

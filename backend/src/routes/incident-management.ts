@@ -12,6 +12,7 @@ import {
   acknowledgeIncidentAlarm,createIncidentAlarm,getAlarmHistory,listAlarms,listEscalationRules,
   listMeasures,patchEscalationRule,resolveIncidentAlarm,toggleEscalationRule,
 } from '../services/incident-alarms.js';
+import {csvCell} from '../services/reporting-domain.js';
 
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const nonempty=z.string().trim().min(1);
@@ -268,11 +269,6 @@ const reportQuery=z.object({
   from:z.coerce.date().optional(),to:z.coerce.date().optional(),site_id:uuid.optional(),
   incident_type:z.string().trim().max(120).optional(),format:z.enum(['json','csv']).optional(),
 }).strict();
-
-function csvCell(value:unknown){
-  const text=value===null||value===undefined?'':String(value);
-  return /[",\n;]/.test(text)?`"${text.replace(/"/g,'""')}"`:text;
-}
 
 incidentManagementRouter.get('/einsatz/reports',requirePermission('einsatz:reports:read',{allowedScopes:[...readScopes]}),async(req,res,next)=>{
   try{

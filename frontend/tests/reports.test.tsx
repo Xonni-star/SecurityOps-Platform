@@ -22,6 +22,21 @@ const overview={
   modules:[{...module,total:1}],
 };
 const detail={module,filters:overview.filters,total:1,page:1,page_size:25,page_count:1,rows:[row]};
+const dashboard={
+  generated_at:'2026-11-28T10:00:00Z',timezone:'Europe/Berlin',filters:overview.filters,
+  comparison:{...overview.filters,label:'Vorperiode',from:'2026-10-01',to:'2026-10-31'},
+  scope:'tenant',kpis:[{
+    id:'dokumente_gesamt',label:'Dokumente gesamt',definition:'Aktive Dokumente im Zeitraum.',
+    unit:'Dokumente',value:1,previous_value:2,delta:-1,delta_percent:-50,trend:'down',
+    bewertung:'unveraendert',module:'documents',module_key:'C',module_title:'Dokumentenmanagement',
+    drilldown:'/api/v1/reports/center/modules/documents?from=2026-11-01&to=2026-11-30',
+  }],
+};
+const analytics={
+  module,filters:overview.filters,time_field:'Erstellungsdatum',
+  charts:[{id:'status',title:'Statusverteilung',definition:'Anzahl je Status.',
+    data:[{label:'approved',value:1}]}],
+};
 
 beforeEach(()=>{
   cleanup();
@@ -30,6 +45,8 @@ beforeEach(()=>{
   permissionMock.mockReturnValue(true);
   apiMock.mockImplementation(async(path:string)=>{
     if(path.startsWith('/reports/center/overview'))return overview;
+    if(path.startsWith('/reports/center/dashboard'))return dashboard;
+    if(path.startsWith('/reports/center/analytics'))return analytics;
     if(path.startsWith('/reports/center/modules/documents'))return detail;
     if(path==='/sites')return [{id:'site-1',name:'Nordgebäude'}];
     if(path==='/customers')return [{id:'customer-1',name:'Beispielkunde'}];
@@ -48,6 +65,30 @@ describe('Reporting-Zentrum',()=>{
     const table=await screen.findByRole('table',{name:/Gefilterte Datensätze aus dms_documents/});
     expect(within(table).getByText('Prüfprotokoll')).toBeTruthy();
     expect(within(table).queryByText(/Beispieldaten/)).toBeNull();
+  });
+
+  it('shows defined management KPIs with comparison and drilldown',async()=>{
+    render(<Reports/>);
+    const kpi=await screen.findByRole('button',{name:/Dokumente gesamt: 1 Dokumente/});
+    expect(within(kpi).getByText(/Vorperiode/)).toBeTruthy();
+    expect(within(kpi).getByText(/Aktive Dokumente im Zeitraum/)).toBeTruthy();
+    fireEvent.click(kpi);
+    await vi.waitFor(()=>{
+      const calls=apiMock.mock.calls.filter(([path])=>String(path).startsWith('/reports/center/modules/documents?'));
+      const latest=calls[calls.length-1];
+      expect(String(latest?.[0])).toContain('from=2026-11-01');
+    });
+  });
+
+  it('offers status chart drilldowns',async()=>{
+    render(<Reports/>);
+    const bar=await screen.findByRole('button',{name:/approved: 1 Datensätze im Modul Dokumentenmanagement anzeigen/});
+    fireEvent.click(bar);
+    await vi.waitFor(()=>{
+      const calls=apiMock.mock.calls.filter(([path])=>String(path).startsWith('/reports/center/modules/documents?'));
+      const latest=calls[calls.length-1];
+      expect(String(latest?.[0])).toContain('status=approved');
+    });
   });
 
   it('applies central filters and offers all export formats',async()=>{

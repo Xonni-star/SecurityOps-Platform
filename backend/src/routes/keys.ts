@@ -9,6 +9,7 @@ import {recordAudit} from '../services/audit.js';
 import {queueNotificationEvent} from '../services/notifications.js';
 import {keyQrSecret,keyQrSecrets} from '../config/env.js';
 import {bundleStatus,buildKeyQrToken,canReturnKey,hashKeyQrToken,holderIsValid,transitionKeyStatus,validateBundleReturn,verifyKeyQrToken} from '../services/keys-domain.js';
+import {csvCell} from '../services/reporting-domain.js';
 
 const uuid=z.string().uuid();
 const text=(max:number)=>z.string().trim().max(max).nullable().optional();
@@ -347,14 +348,6 @@ keysRouter.get('/keys/action-list',requirePermission('keys:read',{allowedScopes:
   try{res.json(await keyActions(req));}catch(error){next(error);}
 });
 
-// Spreadsheet applications execute cells starting with these characters as
-// formulas. Prefixing them with an apostrophe keeps the visible value intact
-// while preventing CSV injection.
-const csvCell=(value:unknown)=>{
-  const text=String(value??'');
-  const safe=/^[=+\-@\t\r]/.test(text)?`'${text}`:text;
-  return `"${safe.split('"').join('""')}"`;
-};
 keysRouter.get('/keys/export',requirePermission('keys:export',{allowedScopes:['tenant','site','system']}),async(req,res,next)=>{
   let exportQueried=false;
   let exportAborted=false;

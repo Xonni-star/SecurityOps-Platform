@@ -55,14 +55,21 @@ function userScope(req:Request,permission:string){
   if(!scope)throw fail('Unzureichende Berechtigungen',403);
   return scope;
 }
-async function customerSites(req:Request,customerId:string,siteId:string|undefined,permission:string){
+async function customerSites(req:Request,customerId:string,siteId:string|undefined,permission:string,asOfDay:string){
   const scope=userScope(req,permission);
   if(siteId&&(req.user!.siteIds??[]).length&&!(req.user!.siteIds??[]).includes(siteId))throw fail('Kein Zugriff auf Objekt',403);
-  if(!((await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,customerId])).rows[0]))
+  if(!((await query(
+    `SELECT id FROM customers WHERE tenant_id=$1 AND id=$2
+       AND (started_on IS NULL OR started_on <= $3::date)
+       AND (ended_on IS NULL OR ended_on >= $3::date)`,
+    [req.user!.tenantId,customerId,asOfDay])).rows[0]))
     throw fail('Kunde nicht gefunden',404);
   const links=(await query(
-    `SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND relationship_status='active'`,
-    [req.user!.tenantId,customerId])).rows as {site_id:string}[];
+    `SELECT cs.site_id FROM customer_sites cs
+       WHERE cs.tenant_id=$1 AND cs.customer_id=$2 AND cs.relationship_status='active'
+         AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
+         AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,
+    [req.user!.tenantId,customerId,asOfDay])).rows as {site_id:string}[];
   let siteIds=links.map(link=>link.site_id);
   if(siteId){
     if(!siteIds.includes(siteId))throw fail('Objekt ist nicht mit diesem Kunden verknüpft',400);
@@ -89,9 +96,13 @@ async function releaseFor(req:Request,id:string,permission:string,portal=false){
   if(!release)throw fail('Kundenbericht nicht gefunden',404);
   if(portal){
     if(release.status!=='approved')throw fail('Freigegebener Kundenbericht nicht gefunden',404);
+    const asOfDay=customerReportDayRange(parseFilters(release.filters)).toDay;
     const links=(await query(
-      `SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND relationship_status='active'`,
-      [req.user!.tenantId,release.customer_id])).rows as {site_id:string}[];
+      `SELECT cs.site_id FROM customer_sites cs
+         WHERE cs.tenant_id=$1 AND cs.customer_id=$2 AND cs.relationship_status='active'
+           AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
+           AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,
+      [req.user!.tenantId,release.customer_id,asOfDay])).rows as {site_id:string}[];
     const allowed=new Set(links.map(link=>link.site_id));
     const sites=parseSites(release.allowed_site_ids);
     if(!sites.some(site=>allowed.has(site)))throw fail('Kein Zugriff auf diesen Kundenbericht',403);
@@ -175,7 +186,7 @@ customerReportCenterRouter.get('/customer-reports/preview/:kind',
     if(!isCustomerReportKind(kind))throw fail('Unbekannte Nachweisart',400);
     const filters=filterSchema.parse(req.query) as CustomerReportFilters;
     const {siteIds}=filters.customer_id
-      ?await customerSites(req,filters.customer_id,filters.site_id,'customer_reports:read')
+      ?await customerSites(req,filters.customer_id,filters.site_id,'customer_reports:read',customerReportDayRange(filters).toDay)
       :{siteIds:filters.site_id?[filters.site_id]:undefined};
     if(filters.site_id&&(req.user!.siteIds??[]).length&&!(req.user!.siteIds??[]).includes(filters.site_id))
       throw fail('Kein Zugriff auf Objekt',403);
@@ -191,7 +202,7 @@ customerReportCenterRouter.post('/customer-reports/releases',
   try{
     const body=createSchema.parse(req.body);
     const kind=body.kind as CustomerReportKind;
-    const {siteIds}=await customerSites(req,body.customer_id,body.filters.site_id,'customer_reports:write');
+    const {siteIds}=await customerSites(req,body.customer_id,body.filters.site_id,'customer_reports:write',customerReportDayRange(body.filters).toDay);
     if(!siteIds.length)throw fail('Für diesen Kunden sind keine zugänglichen Objekte vorhanden',403);
     const filters={...body.filters,customer_id:body.customer_id};
     const result=await customerReportRows(req.user!.tenantId,kind,

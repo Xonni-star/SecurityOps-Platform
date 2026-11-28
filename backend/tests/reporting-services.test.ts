@@ -1,5 +1,6 @@
 import {describe,expect,it} from '@jest/globals';
-import {parseReportingFilters,reportCsv,reportingDayRange,safeReportFilename} from '../src/services/reporting-domain.js';
+import {csvCell,parseReportingFilters,reportCsv,reportingDayRange,reportingQuery,safeReportFilename} from '../src/services/reporting-domain.js';
+import {reportingDashboard} from '../src/services/reporting-dashboard.js';
 import {pdfReportLines} from '../src/services/pdf.js';
 import {xlsxWorkbook} from '../src/services/xlsx.js';
 
@@ -43,20 +44,73 @@ describe('reporting services',()=>{
     expect(csv).toContain('"\'@SUM(A1)"');
   });
 
-  it('escapes PDF text and emits a valid xref offset',()=>{
-    const buffer=pdfReportLines(['Bericht (Prüfung) \\ Sonderfall','Zweite Zeile']);
-    const pdf=buffer.toString('utf8');
+  it('neutralisiert auch Formeln nach Leerzeichen, Tabulator und Zeilenumbruch',()=>{
+    expect(csvCell('\t=SUM(A1:A2)')).toBe('"\' =SUM(A1:A2)"');
+    expect(csvCell('  +cmd')).toBe('"\' +cmd"');
+    expect(csvCell('-2+3')).toBe('"\'-2+3"');
+    expect(csvCell('Zeile\r\n@SUM(A1)')).toBe('"Zeile @SUM(A1)"');
+  });
+
+  it('kodiert WinAnsi-Sonderzeichen genau einmal',()=>{
+    const pdf=pdfReportLines(['Euro €, Apostroph ’, Gedankenstrich –, Anführungszeichen „ “']).toString('latin1');
+    expect(pdf).toContain('\u0080');
+    expect(pdf).toContain('\u0092');
+    expect(pdf).toContain('\u0096');
+    expect(pdf).toContain('\u0084');
+    expect(pdf).not.toContain('Euro ?');
+  });
+
+  it('erzeugt einen mehrseitigen, technisch gültigen PDF-Bericht mit Umlauten',()=>{
+    const lines=Array.from({length:400},(_,index)=>`Zeile ${index+1} – Prüfung mit Ümlauten`);
+    const buffer=pdfReportLines(lines);
+    const pdf=buffer.toString('latin1');
+    expect(pdf.match(/\/Type\s*\/Page\b/g)?.length).toBe(7);
+    expect(pdf).toContain('/Count 7');
+    expect(pdf).toContain('Seite 1 von 7');
+    expect(buffer.includes(Buffer.from('Ümlauten','latin1'))).toBe(true);
     const offset=Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
     expect(buffer.subarray(offset,offset+4).toString()).toBe('xref');
-    expect(pdf).toContain('Bericht \\(Prüfung\\) \\\\ Sonderfall');
-    expect(pdf).toContain('0 -13 Td (Zweite Zeile) Tj');
+  });
+
+  it('liefert die Gesamtzahl auch für eine leere Seite',()=>{
+    const filters=parseReportingFilters({from:'2026-11-01',to:'2026-11-30',page:'500'});
+    const {countText,countValues}=reportingQuery('alarms','11111111-1111-4111-8111-111111111111',filters,null);
+    expect(countText).toContain('SELECT COUNT(*)::integer AS total');
+    expect(countValues).toEqual(expect.arrayContaining([filters.from,filters.to]));
   });
 
   it('builds a ZIP-based XLSX workbook with well-formed XML parts',()=>{
-    const buffer=xlsxWorkbook([['Zeitpunkt','Bezeichnung'],['2026-11-01','Prüfung & <Test>']]);
+    const buffer=xlsxWorkbook([['Zeitpunkt','Bezeichnung','Kennzahl'],['2026-11-01','Prüfung & <Test>',12.5]]);
     expect(buffer.subarray(0,2).toString()).toBe('PK');
     const xml=buffer.toString('utf8');
     expect(xml).toContain('Prüfung &amp; &lt;Test&gt;');
-    expect(xml).toContain('<dimension ref="A1:B2"/>');
+    expect(xml).toContain('<c r="C2"><v>12.5</v></c>');
+    expect(xml).toContain('<dimension ref="A1:C2"/>');
+  });
+
+  it('entfernt XML-illegale Steuerzeichen aus XLSX-Zellen',()=>{
+    const buffer=xlsxWorkbook([['Bezeichnung'],['Sauber\u0001SB\u0008']]);
+    const container=buffer.toString('utf8');
+    const sheet=container.slice(container.indexOf('<worksheet'),container.indexOf('</worksheet>'));
+    expect(sheet.split('').some(character=>{
+      const code=character.codePointAt(0)??0;
+      return code<=8||code===11||code===12||(code>=14&&code<=31);
+    })).toBe(false);
+    expect(sheet).toContain('Sauber SB');
+  });
+
+  it('liefert definierte Dashboard-KPIs mit Vorperiode und Drilldowns',async()=>{
+    const filters=parseReportingFilters({from:'2026-11-01',to:'2026-11-30'});
+    const run=async()=>({rows:[{
+      total:10,metric_sum:480,metric_soon:2,assignments:8,staffed:8,
+      statuses:{unbesetzt:2,besetzt:8,approved:10,open:3,gueltig:10,done:4},
+    }]});
+    const dashboard=await reportingDashboard(filters,'11111111-1111-4111-8111-111111111111',null,false,run);
+    expect(dashboard.kpis).toHaveLength(18);
+    expect(dashboard.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
+    const staffQuote=dashboard.kpis.find(kpi=>kpi.id==='besetzungsquote');
+    expect(staffQuote).toMatchObject({value:80,unit:'%',module:'schedule',trend:'flat'});
+    expect(staffQuote?.drilldown).toContain('/reports/center/modules/schedule');
+    expect(dashboard.kpis.every(kpi=>kpi.definition.length>20&&Boolean(kpi.module_title))).toBe(true);
   });
 });

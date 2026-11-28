@@ -3,6 +3,7 @@ import {z} from 'zod';
 import {query,withTransaction} from '../db/pool.js';
 import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
+import {csvCell} from '../services/reporting-domain.js';
 import {canUsePermission,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
 
 const uuid=z.string().uuid();
@@ -279,7 +280,6 @@ async function customerActions(tenantId:string){
   const limits={A:20,B:30,C:30};
   return {A:entries.filter(item=>item.bucket==='A').slice(0,limits.A),B:entries.filter(item=>item.bucket==='B').slice(0,limits.B),C:entries.filter(item=>item.bucket==='C').slice(0,limits.C),generated_at:new Date().toISOString()};
 }
-const csvCell=(value:unknown)=>`"${String(value??'').split('"').join('""')}"`;
 
 export const customersRouter=Router();
 customersRouter.use('/customers',requireAuth);

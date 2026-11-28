@@ -121,6 +121,12 @@ describe('Kundenberichtswesen – API',()=>{
     expect(sql).toContain("basis.label ILIKE $6 ESCAPE '\\'");
     const count=queryMock.mock.calls.find(([sql])=>String(sql).includes('SELECT count(*)::int AS total'));
     expect(count).toBeDefined();
+    const links=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM customer_sites'));
+    expect(String(links?.[0])).toContain('cs.starts_on <= $3::date');
+    expect(String(links?.[0])).toContain('cs.ends_on >= $3::date');
+    const customerCall=queryMock.mock.calls.find(([sql])=>String(sql).includes('SELECT id FROM customers WHERE'));
+    expect(String(customerCall?.[0])).toContain('started_on <= $3::date');
+    expect(String(customerCall?.[0])).toContain('ended_on >= $3::date');
   });
 
   it('verweigert eine Vorschau ohne Leseberechtigung',async()=>{

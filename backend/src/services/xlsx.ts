@@ -81,6 +81,12 @@ function zip(files:ZipSource[]){
 
 function escapeXml(value:unknown){
   return String(value??'')
+    // XML 1.0 erlaubt diese Steuerzeichen nicht – sie würden sheet1.xml
+    // unparsebar machen und Excel die Datei verwerfen lassen.
+    .split('').map(character=>{
+      const code=character.codePointAt(0)??0;
+      return code<=8||code===11||code===12||(code>=14&&code<=31)?' ':character;
+    }).join('')
     .replaceAll('&','&amp;')
     .replaceAll('<','&lt;')
     .replaceAll('>','&gt;')
@@ -145,6 +151,9 @@ function worksheet(rows:(string|number|null)[][]){
     const cellsXml=row.map((value,columnIndex)=>{
       const reference=`${columnName(columnIndex)}${rowIndex+1}`;
       const style=rowIndex===0?' s="1"':'';
+      if(typeof value==='number'&&Number.isFinite(value)){
+        return `<c r="${reference}"${style}><v>${value}</v></c>`;
+      }
       return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
     }).join('');
     return `<row r="${rowIndex+1}">${cellsXml}</row>`;
