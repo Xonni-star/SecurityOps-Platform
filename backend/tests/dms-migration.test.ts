@@ -37,3 +37,18 @@ test('DMS-Review-Migration ergänzt Einreich-, Freigabe- und Dateimetadaten addi
   expect(sql).toContain('CREATE INDEX IF NOT EXISTS dms_documents_approved_version_idx');
   expect(sql).not.toMatch(/DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|UPDATE /i);
 });
+
+const reminderMigrationPath=join(process.cwd(),'migrations','072_dms_deadline_reminders.sql');
+
+test('DMS-Fristenerinnerungs-Migration ergänzt Idempotenzstatus und RLS additiv',async()=>{
+  const sql=await readFile(reminderMigrationPath,'utf8');
+  expect(sql).toContain('CREATE TABLE IF NOT EXISTS dms_reminder_state');
+  expect(sql).toContain('UNIQUE (tenant_id, event_key)');
+  expect(sql).toContain("kind text NOT NULL CHECK (kind IN ('validity','review'))");
+  expect(sql).toContain('ALTER TABLE dms_reminder_state ENABLE ROW LEVEL SECURITY');
+  expect(sql).toContain('CREATE POLICY tenant_isolation ON dms_reminder_state');
+  expect(sql).toContain("'dms.validity.expiring'");
+  expect(sql).toContain("'dms.review.due'");
+  expect(sql).toContain("'in_app'");
+  expect(sql).not.toMatch(/DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|UPDATE /i);
+});

@@ -1,6 +1,6 @@
 import {ChangeEvent,FormEvent,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {useSearchParams} from 'react-router-dom';
-import {api,csrf,hasPermission,storedUser} from '../lib/api';
+import {ApiError,api,csrf,hasPermission,storedUser} from '../lib/api';
 import {formatDate,formatDateTime,formatNumber} from '../lib/format';
 import {isUuid} from '../lib/validation';
 import {requiredUuidMessage} from '../lib/text';
@@ -13,8 +13,10 @@ type Version={
   sha256?:string;uploaded_by?:string;original_filename?:string|null;
 };
 type DmsDocument={
-  id:string;title:string;description:string|null;site_id:string|null;customer_id:string|null;
-  employee_id:string|null;responsible_employee_id:string|null;document_number:string|null;document_type:string|null;
+  id:string;title:string;description:string|null;site_id:string|null;location_id:string|null;customer_id:string|null;
+  employee_id:string|null;responsible_employee_id:string|null;device_id:string|null;nfc_device_id:string|null;
+  customer_document_category:string|null;employee_document_category:string|null;
+  document_number:string|null;document_type:string|null;
   document_status:string;approval_status:string;created_at:string;updated_at:string|null;
   valid_from:string|null;valid_until:string|null;review_on:string|null;approved_at:string|null;
   reviewed_at:string|null;approval_feedback:string|null;rejection_reason:string|null;
@@ -33,8 +35,14 @@ type Stats={
   total:number;approved:number;draft:number;pending_approval:number;returned:number;archived:number;
   expired:number;expiring_30d:number;missing_file:number;scan_pending:number;scan_error:number;quarantined:number;
   review_due:number;review_overdue:number;frist_today:number;frist_7d:number;frist_30d:number;frist_overdue:number;
+  frist_not_yet_valid:number;frist_unlimited:number;frist_no_validity:number;
+  review_pending:number;review_due_soon:number;review_none:number;responsibility_missing:number;
 };
-type FilterOptions={sites:NamedOption[];customers:NamedOption[];employees:NamedOption[];responsible_employees:NamedOption[];types:string[];document_numbers:string[]};
+type FilterOptions={
+  sites:NamedOption[];customers:NamedOption[];employees:NamedOption[];responsible_employees:NamedOption[];
+  locations:NamedOption[];devices:NamedOption[];nfc_devices:NamedOption[];
+  employee_categories:string[];customer_categories:string[];types:string[];document_numbers:string[];
+};
 type QueryResponse={rows:DmsDocument[];total:number;page:number;pages:number;page_size:number;stats:Stats;filter_options:FilterOptions};
 type HistoryRow={id:string;event_type:string;entity_type:string|null;entity_id:string|null;details:Record<string,unknown>;created_at:string;actor_email:string|null};
 type ActivityRow={id:string;event_type:string;entity_type:string|null;entity_id:string|null;details:Record<string,unknown>;created_at:string;actor_email:string|null};
@@ -47,16 +55,60 @@ type ApprovalRow={
 };
 
 type Filters={
-  q:string;site_id:string;customer_id:string;employee_id:string;document_type:string;document_number:string;
-  approval_status:string;scan_status:string;validity:string;review_status:string;created_from:string;created_to:string;
-  expiry_from:string;expiry_to:string;sort:string;order:string;page_size:string;include_deleted:boolean;
+  q:string;site_id:string;location_id:string;customer_id:string;employee_id:string;responsible_employee_id:string;
+  device_id:string;nfc_device_id:string;customer_document_category:string;employee_document_category:string;
+  document_type:string;document_number:string;
+  approval_status:string;scan_status:string;validity:string;review_status:string;deadline:string;
+  created_from:string;created_to:string;expiry_from:string;expiry_to:string;
+  sort:string;order:string;page_size:string;include_deleted:boolean;
 };
 
 const emptyFilters:Filters={
-  q:'',site_id:'',customer_id:'',employee_id:'',document_type:'',document_number:'',
-  approval_status:'',scan_status:'',validity:'',review_status:'',created_from:'',created_to:'',expiry_from:'',expiry_to:'',
+  q:'',site_id:'',location_id:'',customer_id:'',employee_id:'',responsible_employee_id:'',
+  device_id:'',nfc_device_id:'',customer_document_category:'',employee_document_category:'',
+  document_type:'',document_number:'',
+  approval_status:'',scan_status:'',validity:'',review_status:'',deadline:'',
+  created_from:'',created_to:'',expiry_from:'',expiry_to:'',
   sort:'created_at',order:'desc',page_size:'25',include_deleted:false,
 };
+
+/** Vollständiger, bearbeitbarer Zielzustand der Dokumentenakte. */
+type EditDraft={
+  title:string;description:string;document_number:string;document_type:string;
+  site_id:string;location_id:string;customer_id:string;employee_id:string;
+  customer_document_category:string;employee_document_category:string;
+  responsible_employee_id:string;device_id:string;nfc_device_id:string;
+  valid_from:string;valid_until:string;review_on:string;
+};
+type FieldErrors=Record<string,string>;
+type Dependencies={locations:NamedOption[];devices:NamedOption[];nfc_devices:NamedOption[]};
+const emptyDependencies:Dependencies={locations:[],devices:[],nfc_devices:[]};
+const customerCategoryLabels:Record<string,string>={
+  contract:'Vertrag',service:'Leistung',insurance:'Versicherung',security_plan:'Sicherheitskonzept',
+  correspondence:'Schriftverkehr',other:'Sonstiges',
+};
+const employeeCategoryLabels:Record<string,string>={
+  contract:'Arbeitsvertrag',qualification:'Qualifikationsnachweis',training:'Schulung',
+  instruction:'Unterweisung',personal:'Personalunterlage',other:'Sonstiges',
+};
+const deadlineLabels:Record<string,string>={
+  today:'Heute fällig',within_7d:'Innerhalb 7 Tage',within_30d:'Innerhalb 30 Tage',overdue:'Überfällig',
+  not_yet_valid:'Noch nicht gültig',unlimited:'Unbefristet',no_validity:'Keine Gültigkeit',review_pending:'Prüfung ausstehend',
+};
+const expiryBucketLabels:Record<string,string>={
+  no_expiry:'Kein Ablaufdatum',expired:'Abgelaufen',today:'Heute fällig',
+  within_7_days:'Innerhalb von 7 Tagen',within_8_30_days:'Innerhalb von 30 Tagen',
+  within_31_60_days:'Innerhalb von 60 Tagen',beyond_60_days:'Später als 60 Tage',
+};
+function draftFromDocument(row:DmsDocument):EditDraft{
+  return {
+    title:row.title,description:row.description??'',document_number:row.document_number??'',document_type:row.document_type??'',
+    site_id:row.site_id??'',location_id:row.location_id??'',customer_id:row.customer_id??'',employee_id:row.employee_id??'',
+    customer_document_category:row.customer_document_category??'',employee_document_category:row.employee_document_category??'',
+    responsible_employee_id:row.responsible_employee_id??'',device_id:row.device_id??'',nfc_device_id:row.nfc_device_id??'',
+    valid_from:row.valid_from??'',valid_until:row.valid_until??'',review_on:row.review_on??'',
+  };
+}
 
 const approvalLabels:Record<string,string>={
   draft:'Entwurf',pending_approval:'In Prüfung',approved:'Freigegeben',rejected:'Zurückgegeben',archived:'Archiviert',
@@ -141,6 +193,11 @@ export function Dms(){
   const [feedback,setFeedback]=useState('');
   const [reasonAction,setReasonAction]=useState<'return'|'delete'|null>(null);
   const [busy,setBusy]=useState(false);
+  const [draft,setDraft]=useState<EditDraft|null>(null);
+  const [fieldErrors,setFieldErrors]=useState<FieldErrors>({});
+  const [dependencies,setDependencies]=useState<Dependencies>(emptyDependencies);
+  const [uploadDependencies,setUploadDependencies]=useState<Dependencies>(emptyDependencies);
+  const [exporting,setExporting]=useState(false);
 
   const [sites,setSites]=useState<NamedOption[]>([]);
   const [customers,setCustomers]=useState<NamedOption[]>([]);
@@ -148,6 +205,10 @@ export function Dms(){
   const [title,setTitle]=useState('');
   const [description,setDescription]=useState('');
   const [uploadSite,setUploadSite]=useState('');
+  const [uploadLocation,setUploadLocation]=useState('');
+  const [uploadResponsible,setUploadResponsible]=useState('');
+  const [uploadDevice,setUploadDevice]=useState('');
+  const [uploadNfc,setUploadNfc]=useState('');
   const [uploadCustomer,setUploadCustomer]=useState('');
   const [uploadEmployee,setUploadEmployee]=useState('');
   const [category,setCategory]=useState('other');
@@ -205,6 +266,26 @@ export function Dms(){
     }
   },[query]);
 
+  /** Abhängige Auswahlmöglichkeiten werden immer aus den zuständigen
+   *  Fachmodulen geladen – nie aus einer zweiten, DMS-eigenen Stammtabelle. */
+  const loadDependencies=async(siteId:string,target:(value:Dependencies)=>void=setDependencies)=>{
+    if(!siteId){target(emptyDependencies);return;}
+    const [context,locations,devices,nfcOptions]=await Promise.all([
+      hasPermission('sites:read')?api<{locations?:NamedOption[]}>(`/sites/${siteId}/object-context`).catch(()=>null):Promise.resolve(null),
+      hasPermission('devices:read')?api<NamedOption[]>(`/devices/locations/${siteId}`).catch(()=>[]):Promise.resolve([]),
+      hasPermission('devices:read')?api<{rows:NamedOption[]}>(`/devices/inventory?${new URLSearchParams({site_id:siteId,pageSize:'100'})}`).catch(()=>null):Promise.resolve(null),
+      hasPermission('nfc_devices:read')?api<{devices?:Array<{id:string;identifier:string;site_id?:string|null;control_point_site_id?:string|null}>}>('/nfc-devices/filter-options').catch(()=>null):Promise.resolve(null),
+    ]);
+    const nfcRows=nfcOptions?.devices??[];
+    target({
+      locations:context?.locations??locations??[],
+      devices:devices?.rows??[],
+      nfc_devices:nfcRows
+        .filter(device=>!device.site_id||device.site_id===siteId||device.control_point_site_id===siteId)
+        .map(device=>({id:device.id,name:device.identifier})),
+    });
+  };
+
   // Suche entprellen, damit nicht pro Tastendruck eine Anfrage startet.
   useEffect(()=>{
     const timer=window.setTimeout(()=>{void load();},250);
@@ -212,6 +293,7 @@ export function Dms(){
   },[load]);
 
   useEffect(()=>()=>loadAbort.current?.abort(),[]);
+  useEffect(()=>{void loadDependencies(uploadSite,setUploadDependencies);},[uploadSite]);
 
   const loadHistory=async(id:string)=>{
     try{setHistory((await api<HistoryRow[]>(`/dms/documents/${id}/history`))??[]);}
@@ -229,7 +311,8 @@ export function Dms(){
     api<DmsDocument>(`/dms/documents/${focusedId}`).then(async row=>{
       if(cancelled)return;
       if(!row)throw new Error('Die Dokumentenakte konnte nicht geladen werden.');
-      setSelected(row);
+      setSelected(row);setDraft(draftFromDocument(row));setFieldErrors({});
+      await loadDependencies(row.site_id??'');
       await loadHistory(focusedId);
     }).catch(cause=>{
       if(cancelled)return;
@@ -240,9 +323,11 @@ export function Dms(){
   },[focusedId]);
 
   const openDetails=async(row:DmsDocument)=>{
-    setSelected(row);setError('');setSuccess('');setPreview(null);
+    setSelected(row);setDraft(draftFromDocument(row));setFieldErrors({});
+    setError('');setSuccess('');setPreview(null);
     const next=new URLSearchParams(searchParams);next.set('document',row.id);
     setSearchParams(next,{replace:true});
+    await loadDependencies(row.site_id??'');
     await loadHistory(row.id);
   };
 
@@ -251,9 +336,10 @@ export function Dms(){
     try{
       const row=await api<DmsDocument>(`/dms/documents/${id}`);
       if(!row)throw new Error('Die Dokumentenakte konnte nicht geladen werden.');
-      setSelected(row);setHistory([]);
+      setSelected(row);setDraft(draftFromDocument(row));setFieldErrors({});setHistory([]);
       const next=new URLSearchParams(searchParams);next.set('document',id);
       setSearchParams(next,{replace:true});
+      await loadDependencies(row.site_id??'');
       await loadHistory(id);
     }catch(cause){setError((cause as Error).message);}
     finally{setDetailLoading(false);}
@@ -263,7 +349,8 @@ export function Dms(){
     setPreview(null);setPreviewZoom(100);setPreviewFullscreen(false);
   };
   const closeDetails=()=>{
-    setSelected(null);closePreview();setReason('');setReasonAction(null);
+    setSelected(null);setDraft(null);setFieldErrors({});setDependencies(emptyDependencies);
+    closePreview();setReason('');setReasonAction(null);
     const next=new URLSearchParams(searchParams);next.delete('document');
     setSearchParams(next,{replace:true});
   };
@@ -273,10 +360,17 @@ export function Dms(){
     try{
       const updated=await api<DmsDocument>(path,{method,body:body===undefined?undefined:JSON.stringify(body)});
       setSuccess('Die Änderung wurde gespeichert und im Audit dokumentiert.');
-      if(updated)setSelected(updated);
+      if(updated){
+        setSelected(updated);
+        setDraft(current=>current?draftFromDocument(updated):null);
+      }
       await load();
       return updated;
-    }catch(cause){setError((cause as Error).message);return null;}
+    }catch(cause){
+      setError((cause as Error).message);
+      if(cause instanceof ApiError&&Object.keys(cause.fields).length>0)setFieldErrors(cause.fields);
+      return null;
+    }
     finally{setBusy(false);}
   };
 
@@ -296,6 +390,12 @@ export function Dms(){
     if(Boolean(uploadCustomer)===Boolean(uploadEmployee)){
       setError('Bitte entweder einen Kunden oder einen Mitarbeiter zuordnen – nicht beides und nicht keines.');return;
     }
+    if(uploadCustomer&&!customerCategory){setError('Bitte eine Kundendokumentkategorie auswählen.');return;}
+    if(uploadEmployee&&!category){setError('Bitte eine Personaldokumentkategorie auswählen.');return;}
+    if(uploadLocation&&!uploadSite){setError('Für einen Objektbereich ist ein Objekt erforderlich.');return;}
+    if(uploadDevice&&uploadNfc){setError('Ein Betriebsgerät und ein NFC-Gerät schließen sich aus.');return;}
+    if(validFrom&&validUntil&&validUntil<validFrom){setError('Gültig bis darf nicht vor gültig ab liegen.');return;}
+    if(validFrom&&reviewOn&&reviewOn<validFrom){setError('Die nächste Prüfung darf nicht vor gültig ab liegen.');return;}
     const controller=new AbortController();uploadAbort.current=controller;
     setUploading(true);setUploadProgress(0);setError('');setSuccess('');
     const mutationId=uploadMutation||uuid();setUploadMutation(mutationId);
@@ -303,9 +403,10 @@ export function Dms(){
       const content=await toBase64(file,setUploadProgress,controller.signal);
       setUploadProgress(95);
       await api('/dms/documents',{method:'POST',signal:controller.signal,body:JSON.stringify({
-        title,description:description||null,site_id:uploadSite||null,
+        title,description:description||null,site_id:uploadSite||null,location_id:uploadLocation||null,
         customer_id:uploadCustomer||null,customer_document_category:uploadCustomer?customerCategory:null,
         employee_id:uploadEmployee||null,employee_document_category:uploadEmployee?category:null,
+        responsible_employee_id:uploadResponsible||null,device_id:uploadDevice||null,nfc_device_id:uploadNfc||null,
         document_number:documentNumber||null,document_type:documentType||null,
         valid_from:validFrom||null,valid_until:validUntil||null,review_on:reviewOn||null,
         retention_until:retentionUntil?new Date(`${retentionUntil}T23:59:59`).toISOString():null,
@@ -313,7 +414,8 @@ export function Dms(){
       })});
       setUploadProgress(100);
       setSuccess('Das Dokument wurde hochgeladen und durchläuft die Virenprüfung.');
-      setTitle('');setDescription('');setUploadSite('');setUploadCustomer('');setUploadEmployee('');
+      setTitle('');setDescription('');setUploadSite('');setUploadLocation('');setUploadResponsible('');
+      setUploadDevice('');setUploadNfc('');setUploadCustomer('');setUploadEmployee('');
       setCategory('other');setCustomerCategory('contract');setDocumentNumber('');setDocumentType('');
       setValidFrom('');setValidUntil('');setReviewOn('');setRetentionUntil('');setFile(null);setUploadMutation('');
       await load();
@@ -380,17 +482,54 @@ export function Dms(){
 
   const patchMetadata=async(event:FormEvent)=>{
     event.preventDefault();
-    if(!selected)return;
-    await mutate(`/dms/documents/${selected.id}`,{
-      title:selected.title,description:selected.description||null,
-      document_number:selected.document_number||null,document_type:selected.document_type||null,
-      responsible_employee_id:selected.responsible_employee_id||null,
-      valid_from:selected.valid_from||null,valid_until:selected.valid_until||null,review_on:selected.review_on||null,
+    if(!selected||!draft)return;
+    setFieldErrors({});
+    const updated=await mutate(`/dms/documents/${selected.id}`,{
+      title:draft.title,description:draft.description||null,
+      document_number:draft.document_number||null,document_type:draft.document_type||null,
+      site_id:draft.site_id||null,location_id:draft.location_id||null,
+      customer_id:draft.customer_id||null,employee_id:draft.employee_id||null,
+      customer_document_category:draft.customer_id?draft.customer_document_category||null:null,
+      employee_document_category:draft.employee_id?draft.employee_document_category||null:null,
+      responsible_employee_id:draft.responsible_employee_id||null,
+      device_id:draft.device_id||null,nfc_device_id:draft.nfc_device_id||null,
+      valid_from:draft.valid_from||null,valid_until:draft.valid_until||null,review_on:draft.review_on||null,
     },'PATCH');
+    if(updated)await loadHistory(updated.id);
   };
 
+  /** Kennzahlen filtern additive zur bestehenden Sicht; die bisherigen
+   *  Fachfilter bleiben erhalten, nur die KPI-Dimension wird ersetzt. */
   const applyKpi=(patch:Partial<Filters>)=>{
-    setFilters({...emptyFilters,...patch});setPage(1);
+    const kpiKeys:Array<keyof Filters>=['approval_status','validity','scan_status','review_status','deadline'];
+    setFilters(current=>{
+      const next={...current};
+      for(const key of kpiKeys)Object.assign(next,{[key]:''});
+      return {...next,...patch};
+    });
+    setPage(1);
+  };
+
+  const exportReport=async(format:'csv'|'pdf'|'xlsx')=>{
+    setExporting(true);setError('');
+    try{
+      const params=new URLSearchParams(query);params.set('format',format);
+      const response=await fetch(`/api/v1/dms/documents/export?${params}`,{
+        credentials:'include',headers:{'x-csrf-token':csrf()},
+      });
+      if(!response.ok){
+        const body=(await response.json().catch(()=>({}))) as {error?:string};
+        throw new Error(body.error??'Der Export konnte nicht erstellt werden.');
+      }
+      const blob=await response.blob();
+      const url=URL.createObjectURL(blob);
+      const link=window.document.createElement('a');
+      link.href=url;
+      link.download=`dms-bericht-${new Date().toISOString().slice(0,10)}.${format}`;
+      link.click();URL.revokeObjectURL(url);
+      setSuccess(`Der ${format.toUpperCase()}-Export wurde erstellt und im Audit protokolliert.`);
+    }catch(cause){setError((cause as Error).message);}
+    finally{setExporting(false);}
   };
 
   const stats=data?.stats;
@@ -409,11 +548,15 @@ export function Dms(){
     ['Prüfung fällig',stats?.review_due??0,{review_status:'due'}],
     ['Prüfung überfällig',stats?.review_overdue??0,{review_status:'overdue'}],
   ];
-  const deadlines:[string,number][]=[
-    ['Heute fällig',stats?.frist_today??0],
-    ['Innerhalb 7 Tage',stats?.frist_7d??0],
-    ['Innerhalb 30 Tage',stats?.frist_30d??0],
-    ['Überfällig',stats?.frist_overdue??0],
+  const deadlines:[string,number,Partial<Filters>][]=[
+    ['Heute fällig',stats?.frist_today??0,{deadline:'today'}],
+    ['Innerhalb 7 Tage',stats?.frist_7d??0,{deadline:'within_7d'}],
+    ['Innerhalb 30 Tage',stats?.frist_30d??0,{deadline:'within_30d'}],
+    ['Überfällig',stats?.frist_overdue??0,{deadline:'overdue'}],
+    ['Noch nicht gültig',stats?.frist_not_yet_valid??0,{deadline:'not_yet_valid'}],
+    ['Unbefristet',stats?.frist_unlimited??0,{deadline:'unlimited'}],
+    ['Keine Gültigkeit',stats?.frist_no_validity??0,{deadline:'no_validity'}],
+    ['Prüfung ausstehend',stats?.review_pending??0,{deadline:'review_pending'}],
   ];
   const activeKpi=(patch:Partial<Filters>)=>Object.entries(patch).every(([key,value])=>filters[key as keyof Filters]===value);
 
@@ -421,6 +564,8 @@ export function Dms(){
   // automatisch der höchsten Fassung, wenn Metadaten zwischenzeitlich weichen.
   const releasedVersion=(row:DmsDocument)=>row.versions?.find(version=>version.id===(row.approved_version_id??row.current_version?.id))??null;
   const downloadable=(row:DmsDocument)=>row.document_status==='active'&&row.is_approved&&row.scan_status==='available'&&releasedVersion(row)!==null;
+  const fieldError=(key:string)=>fieldErrors[key]?<small className="dms-field-error" role="alert">{fieldErrors[key]}</small>:null;
+  const editable=!!canWrite&&selected?.document_status==='active'&&!!draft;
 
   return <section className="dms-page">
     <h2>Dokumentenmanagement</h2>
@@ -441,11 +586,16 @@ export function Dms(){
 
     <Section id="dms-fristen" title="Fristen und Sicherheit" description="Die Fristen beziehen sich auf das Gültigkeitsende und werden in Europe/Berlin berechnet. Jedes Dokument wird genau einem Zeitraum zugeordnet.">
       <div className="ops-kpis">
-        {deadlines.map(([label,value])=><article className="ops-kpi" key={label}>
-          <strong>{formatNumber(value)}</strong><span>{label}</span>
+        {deadlines.map(([label,value,patch],index)=><article className={`ops-kpi${activeKpi(patch)&&index>0?' active':''}`} key={label}>
+          <button type="button" onClick={()=>applyKpi(patch)} aria-label={`Nach ${label} filtern`}>
+            <strong>{formatNumber(value)}</strong><span>{label}</span>
+          </button>
         </article>)}
       </div>
-      <p className="muted">{formatNumber(stats?.quarantined??0)} Dokumente befinden sich in Quarantäne und können nicht heruntergeladen werden.</p>
+      <p className="muted">
+        {formatNumber(stats?.quarantined??0)} Dokumente befinden sich in Quarantäne und können nicht heruntergeladen werden.
+        Bei {formatNumber(stats?.responsibility_missing??0)} Dokumenten ist kein Verantwortlicher hinterlegt.
+      </p>
     </Section>
 
     <Section id="dms-aktivitaeten" title="Aktuelle Aktivitäten" description="Die letzten protokollierten DMS-Vorgänge aus Ihrer autorisierten Sicht.">
@@ -469,8 +619,22 @@ export function Dms(){
           <label>Dokumentart<input maxLength={160} list="dms-document-types" value={documentType} onChange={event=>setDocumentType(event.target.value)}/>
             <datalist id="dms-document-types">{(data?.filter_options?.types??[]).map(type=><option key={type} value={type}/>)}</datalist>
           </label>
-          <label>Objekt<select value={uploadSite} onChange={event=>setUploadSite(event.target.value)}>
+          <label>Objekt<select value={uploadSite} onChange={event=>{
+            setUploadSite(event.target.value);setUploadLocation('');setUploadDevice('');setUploadNfc('');
+          }}>
             <option value="">Kein Objekt</option>{sites.map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
+          </select></label>
+          <label>Objektbereich<select value={uploadLocation} disabled={!uploadSite} onChange={event=>setUploadLocation(event.target.value)}>
+            <option value="">Kein Bereich</option>{uploadDependencies.locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}
+          </select></label>
+          <label>Verantwortlicher<select value={uploadResponsible} onChange={event=>setUploadResponsible(event.target.value)}>
+            <option value="">Kein Verantwortlicher</option>{employees.map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+          </select></label>
+          <label>Betriebsgerät<select value={uploadDevice} disabled={!!uploadNfc||!uploadSite} onChange={event=>setUploadDevice(event.target.value)}>
+            <option value="">Kein Gerät</option>{uploadDependencies.devices.map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
+          </select></label>
+          <label>NFC-Gerät<select value={uploadNfc} disabled={!!uploadDevice||!uploadSite} onChange={event=>setUploadNfc(event.target.value)}>
+            <option value="">Kein NFC-Gerät</option>{uploadDependencies.nfc_devices.map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
           </select></label>
           <label>Kunde<select value={uploadCustomer} onChange={event=>{setUploadCustomer(event.target.value);if(event.target.value)setUploadEmployee('');}}>
             <option value="">Kein Kunde</option>{customers.map(customer=><option key={customer.id} value={customer.id}>{customer.name}</option>)}
@@ -529,8 +693,13 @@ export function Dms(){
       <p className="muted">Eine Freigabe durch die einreichende Person ist nicht möglich; die Prüfung erfolgt immer unabhängig.</p>
     </Section>
 
-    <Section id="dms-liste" title="Dokumente" description="Suche, Filter, Sortierung und Seitennavigation werden serverseitig ausgeführt.">
-      <form className="ops-filters" onSubmit={event=>{event.preventDefault();setPage(1);void load();}} aria-label="Dokumente filtern">
+    <Section id="dms-liste" title="Dokumente" description="Suche, Filter, Sortierung und Seitennavigation werden serverseitig ausgeführt. Exporte verwenden exakt dieselben aktiven Filter und Berechtigungen.">
+      <div className="dms-row-actions">
+        <button type="button" className="ops-secondary" disabled={exporting} onClick={()=>void exportReport('csv')}>CSV exportieren</button>
+        <button type="button" className="ops-secondary" disabled={exporting} onClick={()=>void exportReport('xlsx')}>Excel exportieren</button>
+        <button type="button" className="ops-secondary" disabled={exporting} onClick={()=>void exportReport('pdf')}>PDF-Vorschau exportieren</button>
+      </div>
+      <form className="ops-filters" onSubmit={event=>{event.preventDefault();setPage(1);}} aria-label="Dokumente filtern">
         <label aria-label="Dokumente suchen">Suche<input value={filters.q} onChange={event=>setFilters({...filters,q:event.target.value})} placeholder="Titel, Nummer, Art, Objekt …"/></label>
         <label>Objekt<select value={filters.site_id} onChange={event=>setFilters({...filters,site_id:event.target.value})}>
           <option value="">Alle Objekte</option>{(data?.filter_options?.sites??sites).map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
@@ -538,8 +707,26 @@ export function Dms(){
         <label>Kunde<select value={filters.customer_id} onChange={event=>setFilters({...filters,customer_id:event.target.value})}>
           <option value="">Alle Kunden</option>{(data?.filter_options?.customers??customers).map(customer=><option key={customer.id} value={customer.id}>{customer.name}</option>)}
         </select></label>
+        <label>Objektbereich<select value={filters.location_id} onChange={event=>setFilters({...filters,location_id:event.target.value})}>
+          <option value="">Alle Bereiche</option>{(data?.filter_options?.locations??[]).map(location=><option key={location.id} value={location.id}>{location.name}</option>)}
+        </select></label>
         <label>Mitarbeiter<select value={filters.employee_id} onChange={event=>setFilters({...filters,employee_id:event.target.value})}>
           <option value="">Alle Mitarbeiter</option>{(data?.filter_options?.employees??employees).map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+        </select></label>
+        <label>Verantwortlicher<select value={filters.responsible_employee_id} onChange={event=>setFilters({...filters,responsible_employee_id:event.target.value})}>
+          <option value="">Alle Verantwortlichen</option>{(data?.filter_options?.responsible_employees??[]).map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+        </select></label>
+        <label>Gerät<select value={filters.device_id} onChange={event=>setFilters({...filters,device_id:event.target.value})}>
+          <option value="">Alle Geräte</option>{(data?.filter_options?.devices??[]).map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
+        </select></label>
+        <label>NFC-Gerät<select value={filters.nfc_device_id} onChange={event=>setFilters({...filters,nfc_device_id:event.target.value})}>
+          <option value="">Alle NFC-Geräte</option>{(data?.filter_options?.nfc_devices??[]).map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
+        </select></label>
+        <label>Kundendokumentkategorie<select value={filters.customer_document_category} onChange={event=>setFilters({...filters,customer_document_category:event.target.value})}>
+          <option value="">Alle</option>{Object.entries(customerCategoryLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label>Personaldokumentkategorie<select value={filters.employee_document_category} onChange={event=>setFilters({...filters,employee_document_category:event.target.value})}>
+          <option value="">Alle</option>{Object.entries(employeeCategoryLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>
         <label>Dokumentart<input list="dms-filter-types" value={filters.document_type} onChange={event=>setFilters({...filters,document_type:event.target.value})}/>
           <datalist id="dms-filter-types">{(data?.filter_options?.types??[]).map(type=><option key={type} value={type}/>)}</datalist>
@@ -558,6 +745,9 @@ export function Dms(){
         </select></label>
         <label>Prüfstatus<select value={filters.review_status} onChange={event=>setFilters({...filters,review_status:event.target.value})}>
           <option value="">Alle</option>{Object.entries(reviewLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label>Fristenkategorie<select value={filters.deadline} onChange={event=>setFilters({...filters,deadline:event.target.value})}>
+          <option value="">Alle</option>{Object.entries(deadlineLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>
         <label>Erstellt ab<input type="date" value={filters.created_from} onChange={event=>setFilters({...filters,created_from:event.target.value})}/></label>
         <label>Erstellt bis<input type="date" value={filters.created_to} onChange={event=>setFilters({...filters,created_to:event.target.value})}/></label>
@@ -619,42 +809,129 @@ export function Dms(){
         </div>
         {selected.rejection_reason&&<p role="alert">Rückgabegrund: {selected.rejection_reason}</p>}
         {selected.approval_feedback&&<p>Freigabevermerk: {selected.approval_feedback}</p>}
-        <div className="ops-grid">
-          <div><strong>Objekt:</strong> {selected.site_name??'–'}</div>
-          <div><strong>Objektbereich:</strong> {selected.location_name??'–'}</div>
-          <div><strong>Kunde:</strong> {selected.customer_name??'–'}</div>
-          <div><strong>Mitarbeiter:</strong> {selected.employee_name??'–'}</div>
-          <div><strong>Verantwortlich:</strong> {selected.responsible_employee_name??'–'}</div>
-          <div><strong>Gerät:</strong> {selected.device_name??'–'}</div>
-          <div><strong>NFC-Gerät:</strong> {selected.nfc_device_name??'–'}</div>
-          <div><strong>Gültig ab:</strong> {formatDate(selected.valid_from)}</div>
-          <div><strong>Gültig bis:</strong> {formatDate(selected.valid_until)}</div>
-          <div><strong>Nächste Prüfung:</strong> {formatDate(selected.review_on)}</div>
-          <div><strong>Prüfstatus:</strong> {reviewLabels[selected.review_state]??selected.review_state}</div>
-          <div><strong>Eingereicht am:</strong> {formatDateTime(selected.submitted_at)}{selected.submitted_by_email?` · ${selected.submitted_by_email}`:''}</div>
-          <div><strong>Freigegeben am:</strong> {formatDateTime(selected.approved_at)}{selected.approved_by_email?` · ${selected.approved_by_email}`:''}</div>
-          <div><strong>Freigegebene Fassung:</strong> {selected.approved_version_no?`v${selected.approved_version_no}`:'–'}</div>
-          <div><strong>Erstellt von:</strong> {selected.created_by_email??'–'}</div>
-          <div><strong>Letzte Änderung:</strong> {formatDateTime(selected.updated_at)}</div>
+        <div className="dms-akte">
+          <section>
+            <h4>Stammdaten</h4>
+            <div className="ops-grid">
+              <div><strong>Titel:</strong> {selected.title}</div>
+              <div><strong>Dokumentnummer:</strong> {selected.document_number??'–'}</div>
+              <div><strong>Dokumentart:</strong> {selected.document_type??'–'}</div>
+              <div><strong>Beschreibung:</strong> {selected.description??'–'}</div>
+              <div><strong>Erstellt von:</strong> {selected.created_by_email??'–'}</div>
+              <div><strong>Letzte Änderung:</strong> {formatDateTime(selected.updated_at)}</div>
+            </div>
+          </section>
+          <section>
+            <h4>Zuordnungen</h4>
+            <div className="ops-grid">
+              <div><strong>Objekt:</strong> {selected.site_name??'–'}</div>
+              <div><strong>Objektbereich:</strong> {selected.location_name??'–'}</div>
+              <div><strong>Kunde:</strong> {selected.customer_name??'–'}</div>
+              <div><strong>Kundendokumentkategorie:</strong> {selected.customer_document_category?customerCategoryLabels[selected.customer_document_category]??selected.customer_document_category:'–'}</div>
+              <div><strong>Mitarbeiter:</strong> {selected.employee_name??'–'}</div>
+              <div><strong>Personaldokumentkategorie:</strong> {selected.employee_document_category?employeeCategoryLabels[selected.employee_document_category]??selected.employee_document_category:'–'}</div>
+              <div><strong>Verantwortlich:</strong> {selected.responsible_employee_name??'–'}</div>
+              <div><strong>Betriebsgerät:</strong> {selected.device_name??'–'}</div>
+              <div><strong>NFC-Gerät:</strong> {selected.nfc_device_name??'–'}</div>
+            </div>
+          </section>
+          <section>
+            <h4>Gültigkeit und Prüfpflichten</h4>
+            <div className="ops-grid">
+              <div><strong>Gültig ab:</strong> {formatDate(selected.valid_from)}</div>
+              <div><strong>Gültig bis:</strong> {formatDate(selected.valid_until)}</div>
+              <div><strong>Nächste Prüfung:</strong> {formatDate(selected.review_on)}</div>
+              <div><strong>Prüfstatus:</strong> {reviewLabels[selected.review_state]??selected.review_state}</div>
+              <div><strong>Fristenlage:</strong> {expiryBucketLabels[selected.expiry_bucket]??'–'}</div>
+            </div>
+          </section>
+          <section>
+            <h4>Freigabe</h4>
+            <div className="ops-grid">
+              <div><strong>Freigabestatus:</strong> {approvalLabels[selected.approval_status]??selected.approval_status}</div>
+              <div><strong>Eingereicht am:</strong> {formatDateTime(selected.submitted_at)}{selected.submitted_by_email?` · ${selected.submitted_by_email}`:''}</div>
+              <div><strong>Freigegeben am:</strong> {formatDateTime(selected.approved_at)}{selected.approved_by_email?` · ${selected.approved_by_email}`:''}</div>
+              <div><strong>Freigegebene Fassung:</strong> {selected.approved_version_no?`v${selected.approved_version_no}`:'–'}</div>
+            </div>
+          </section>
+          <section>
+            <h4>Dateiinformationen</h4>
+            <div className="ops-grid">
+              <div><strong>Virenscan:</strong> {scanLabels[selected.scan_status]??selected.scan_status}</div>
+              <div><strong>Aktuelle Fassung:</strong> {selected.current_version?`v${selected.current_version.version_no}`:'–'}</div>
+              <div><strong>Dateiname:</strong> {selected.current_version?.original_filename??'–'}</div>
+              <div><strong>SHA-256:</strong> {selected.current_version?.sha256??'–'}</div>
+            </div>
+          </section>
         </div>
-        {selected.description&&<p>{selected.description}</p>}
 
-        {canWrite&&selected.document_status==='active'&&<form className="dms-metadata" onSubmit={patchMetadata}>
-          <h4>Metadaten bearbeiten</h4>
-          <div className="ops-grid">
-            <label>Titel<input value={selected.title} onChange={event=>setSelected({...selected,title:event.target.value})}/></label>
-            <label>Dokumentnummer<input value={selected.document_number??''} onChange={event=>setSelected({...selected,document_number:event.target.value})}/></label>
-            <label>Dokumentart<input value={selected.document_type??''} onChange={event=>setSelected({...selected,document_type:event.target.value})}/></label>
-            <label>Gültig ab<input type="date" value={selected.valid_from??''} onChange={event=>setSelected({...selected,valid_from:event.target.value||null})}/></label>
-            <label>Gültig bis<input type="date" value={selected.valid_until??''} onChange={event=>setSelected({...selected,valid_until:event.target.value||null})}/></label>
-            <label>Nächste Prüfung<input type="date" value={selected.review_on??''} onChange={event=>setSelected({...selected,review_on:event.target.value||null})}/></label>
-          </div>
-          <button type="submit" className="ops-secondary" disabled={busy}>Metadaten speichern</button>
+        {editable&&<form className="dms-metadata" onSubmit={patchMetadata}>
+          <h4>Dokumentenakte bearbeiten</h4>
+          <p className="muted">Eine fachlich relevante Änderung entzieht eine bestehende Freigabe sofort und wird mit Vorher-/Nachher-Werten protokolliert.</p>
+          <fieldset><legend>Stammdaten</legend>
+            <div className="ops-grid">
+              <label>Titel<input required maxLength={240} value={draft.title} onChange={event=>setDraft({...draft,title:event.target.value})}/>{fieldError('title')}</label>
+              <label>Dokumentnummer<input maxLength={100} value={draft.document_number} onChange={event=>setDraft({...draft,document_number:event.target.value})}/>{fieldError('document_number')}</label>
+              <label>Dokumentart<input maxLength={160} list="dms-edit-types" value={draft.document_type} onChange={event=>setDraft({...draft,document_type:event.target.value})}/>{fieldError('document_type')}</label>
+              <datalist id="dms-edit-types">{(data?.filter_options?.types??[]).map(type=><option key={type} value={type}/>)}</datalist>
+            </div>
+            <label>Beschreibung<textarea maxLength={4000} rows={2} value={draft.description} onChange={event=>setDraft({...draft,description:event.target.value})}/>{fieldError('description')}</label>
+          </fieldset>
+          <fieldset><legend>Zuordnungen</legend>
+            <div className="ops-grid">
+              <label>Objekt<select value={draft.site_id} onChange={event=>{
+                const siteId=event.target.value;
+                setDraft({...draft,site_id:siteId,location_id:'',device_id:'',nfc_device_id:''});
+                void loadDependencies(siteId);
+              }}><option value="">Kein Objekt</option>{sites.map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
+                {(data?.filter_options?.sites??[]).filter(site=>!sites.some(known=>known.id===site.id)).map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
+              </select>{fieldError('site_id')}</label>
+              <label>Objektbereich<select value={draft.location_id} disabled={!draft.site_id} onChange={event=>setDraft({...draft,location_id:event.target.value})}>
+                <option value="">Kein Bereich</option>{dependencies.locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}
+              </select>{fieldError('location_id')}</label>
+              <label>Kunde<select value={draft.customer_id} disabled={!!draft.employee_id} onChange={event=>{
+                const customerId=event.target.value;
+                setDraft({...draft,customer_id:customerId,employee_id:'',customer_document_category:customerId?draft.customer_document_category||'contract':'',employee_document_category:''});
+              }}><option value="">Kein Kunde</option>{customers.map(customer=><option key={customer.id} value={customer.id}>{customer.name}</option>)}
+                {(data?.filter_options?.customers??[]).filter(customer=>!customers.some(known=>known.id===customer.id)).map(customer=><option key={customer.id} value={customer.id}>{customer.name}</option>)}
+              </select>{fieldError('customer_id')}</label>
+              {draft.customer_id&&<label>Kundendokumentkategorie<select value={draft.customer_document_category} onChange={event=>setDraft({...draft,customer_document_category:event.target.value})}>
+                {Object.entries(customerCategoryLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+              </select>{fieldError('customer_document_category')}</label>}
+              <label>Mitarbeiter<select value={draft.employee_id} disabled={!!draft.customer_id} onChange={event=>{
+                const employeeId=event.target.value;
+                setDraft({...draft,employee_id:employeeId,customer_id:'',employee_document_category:employeeId?draft.employee_document_category||'qualification':'',customer_document_category:''});
+              }}><option value="">Kein Mitarbeiter</option>{employees.map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+                {(data?.filter_options?.employees??[]).filter(employee=>!employees.some(known=>known.id===employee.id)).map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+              </select>{fieldError('employee_id')}</label>
+              {draft.employee_id&&<label>Personaldokumentkategorie<select value={draft.employee_document_category} onChange={event=>setDraft({...draft,employee_document_category:event.target.value})}>
+                {Object.entries(employeeCategoryLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+              </select>{fieldError('employee_document_category')}</label>}
+              <label>Verantwortlicher<select value={draft.responsible_employee_id} onChange={event=>setDraft({...draft,responsible_employee_id:event.target.value})}>
+                <option value="">Kein Verantwortlicher</option>{employees.map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+                {(data?.filter_options?.responsible_employees??[]).filter(employee=>!employees.some(known=>known.id===employee.id)).map(employee=><option key={employee.id} value={employee.id}>{employee.name}</option>)}
+              </select>{fieldError('responsible_employee_id')}</label>
+              <label>Betriebsgerät<select value={draft.device_id} disabled={!!draft.nfc_device_id||!draft.site_id} onChange={event=>setDraft({...draft,device_id:event.target.value})}>
+                <option value="">Kein Gerät</option>{dependencies.devices.map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
+              </select>{fieldError('device_id')}</label>
+              <label>NFC-Gerät<select value={draft.nfc_device_id} disabled={!!draft.device_id||!draft.site_id} onChange={event=>setDraft({...draft,nfc_device_id:event.target.value})}>
+                <option value="">Kein NFC-Gerät</option>{dependencies.nfc_devices.map(device=><option key={device.id} value={device.id}>{device.name}</option>)}
+              </select>{fieldError('nfc_device_id')}</label>
+            </div>
+          </fieldset>
+          <fieldset><legend>Gültigkeit und Prüfpflichten</legend>
+            <div className="ops-grid">
+              <label>Gültig ab<input type="date" value={draft.valid_from} onChange={event=>setDraft({...draft,valid_from:event.target.value})}/>{fieldError('valid_from')}</label>
+              <label>Gültig bis<input type="date" value={draft.valid_until} onChange={event=>setDraft({...draft,valid_until:event.target.value})}/>{fieldError('valid_until')}</label>
+              <label>Nächste Prüfung<input type="date" value={draft.review_on} onChange={event=>setDraft({...draft,review_on:event.target.value})}/>{fieldError('review_on')}</label>
+            </div>
+          </fieldset>
+          <button type="submit" disabled={busy}>Änderungen speichern</button>
         </form>}
 
         <div className="dms-versions">
           <h4>Fassungen</h4>
-          <ResponsiveTable<Version> rows={selected.versions??[]} rowKey={version=>version.id} empty="Keine Fassungen vorhanden."
+          <ResponsiveTable<Version> rows={[...(selected.versions??[])].sort((a,b)=>b.version_no-a.version_no)} rowKey={version=>version.id} empty="Keine Fassungen vorhanden."
             columns={[
               {key:'no',label:'Fassung',render:version=><>{`v${version.version_no}`}{version.id===selected.approved_version_id&&<small>Freigegeben</small>}</>},
               {key:'file',label:'Dateiname',render:version=>version.original_filename??'–'},

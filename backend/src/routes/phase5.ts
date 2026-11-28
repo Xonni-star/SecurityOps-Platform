@@ -15,6 +15,7 @@ import {
   type ReportingRow,
 } from '../services/reporting-domain.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
+import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
 
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const nonempty=z.string().trim().min(1);
@@ -129,6 +130,16 @@ phase5Router.get('/admin/provider-status',requirePermission('providers:read'),as
 // Fachmodule A–M. Die Routen liegen vor /reports/:kind, damit sie nicht als
 // unbekannter Report-Kind-Wert interpretiert werden.
 const reportingPermission=requirePermission('reports:read',{allowedScopes:['tenant','site','system']});
+/** customer_documents:read gilt nur auf Mandanten-/Systemebene, nie für Site-Scope. */
+function customerDocumentsVisible(req:Request):boolean{
+  const user=req.user!;
+  const grants=normalizePermissionGrants(user.permissionGrants,user.permissions);
+  const scope=effectivePermissionScope(grants,'customer_documents:read',{role:user.role,isSystemAdmin:user.isSystemAdmin===true});
+  return (scope==='tenant'||scope==='system')&&canAccessResource({
+    userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,
+    siteIds:user.siteIds??[],grants,
+  },scope,{tenantId:user.tenantId,siteId:null});
+}
 
 phase5Router.get('/reports/center/modules',reportingPermission,async(_req,res)=>{
   res.json({modules:REPORTING_MODULES,timezone:'Europe/Berlin'});
@@ -139,7 +150,7 @@ phase5Router.get('/reports/center/overview',reportingPermission,async(req,res,ne
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
     const siteScope=reportingSiteScope(req.user!);
     const modules=await Promise.all(REPORTING_MODULES.map(async module=>{
-      const {text,values}=reportingQuery(module.slug,req.user!.tenantId,filters,siteScope,1);
+      const {text,values}=reportingQuery(module.slug,req.user!.tenantId,filters,siteScope,1,customerDocumentsVisible(req));
       const result=await query<{total:number}>(text,values);
       return {key:module.key,slug:module.slug,title:module.title,description:module.description,
         filters:module.filters,total:Number(result.rows[0]?.total??0)};
@@ -153,7 +164,7 @@ phase5Router.get('/reports/center/modules/:slug',reportingPermission,async(req,r
     const slug=String(req.params.slug);
     const module=reportingModule(slug);
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
-    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!));
+    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!),undefined,customerDocumentsVisible(req));
     const result=await query<ReportingRow>(text,values);
     const total=Number(result.rows[0]?.total??0);
     res.json({module,filters:reportingFilterResponse(filters),total,page:filters.page,page_size:filters.pageSize,
@@ -168,7 +179,7 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
     const format=String(req.query.format??'csv');
     if(!['csv','pdf','xlsx'].includes(format))throw Object.assign(new Error('Ungültiges Exportformat'),{status:400});
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
-    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!),5000);
+    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!),5000,customerDocumentsVisible(req));
     const result=await query<ReportingRow>(text,values);
     const rows=result.rows;
     const total=Number(rows[0]?.total??0);
