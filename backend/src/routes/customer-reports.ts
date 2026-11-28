@@ -5,11 +5,18 @@ import {requireAuth,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
 import {pdfReportLines} from '../services/pdf.js';
 import {customerReportDayRange} from '../services/customer-report-domain.js';
+import {csvCell} from '../services/reporting-domain.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
 
 const uuid=z.string().uuid();
 const reportKind=z.enum(['control-walks','watchbook','alarms','incidents']);
 type Row=Record<string,unknown>;
+
+function berlinDay(value:Date){
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(value);
+  const part=(type:string)=>parts.find(entry=>entry.type===type)?.value??'';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
 
 function scopeSite(req:Request,siteId:string|undefined,permission:string){
   const user=req.user!;
@@ -52,7 +59,7 @@ async function rowsFor(req:Request,kind:z.infer<typeof reportKind>,from:Date,to:
 
 function csv(rows:Row[]){
   const headers=rows.length?Object.keys(rows[0]):['result'];
-  return [headers.join(','),...rows.map(row=>headers.map(key=>`"${String(row[key]??'').replaceAll('"','""')}"`).join(','))].join('\n');
+  return `\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
 }
 function pdf(kind:string,rows:Row[]){
   return pdfReportLines([
@@ -93,8 +100,14 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
     const scope=scopeSite(req,siteId,permission);
     let siteIds:string[]|undefined;
     if(customerId){
-      if(!((await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,customerId])).rows[0]))throw Object.assign(new Error('Kunde nicht gefunden'),{status:404});
-      const links=(await query(`SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND relationship_status='active'`,[req.user!.tenantId,customerId])).rows as {site_id:string}[];
+      const asOfDay=berlinDay(to);
+      if(!((await query(`SELECT id FROM customers WHERE tenant_id=$1 AND id=$2
+        AND (started_on IS NULL OR started_on <= $3::date)
+        AND (ended_on IS NULL OR ended_on >= $3::date)`,[req.user!.tenantId,customerId,asOfDay])).rows[0]))throw Object.assign(new Error('Kunde nicht gefunden'),{status:404});
+      const links=(await query(`SELECT cs.site_id FROM customer_sites cs
+        WHERE cs.tenant_id=$1 AND cs.customer_id=$2 AND cs.relationship_status='active'
+          AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
+          AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,[req.user!.tenantId,customerId,asOfDay])).rows as {site_id:string}[];
       siteIds=links.map(link=>link.site_id);
       if(siteId&&!siteIds.includes(siteId))throw Object.assign(new Error('Objekt ist nicht mit diesem Kunden verknüpft'),{status:400});
     }

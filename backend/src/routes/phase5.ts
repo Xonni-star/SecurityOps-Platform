@@ -10,12 +10,13 @@ import {resolveSecret} from '../services/secrets.js';
 import {pdfReportLines} from '../services/pdf.js';
 import {recordAudit} from '../services/audit.js';
 import {
-  REPORTING_MODULES,parseReportingFilters,reportingDayRange,reportingFilterResponse,reportingModule,reportingQuery,reportingSiteScope,
-  reportCsv,reportHeaders,reportPdfLines,safeReportFilename,
-  type ReportingRow,
+  REPORTING_MODULES,REPORTING_MODULE_PERMISSIONS,csvCell,isReportingModuleSlug,parseReportingFilters,reportingDayRange,reportingFilterResponse,
+  reportingModule,reportingQuery,reportingSiteScope,reportCsv,reportHeaders,reportPdfLines,safeReportFilename,
+  type ReportingRow,type ReportingModuleSlug,
 } from '../services/reporting-domain.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
-import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {reportingDashboard} from '../services/reporting-dashboard.js';
+import {canAccessResource,canUsePermission,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
 
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const nonempty=z.string().trim().min(1);
@@ -68,9 +69,10 @@ async function reportRows(kind:string,tenantId:string,from:Date,to:Date,siteId?:
   }
 }
 
+/** Legacy-Exporte nutzen denselben gehärteten Zellencode wie das Zentrum. */
 function csv(rows:Record<string,unknown>[]){
   const headers=rows.length?Object.keys(rows[0]):['result'];
-  return [headers.join(','),...rows.map(row=>headers.map(key=>`"${String(row[key]??'').replaceAll('"','""')}"`).join(','))].join('\n');
+  return `\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
 }
 
 phase5Router.get('/reports/statistics',requirePermission('reports:read'),async(req,res,next)=>{
@@ -141,32 +143,110 @@ function customerDocumentsVisible(req:Request):boolean{
   },scope,{tenantId:user.tenantId,siteId:null});
 }
 
-phase5Router.get('/reports/center/modules',reportingPermission,async(_req,res)=>{
-  res.json({modules:REPORTING_MODULES,timezone:'Europe/Berlin'});
+/**
+ * reports:read öffnet nur den zentralen Auswertungsvertrag. Jedes Fachmodul
+ * benötigt zusätzlich sein bestehendes Leserecht; damit bleiben RBAC,
+ * Mandantentrennung und Objekt-Scope exakt erhalten. Eine Rechteausweitung
+ * findet nicht statt, die Module werden nur gefiltert.
+ */
+function canReadReportingModule(req:Request,slug:ReportingModuleSlug):boolean{
+  const user=req.user!;
+  const grants=normalizePermissionGrants(user.permissionGrants,user.permissions);
+  return canUsePermission({
+    userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,
+    siteIds:user.siteIds??[],grants,
+  },REPORTING_MODULE_PERMISSIONS[slug],['tenant','site','system']);
+}
+
+/** Objekt-Scope aus dem Fachrecht des jeweiligen Moduls ableiten. */
+function moduleSiteScope(req:Request,slug:ReportingModuleSlug){
+  return reportingSiteScope(req.user!,REPORTING_MODULE_PERMISSIONS[slug]);
+}
+
+function visibleReportingModules(req:Request){
+  return REPORTING_MODULES.filter(module=>canReadReportingModule(req,module.slug));
+}
+
+function requireReportingModule(req:Request,slug:string):ReportingModuleSlug{
+  if(!isReportingModuleSlug(slug))throw Object.assign(new Error('Unbekanntes Reporting-Modul'),{status:400});
+  if(!canReadReportingModule(req,slug))throw Object.assign(new Error('Unzureichende Berechtigungen'),{status:403});
+  return slug;
+}
+
+phase5Router.get('/reports/center/modules',reportingPermission,async(req,res)=>{
+  res.json({modules:visibleReportingModules(req),timezone:'Europe/Berlin'});
 });
 
 phase5Router.get('/reports/center/overview',reportingPermission,async(req,res,next)=>{
   try{
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
-    const siteScope=reportingSiteScope(req.user!);
-    const modules=await Promise.all(REPORTING_MODULES.map(async module=>{
-      const {text,values}=reportingQuery(module.slug,req.user!.tenantId,filters,siteScope,1,customerDocumentsVisible(req));
-      const result=await query<{total:number}>(text,values);
+    const available=visibleReportingModules(req);
+    const scopes=available.map(module=>moduleSiteScope(req,module.slug));
+    const siteIds=[...new Set(scopes.flatMap(scope=>scope??[]))];
+    const modules=await Promise.all(available.map(async (module,index)=>{
+      const {countText,countValues}=reportingQuery(module.slug,req.user!.tenantId,filters,scopes[index],1,customerDocumentsVisible(req));
+      const result=await query<{total:number}>(countText,countValues);
       return {key:module.key,slug:module.slug,title:module.title,description:module.description,
-        filters:module.filters,total:Number(result.rows[0]?.total??0)};
+        time_field:module.time_field,filters:module.filters,total:Number(result.rows[0]?.total??0)};
     }));
-    res.json({generated_at:new Date().toISOString(),timezone:'Europe/Berlin',filters:reportingFilterResponse(filters),scope:siteScope?'site':'tenant',modules});
+    res.json({generated_at:new Date().toISOString(),timezone:'Europe/Berlin',filters:reportingFilterResponse(filters),
+      scope:scopes.some(scope=>scope!==null)?'site':'tenant',site_count:siteIds.length,modules});
+  }catch(error){next(error);}
+});
+
+/** Additives Management-Dashboard: 18 definierte KPIs inklusive Vorperiode. */
+phase5Router.get('/reports/center/dashboard',reportingPermission,async(req,res,next)=>{
+  try{
+    const filters=parseReportingFilters(req.query as Record<string,unknown>);
+    const visible=visibleReportingModules(req).map(module=>module.slug);
+    const dashboard=await reportingDashboard(filters,req.user!.tenantId,
+      slug=>moduleSiteScope(req,slug),customerDocumentsVisible(req),
+      (text,values)=>query<Record<string,unknown>>(text,values),visible);
+    res.json(dashboard);
+  }catch(error){next(error);}
+});
+
+/** Additive Auswertungen für Status-, Zeit- und Objektverteilung je Modul. */
+phase5Router.get('/reports/center/analytics',reportingPermission,async(req,res,next)=>{
+  try{
+    const slug=requireReportingModule(req,String(req.query.module??''));
+    const module=reportingModule(slug);
+    const filters=parseReportingFilters(req.query as Record<string,unknown>);
+    const siteScope=moduleSiteScope(req,slug);
+    const dataset=reportingQuery(slug,req.user!.tenantId,filters,siteScope,undefined,customerDocumentsVisible(req));
+    const run=async(text:string,values:unknown[])=>query<{label:string;value:number}>(text,values);
+    const charts=await Promise.all([
+      run(dataset.statusText,dataset.aggregateValues),
+      run(dataset.dayText,dataset.aggregateValues),
+      run(dataset.weekText,dataset.aggregateValues),
+      run(dataset.siteText,dataset.aggregateValues),
+      run(dataset.categoryText,dataset.aggregateValues),
+    ]);
+    const definitions=[
+      {id:'status',title:'Statusverteilung',definition:'Anzahl Datensätze je fachlichem Status im gewählten Zeitraum.'},
+      {id:'day',title:'Tagesverlauf',definition:'Anzahl Datensätze je Kalendertag (Europe/Berlin).'},
+      {id:'week',title:'Wochenverlauf',definition:'Anzahl Datensätze je ISO-Kalenderwoche (Europe/Berlin).'},
+      {id:'site',title:'Objektverteilung',definition:'Anzahl Datensätze je Objekt; ohne Objekt ausgewiesene Datensätze werden gesondert gezählt.'},
+      {id:'category',title:'Kategorien',definition:'Anzahl Datensätze je Fachkategorie aus Typ, Priorität oder Modul.'},
+    ];
+    res.json({
+      module,filters:reportingFilterResponse(filters),time_field:module.time_field,
+      charts:definitions.map((definition,index)=>({...definition,data:charts[index].rows})),
+    });
   }catch(error){next(error);}
 });
 
 phase5Router.get('/reports/center/modules/:slug',reportingPermission,async(req,res,next)=>{
   try{
-    const slug=String(req.params.slug);
+    const slug=requireReportingModule(req,String(req.params.slug));
     const module=reportingModule(slug);
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
-    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!),undefined,customerDocumentsVisible(req));
-    const result=await query<ReportingRow>(text,values);
-    const total=Number(result.rows[0]?.total??0);
+    const dataset=reportingQuery(slug,req.user!.tenantId,filters,moduleSiteScope(req,slug),undefined,customerDocumentsVisible(req));
+    const [result,countResult]=await Promise.all([
+      query<ReportingRow>(dataset.text,dataset.values),
+      query<{total:number}>(dataset.countText,dataset.countValues),
+    ]);
+    const total=Number(countResult.rows[0]?.total??0);
     res.json({module,filters:reportingFilterResponse(filters),total,page:filters.page,page_size:filters.pageSize,
       page_count:Math.max(1,Math.ceil(total/filters.pageSize)),rows:result.rows});
   }catch(error){next(error);}
@@ -174,39 +254,46 @@ phase5Router.get('/reports/center/modules/:slug',reportingPermission,async(req,r
 
 phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next)=>{
   try{
-    const slug=String(req.query.module??'');
+    const slug=requireReportingModule(req,String(req.query.module??''));
     const module=reportingModule(slug);
     const format=String(req.query.format??'csv');
     if(!['csv','pdf','xlsx'].includes(format))throw Object.assign(new Error('Ungültiges Exportformat'),{status:400});
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
-    const {text,values}=reportingQuery(slug,req.user!.tenantId,filters,reportingSiteScope(req.user!),5000,customerDocumentsVisible(req));
-    const result=await query<ReportingRow>(text,values);
+    const siteScope=moduleSiteScope(req,slug);
+    const dataset=reportingQuery(slug,req.user!.tenantId,filters,siteScope,5000,customerDocumentsVisible(req));
+    const [result,countResult]=await Promise.all([
+      query<ReportingRow>(dataset.text,dataset.values),
+      query<{total:number}>(dataset.countText,dataset.countValues),
+    ]);
     const rows=result.rows;
-    const total=Number(rows[0]?.total??0);
+    const total=Number(countResult.rows[0]?.total??0);
     const truncated=total>rows.length;
     await audit(req,'reporting.center.exported','reporting_module',undefined,{
       module:slug,module_key:module.key,format,count:rows.length,total,truncated,
       from:filters.from,to:filters.to,site_id:filters.siteId,customer_id:filters.customerId,
-      employee_id:filters.employeeId,search:filters.search,scope:reportingSiteScope(req.user!)?'site':'tenant',
+      employee_id:filters.employeeId,search:filters.search,status:filters.status,
+      scope:siteScope===null?'tenant':'site',site_count:siteScope?.length??0,
     });
     const filename=safeReportFilename(slug,filters,format);
+    const hinweis=truncated?`Hinweis: Ausgabe gekürzt – ${rows.length} von ${total} Datensätzen.`:'';
     if(format==='csv'){
       return res.set('content-type','text/csv; charset=utf-8').set({
         'content-disposition':`attachment; filename="${filename}"`,
         'x-report-row-count':String(rows.length),'x-report-truncated':String(truncated),
-      }).send(reportCsv(rows));
+      }).send(reportCsv(rows)+(hinweis?`\r\n${csvCell(hinweis)}\r\n`:''));
     }
     if(format==='pdf'){
       return res.type('application/pdf').set({
         'content-disposition':`attachment; filename="${filename}"`,
         'x-report-row-count':String(rows.length),'x-report-truncated':String(truncated),
-      }).send(pdfReportLines(reportPdfLines(module.title,filters,rows)));
+      }).send(pdfReportLines([...reportPdfLines(module.title,filters,rows),...(hinweis?[hinweis]:[])]));
     }
     const table=[reportHeaders(rows),...rows.map(row=>[
       row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',
       row.customer_name??row.customer_id??'',row.employee_name??row.employee_id??'',
       row.metric??'',row.metric_label??'',JSON.stringify(row.details??{}),
     ])];
+    if(hinweis)table.push([hinweis]);
     return res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').set({
       'content-disposition':`attachment; filename="${filename}"`,
       'x-report-row-count':String(rows.length),'x-report-truncated':String(truncated),

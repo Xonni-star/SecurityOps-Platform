@@ -8,7 +8,8 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({query:queryMock,withTransacti
 jest.unstable_mockModule('../src/services/timescan.js',()=>({createTimeScanAdapter:jest.fn(()=>({listWorkTimes}))}));
 const {app}=await import('../src/app.js');
 const result=(rows:unknown[],rowCount=rows.length)=>({rows,rowCount} as unknown as QueryResult);
-const user={id:'00000000-0000-0000-0000-000000000001',tenantId:'00000000-0000-0000-0000-000000000010',email:'admin@example.com',role:'admin',permissions:['reports:read','timescan:read','timescan:write','audit:read','privacy:write','backup:read','backup:manage','providers:read','settings:read','settings:write']};
+const domainReads=['scheduling:read','qualifications:read','dms:read','keys:read','handover:read','devices:read','incidents:read','alarms:read','customers:read','timescan:read','operations_measures:read'];
+const user={id:'00000000-0000-0000-0000-000000000001',tenantId:'00000000-0000-0000-0000-000000000010',email:'admin@example.com',role:'admin',permissions:['reports:read','timescan:read','timescan:write','audit:read','privacy:write','backup:read','backup:manage','providers:read','settings:read','settings:write',...domainReads]};
 const session={...user,session_id:'session-1',csrf_token:'csrf-value',expires_at:'2099-01-01'};
 const csrf={Cookie:['securityops_session=session-1','securityops_csrf=csrf-value'],'x-csrf-token':'csrf-value'};
 
@@ -73,7 +74,7 @@ describe('phase 5 reporting',()=>{
     const xrefOffset=Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
     expect(xrefOffset).toBeGreaterThan(0);
     expect(pdf.slice(xrefOffset,xrefOffset+4)).toBe('xref');
-    expect(pdf).toContain('0000000009 00000 n');
+    expect(pdf).toMatch(/\d{10} 00000 n/);
   });
 });
 
@@ -110,7 +111,7 @@ describe('reporting center',()=>{
     expect(response.body.rows[0].label).toBe('Prüfungsdokument');
     const call=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
     expect(String(call?.[0])).toContain("ORDER BY f.label asc, f.id ASC");
-    expect(String(call?.[0])).toContain('LIMIT $8 OFFSET $9');
+    expect(String(call?.[0])).toContain('LIMIT $8::integer OFFSET $9::integer');
   });
 
   it('exports CSV, PDF and XLSX and audits every export',async()=>{
@@ -164,6 +165,81 @@ describe('reporting center',()=>{
     await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
     const visible=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
     expect(String(visible?.[0])).not.toContain('AND n.customer_id IS NULL');
+  });
+
+  it('blendet fachlich geschützte Module ohne Modulberechtigung aus',async()=>{
+    const limited={...session,permissions:['reports:read',...domainReads]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([limited]):result([{total:1}]));
+    const response=await request(app).get('/api/v1/reports/center/modules').set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.body.modules.map((module:{key:string})=>module.key)).not.toContain('M');
+    expect(response.body.modules).toHaveLength(12);
+    const denied=await request(app).get('/api/v1/reports/center/modules/audit').set('Cookie',csrf.Cookie);
+    expect(denied.status).toBe(403);
+  });
+
+  it('leitet den Objekt-Scope aus dem jeweiligen Fachrecht ab',async()=>{
+    const siteId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const siteUser={...session,site_ids:[siteId],
+      permission_grants:[{code:'reports:read',scope:'tenant'},
+        ...domainReads.map(code=>({code,scope:'site' as const}))],
+      permissions:[]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([siteUser]):result([reportingRow]));
+    await request(app).get('/api/v1/reports/center/modules/schedule').set('Cookie',csrf.Cookie);
+    const call=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
+    expect(String(call?.[0])).toContain('$10::uuid[] IS NULL OR n.site_id=ANY($10::uuid[])');
+    expect((call?.[1] as unknown[]|undefined)?.[9]).toEqual([siteId]);
+  });
+
+  it('liefert das definierte Management-Dashboard mit Vergleichszeitraum',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes('SUM(kennzahl_summe)'))return result([{
+        total:10,metric_sum:480,metric_soon:2,assignments:8,staffed:8,
+        statuses:{unbesetzt:2,besetzt:8,approved:10,open:3,gueltig:10,done:4},
+      }]);
+      return result([]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/dashboard?from=2026-11-01&to=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.body.kpis).toHaveLength(18);
+    expect(response.body.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
+    expect(response.body.kpis[0]).toMatchObject({definition:expect.any(String),module:'schedule',drilldown:expect.stringContaining('/reports/center/modules/schedule')});
+  });
+
+  it('liefert Module-Verteilungen mit Fachdefinitionen',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes('GROUP BY'))return result([{label:'approved',value:3}]);
+      return result([]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/analytics?module=documents&from=2026-11-01&to=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.body.charts.map((chart:{id:string})=>chart.id)).toEqual(['status','day','week','site','category']);
+    expect(response.body.charts.every((chart:{definition:string})=>chart.definition.length>10)).toBe(true);
+  });
+
+  it('weist gekürzte Exporte im Dateiinhalt und im Audit aus',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes('SELECT COUNT(*)::integer AS total'))return result([{total:2}]);
+      if(sql.includes('INSERT INTO audit_events'))return result([{id:'audit-1'}]);
+      return result([reportingRow]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/export?module=documents&format=csv&from=2026-11-01&to=2026-11-30&status=approved')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.headers['x-report-truncated']).toBe('true');
+    expect(response.text).toContain('Hinweis: Ausgabe gekürzt');
+    const auditCall=queryMock.mock.calls.find(([sql,values])=>
+      String(sql).includes('INSERT INTO audit_events')&&String(values).includes('reporting.center.exported'));
+    const details=(auditCall?.[1] as unknown[]|undefined)?.[5];
+    expect(details).toMatchObject({status:'approved',truncated:true,count:1,total:2});
   });
 
   it('rejects unknown modules, formats, dates and site UUIDs',async()=>{

@@ -5,6 +5,7 @@ import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {publish} from '../services/realtime.js';
 import {queueNotificationEvent} from '../services/notifications.js';
 import {pdfReport} from '../services/pdf.js';
+import {csvCell} from '../services/reporting-domain.js';
 
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const nonempty=z.string().trim().min(1);
@@ -101,7 +102,7 @@ phase4Router.get('/reports/alarms',requirePermission('reports:read'),async(req,r
       WHERE a.tenant_id=$1 ORDER BY a.triggered_at DESC LIMIT 5000`,[req.user!.tenantId])).rows as Record<string,unknown>[];
     await audit(req,'report.exported','alarm',undefined,{format,count:rows.length});
     const headers=['id','type','status','source','description','triggered_at','acknowledged_at','resolved_at','priority','site','employee'];
-    const csv=[headers.join(','),...rows.map(row=>headers.map(key=>`"${String(row[key]??'').replaceAll('"','""')}"`).join(','))].join('\n');
+    const csv=`\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
     if(format==='csv'){res.type('text/csv').set('content-disposition','attachment; filename="alarmbericht.csv"').send(csv);return;}
     const lines=['SecurityOps Alarmbericht','',...rows.map(row=>headers.map(key=>`${key}: ${String(row[key]??'')}`).join(' | '))];
     const content=lines.join('\n').replace(/[()\\]/g,'\\$&').replace(/\n/g,') Tj 0 -14 Td (');

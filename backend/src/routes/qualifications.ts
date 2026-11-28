@@ -8,6 +8,7 @@ import {createSitePermissionReader} from '../services/site-permissions.js';
 import {classifyQualification,daysUntil,evidenceStatusOf,qualificationLocalDate} from '../services/qualification-status.js';
 import {qualificationStatusSql as statusExpression,qualificationTodaySql as todaySql} from '../services/qualification-status-sql.js';
 import {reevaluatePlannedAssignments} from '../services/staffing-verdict.js';
+import {csvCell} from '../services/reporting-domain.js';
 
 type Row=Record<string,unknown>;
 const uuid=z.string().uuid();
@@ -67,11 +68,6 @@ function asIso(value:unknown):string{
   const date=value instanceof Date?value:new Date(String(value));
   return Number.isNaN(date.getTime())?String(value).slice(0,10):qualificationLocalDate(date);
 }
-function csvCell(value:unknown):string{
-  const text=value===null||value===undefined?'':String(value);
-  return /[;"\n]/.test(text)?`"${text.replace(/"/g,'""')}"`:text;
-}
-
 const catalogColumns='id,code,name,description,category,default_validity_days,required,required_document_type,required_documents,active,created_at,updated_at';
 
 qualificationsRouter.get('/qualifications/categories',read,(_req,res)=>res.json(categories));
