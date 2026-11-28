@@ -13,8 +13,8 @@ const readScopes=['tenant','site','system'] as const;
 const writeScopes=['tenant','site'] as const;
 const measureModules=['leitstelle','einsatz','schicht','objekt','mitarbeiter','qualifikation','dokument','nfc','schluessel','kunde','system'] as const;
 const measurePriorities=['critical','high','medium','low'] as const;
-const measureStatuses=['open','in_progress','on_hold','done','cancelled'] as const;
-const sourceTypes=['shift','site','qualification','document','nfc_device','key','alarm','conflict'] as const;
+const measureStatuses=['open','in_progress','on_hold','waiting_document','waiting_approval','done','cancelled'] as const;
+const sourceTypes=['shift','site','qualification','document','nfc_device','key','alarm','conflict','deadline','customer','device','nfc','approval','missing_document','quality'] as const;
 
 export const operativeLeitstelleRouter=Router();
 // Nur eigene Pfade authentifizieren; sonst würde jede /api/v1-Anfrage die

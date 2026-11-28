@@ -75,7 +75,7 @@ describe('object management OpenAPI coverage', () => {
     expect(Object.keys(schema.properties ?? {})).toEqual(expect.arrayContaining([
       'title','description','document_number','document_type','site_id','location_id','customer_id','employee_id',
       'customer_document_category','employee_document_category','responsible_employee_id','device_id',
-      'nfc_device_id','valid_from','valid_until','review_on',
+      'nfc_device_id','valid_from','valid_until','review_on','next_review_on','next_action','reason',
     ]));
     expect(Object.keys(schema.properties ?? {})).not.toContain('approval_status');
     expect(Object.keys(patch.responses)).toEqual(expect.arrayContaining(['400', '403', '409']));
@@ -198,5 +198,127 @@ describe('key management OpenAPI coverage', () => {
     expect((paths['/keys/{id}/history'].get as unknown as {parameters:Array<{name:string}>}).parameters.map(parameter=>parameter.name)).toEqual(
       expect.arrayContaining(['page','pageSize']),
     );
+  });
+});
+
+describe('DMS stage 2 OpenAPI coverage', () => {
+  type Stage2Operation = {
+    summary?: string;
+    description?: string;
+    security?: Array<Record<string, unknown>>;
+    parameters?: Array<{name:string;in?:string;required?:boolean}>;
+    requestBody?: {required?:boolean;content:{'application/json':{schema:Record<string, any>}}};
+    responses?: Record<string, {description?:string}>;
+  };
+  const stage2Paths=paths as unknown as Record<string, Record<string, Stage2Operation>>;
+  const endpoints:Array<[string,string,boolean]>=[
+    ['/dms/deadlines/query','get',false],
+    ['/dms/deadlines/history','get',false],
+    ['/dms/documents/{documentId}/deadline','patch',true],
+    ['/dms/tasks/query','get',false],
+    ['/dms/tasks','post',true],
+    ['/dms/tasks/{id}','patch',true],
+    ['/dms/tasks/{id}/history','get',false],
+    ['/dms/quality/query','get',false],
+    ['/dms/reports/overview','get',false],
+    ['/dms/reports/{kind}/export','get',false],
+    ['/dms/archive/query','get',false],
+    ['/dms/retention/policies','get',false],
+    ['/dms/retention/policies','put',true],
+    ['/dms/deletion-requests','post',true],
+    ['/dms/deletion-requests/{id}/decision','post',true],
+    ['/dms/documents/{documentId}/archive-stage2','post',true],
+    ['/dms/documents/{documentId}/restore-stage2','post',true],
+    ['/dms/documents/{documentId}/holds','patch',true],
+    ['/dms/documents/{documentId}/escalation/acknowledge','post',true],
+    ['/dms/reminders/history','get',false],
+  ];
+
+  it.each(endpoints)('documents %s %s with session security, parameters and responses', (path, method, requiresCsrf) => {
+    const operation=stage2Paths[path]?.[method];
+    expect(operation).toBeDefined();
+    expect(operation?.security?.[0]).toHaveProperty('sessionCookie');
+    if(requiresCsrf)expect(operation?.security?.[0]).toHaveProperty('csrfToken');
+    expect(Array.isArray(operation?.parameters)).toBe(true);
+    expect(Object.keys(operation?.responses??{}).some(status=>/^2/.test(status))).toBe(true);
+  });
+
+  it('documents the consolidated deadline patch with reason, processing status and audit', () => {
+    const operation=stage2Paths['/dms/documents/{documentId}/deadline'].patch;
+    const schema=operation.requestBody!.content['application/json'].schema;
+    expect(operation.requestBody!.required).toBe(true);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(expect.arrayContaining(['reason']));
+    expect(Object.keys(schema.properties)).toEqual(expect.arrayContaining([
+      'valid_until','review_on','next_review_on','next_action','deputy_employee_id','reason','processing_status',
+    ]));
+    expect(operation.parameters?.map(parameter=>parameter.name)).toEqual(['documentId']);
+    expect(operation.description).toContain('dms.deadline.changed');
+    expect(Object.keys(operation.responses!)).toEqual(expect.arrayContaining(['400','404','409']));
+  });
+
+  it('documents task creation, completion conditions and history', () => {
+    const create=stage2Paths['/dms/tasks'].post;
+    const createSchema=create.requestBody!.content['application/json'].schema;
+    expect(createSchema.required).toEqual(expect.arrayContaining(['title','document_id']));
+    expect(Object.keys(createSchema.properties)).toEqual(expect.arrayContaining(['source_type','priority','assigned_employee_id','affected_employee_ids']));
+    expect(Object.keys(create.responses!)).toEqual(expect.arrayContaining(['200','201','400']));
+    const patch=stage2Paths['/dms/tasks/{id}'].patch;
+    expect(patch.requestBody!.content['application/json'].schema.minProperties).toBe(1);
+    expect(patch.description).toContain('Abschlusskommentar');
+    expect(Object.keys(patch.responses!)).toEqual(expect.arrayContaining(['400','409']));
+    expect(stage2Paths['/dms/tasks/{id}/history'].get.parameters?.map(parameter=>parameter.name)).toEqual(['id']);
+  });
+
+  it('documents server-side report filters, headers and the 5000 row limit', () => {
+    expect(stage2Paths['/dms/reports/overview'].get.description).toContain('5000');
+    const exportOperation=stage2Paths['/dms/reports/{kind}/export'].get;
+    const names=exportOperation.parameters!.map(parameter=>parameter.name);
+    expect(names).toEqual(expect.arrayContaining([
+      'kind','format','from','to','site_id','customer_id','location_id','employee_id',
+      'responsible_employee_id','document_type','approval_status','deadline','quality',
+    ]));
+    expect(exportOperation.parameters!.find(parameter=>parameter.name==='format')?.required).toBe(true);
+    expect(exportOperation.responses!['200'].description).toContain('X-Report-Row-Count');
+    expect(exportOperation.responses!['200'].description).toContain('X-Report-Total');
+    expect(exportOperation.responses!['200'].description).toContain('X-Report-Truncated');
+    expect(exportOperation.description).toContain('5000');
+  });
+
+  it('documents shared archive transitions, retention decisions and holds', () => {
+    for(const path of ['/dms/documents/{documentId}/archive-stage2','/dms/documents/{documentId}/restore-stage2']){
+      const operation=stage2Paths[path].post;
+      expect(operation.description).toContain('changeDocumentState');
+      expect(operation.requestBody!.required).toBe(true);
+      expect(operation.requestBody!.content['application/json'].schema.required).toContain('reason');
+      expect(Object.keys(operation.responses!)).toEqual(expect.arrayContaining(['400','403','404','409']));
+    }
+    const policy=stage2Paths['/dms/retention/policies'].put;
+    expect(policy.requestBody!.content['application/json'].schema.required).toEqual(expect.arrayContaining(['name','retention_days']));
+    expect(Object.keys(policy.requestBody!.content['application/json'].schema.properties)).toEqual(expect.arrayContaining([
+      'document_type','start_basis','legal_hold','deletion_hold','responsible_employee_id','enabled',
+    ]));
+    const decision=stage2Paths['/dms/deletion-requests/{id}/decision'].post;
+    expect(decision.description).toContain('irreversible_deletion=false');
+    expect(Object.keys(decision.responses!)).toEqual(expect.arrayContaining(['200','404','409']));
+    const holds=stage2Paths['/dms/documents/{documentId}/holds'].patch;
+    expect(holds.requestBody!.content['application/json'].schema.required).toEqual(expect.arrayContaining([
+      'legal_hold','deletion_hold','reason',
+    ]));
+  });
+
+  it('documents paginated dead-line, archive, quality and reminder reads', () => {
+    expect(stage2Paths['/dms/deadlines/query'].get.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining([
+      'page','page_size','deadline','document_id',
+    ]));
+    expect(stage2Paths['/dms/tasks/query'].get.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining([
+      'page','page_size','status','document_id','assigned','source_type',
+    ]));
+    expect(stage2Paths['/dms/quality/query'].get.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining(['page','page_size','quality']));
+    expect(stage2Paths['/dms/archive/query'].get.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining(['page','page_size','status']));
+    const reminders=stage2Paths['/dms/reminders/history'].get;
+    expect(reminders.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining(['document_id','page','page_size']));
+    expect(reminders.description).toContain('delivered');
+    expect(reminders.responses!['200'].description).toContain('X-Total-Count');
   });
 });

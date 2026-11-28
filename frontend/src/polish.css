@@ -952,3 +952,43 @@ html:has(.theme-dark),body:has(.theme-dark){background:#0b1b33!important}
 .dms-activity-list li{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border-bottom:1px solid #24456a;padding:6px 2px;font-size:.85rem}
 .dms-activity-list button{margin-left:auto}
 @media(max-width:700px){.dms-page .ops-filters{grid-template-columns:1fr}.dms-row-actions button{flex:1 1 auto}.dms-activity-list button{margin-left:0}}
+
+/* DMS-Ausbaustufe 2: fünf Arbeitsbereiche innerhalb der Dokumentenseite.
+   Alle Regeln sind auf .dms2-* begrenzt und verändern Stufe 1 nicht. */
+.dms2-tabs{margin:12px 0 18px;gap:4px}
+.dms2-tabs button{white-space:nowrap;font-size:.82rem;padding:7px 12px}
+.dms2-workspace{display:grid;gap:18px;min-width:0}
+.dms2-workspace .ops-kpis{grid-template-columns:repeat(auto-fit,minmax(148px,1fr))}
+.dms2-workspace .ops-kpi button{background:none;border:0;padding:0;color:inherit;text-align:left;cursor:pointer;width:100%}
+.dms2-workspace .ops-kpi.active{border-color:#4c91d8;box-shadow:inset 0 0 0 1px #4c91d8}
+.dms2-filters{margin:0 0 12px}
+.dms2-filters label{min-width:0}
+.dms2-workspace .ops-table-wrap{overflow-x:auto;max-width:100%}
+.dms2-workspace .ops-table{min-width:840px}
+.dms2-form{display:grid;gap:10px;max-width:none}
+.dms2-form label,.dms2-reason-form label{display:flex;flex-direction:column;gap:4px;font-size:.82rem;min-width:0}
+.dms2-form select[multiple]{min-height:96px}
+.dms2-form-grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+.dms2-form-grid .dms2-span{grid-column:1/-1}
+.dms2-check{flex-direction:row!important;align-items:center;gap:8px!important}
+.dms2-check input{width:auto!important}
+.dms2-reason-form{display:grid;gap:12px}
+.dms2-reason-form textarea,.dms2-form textarea{width:100%;box-sizing:border-box;resize:vertical}
+.dms2-history-list{list-style:none;padding:0;margin:0;display:grid;gap:8px;max-height:56vh;overflow-y:auto}
+.dms2-history-list li{display:grid;gap:3px;padding:9px 11px;background:#102745;border:1px solid #24456a;border-radius:6px;font-size:.82rem}
+.dms2-history-list li strong{color:#dcecff}
+.dms2-history-list li span{color:#c4d6e9;overflow-wrap:anywhere}
+.dms2-history-list li small{color:#91a8c2;overflow-wrap:anywhere}
+.dms-action-error{border:1px solid #9c4a52;background:#301a1a;color:#ffd4d8;padding:8px 12px;border-radius:6px}
+@media(max-width:700px){
+  .dms2-workspace .ops-table{min-width:0;display:block}
+  .dms2-workspace .ops-table thead{display:none}
+  .dms2-workspace .ops-table tbody{display:block}
+  .dms2-workspace .ops-table tbody tr{display:grid;gap:4px;padding:10px;border-bottom:1px solid #24456a}
+  .dms2-workspace .ops-table td{display:flex;gap:10px;justify-content:space-between;align-items:flex-start;border:0;white-space:normal}
+  .dms2-workspace .ops-table td:before{content:attr(data-label);flex:0 0 118px;color:#9cb1ca;font-weight:600}
+  .dms2-workspace .ops-table td:last-child{flex-wrap:wrap;justify-content:flex-start}
+  .dms2-workspace .ops-table td:last-child:before{flex-basis:100%}
+  .dms2-workspace .dms-row-actions button{flex:1 1 auto}
+  .dms2-form-grid{grid-template-columns:1fr}
+}

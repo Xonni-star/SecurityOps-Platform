@@ -18,6 +18,30 @@ const documentId='00000000-0000-4000-8000-0000000000b1';
 const versionId='00000000-0000-4000-8000-0000000000c1';
 const csrf=['securityops_session=opaque','securityops_csrf=csrf-value'];
 const result=(rows:unknown[],rowCount=rows.length)=>({rows,rowCount}) as unknown as QueryResult;
+const aggregateStats=(row:Record<string,unknown>)=>{
+  const days=typeof row.valid_until==='string'
+    ?Math.round((new Date(`${row.valid_until}T00:00:00Z`).valueOf()-Date.now())/86400000)
+    :null;
+  const flag=(condition:boolean)=>condition?1:0;
+  return {
+    total:1,
+    approved:flag(row.approval_status==='approved'),draft:flag(row.approval_status==='draft'),
+    pending_approval:flag(row.approval_status==='pending_approval'),returned:flag(row.approval_status==='rejected'),
+    archived:flag(row.approval_status==='archived'),expired:flag(days!==null&&days<0),
+    expiring_30d:flag(days!==null&&days>=0&&days<=30),missing_file:0,scan_pending:0,scan_error:0,quarantined:0,
+    review_due:0,review_overdue:0,frist_today:flag(days===0),frist_7d:flag(days!==null&&days>=0&&days<=7),
+    frist_30d:flag(days!==null&&days>=8&&days<=30),frist_60d:flag(days!==null&&days>=0&&days<=60),
+    frist_overdue:0,frist_expired:flag(days!==null&&days<0),frist_not_yet_valid:0,frist_unlimited:0,
+    frist_no_validity:flag(row.valid_from==null&&row.valid_until==null),review_pending:0,review_due_soon:0,review_none:1,
+    responsibility_missing:flag(row.responsible_employee_id==null),
+  };
+};
+const aggregateFilterOptions=(row:Record<string,unknown>)=>({
+  sites:row.site_id?[{id:row.site_id,name:row.site_name??'Objekt Nord'}]:[],
+  customers:[],employees:[],responsible_employees:[],locations:[],devices:[],nfc_devices:[],
+  employee_categories:[],customer_categories:[],types:row.document_type?[row.document_type]:[],
+  document_numbers:row.document_number?[row.document_number]:[],
+});
 const baseUser={
   id:'00000000-0000-4000-8000-000000000002',tenantId:tenant,email:'pruefer@example.invalid',role:'admin',
   permissions:['dms:read','dms:write','dms:delete','sites:read'],permission_grants:[],site_ids:[site],
@@ -39,10 +63,21 @@ let activeUser:Record<string,unknown>;
 beforeEach(()=>{
   currentDocument={...documentRow};activeUser=baseUser;
   queryMock.mockReset();
-  queryMock.mockImplementation(async(sql:string)=>{
+  queryMock.mockImplementation(async(sql:string,values?:unknown[])=>{
     const text=String(sql);
     if(text.includes('FROM sessions'))return result([activeUser]);
-    if(text.includes('FROM dms_documents d LEFT JOIN dms_versions'))return result([currentDocument]);
+    if(text.includes('WITH authorized AS'))return result([{
+      stats:JSON.stringify(aggregateStats(currentDocument)),
+      filter_options:JSON.stringify(aggregateFilterOptions(currentDocument)),
+    }]);
+    if(text.includes('SELECT d.id::text AS id'))return result([{id:documentId}]);
+    if(text.includes('SELECT count(*)::integer AS total FROM dms_documents d WHERE'))return result([{total:1}]);
+    if(text.includes('/* dms:documents-select */'))return result([currentDocument]);
+    if(text.includes('FROM dms_documents d WHERE')){
+      const ids=(values?.[1] as string[]|undefined)??[];
+      return result(currentDocument.approval_status==='pending_approval'&&ids.includes(documentId)
+        ?[{...currentDocument,created_by_email:'autor@example.invalid'}]:[]);
+    }
     if(text.includes('FROM dms_documents WHERE'))return result([currentDocument]);
     if(text.includes('UPDATE dms_documents')){
       const archived=text.includes("SET approval_status='archived'");
@@ -69,7 +104,7 @@ describe('DMS Professionalisierung – Abfrage, Kennzahlen und Workflow',()=>{
     expect(response.body.rows[0]).toEqual(expect.objectContaining({title:'Sicherheitskonzept',computed_status:'gueltig',status_label:'Gültig'}));
     expect(response.body.stats).toEqual(expect.objectContaining({total:1,draft:0,approved:1}));
     expect(response.body.filter_options.sites).toEqual([{id:site,name:'Objekt Nord'}]);
-    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('/* dms:documents-select */'));
     const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('d.title ILIKE');
     expect(String(call?.[0])).toContain('d.approval_status=$');

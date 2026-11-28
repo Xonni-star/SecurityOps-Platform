@@ -22,7 +22,7 @@ jest.unstable_mockModule('../src/services/worker-lease.js',()=>({
   releaseWorkerLease:releaseWorkerLeaseMock,
 }));
 
-const {processDmsReminders,startDmsReminderWorker,stopDmsReminderWorker}=await import('../src/services/dms-reminders.js');
+const {processDmsReminders,syncDmsReminderDelivery,startDmsReminderWorker,stopDmsReminderWorker}=await import('../src/services/dms-reminders.js');
 const tenant='00000000-0000-4000-8000-00000000000a';
 const otherTenant='00000000-0000-4000-8000-00000000000b';
 const documentId='00000000-0000-4000-8000-0000000000b1';
@@ -83,17 +83,22 @@ describe('DMS-Fristenerinnerungen über die bestehende Notification-Infrastruktu
     expect(queuedEvents()).toEqual([]);
   });
 
-  it('erzeugt genau eine Erinnerung je konfiguriertem Tag mit deterministischem Schlüssel',async()=>{
-    documentRows=[documentRow({valid_until:'2026-03-16'})]; // 14 Tage
+  it('erzeugt genau eine Erinnerung je konfiguriertem Tag mit stufenbewussttem Schlüssel',async()=>{
+    documentRows=[documentRow({valid_until:'2026-03-16'})]; // 14 Tage = Stufe 2
     expect((await processDmsReminders(now)).queued).toBe(1);
     const [event]=queuedEvents();
     expect(event).toMatchObject({
-      tenant,eventType:'dms.validity.expiring',eventKey:`dms-validity:${documentId}:14:2026-03-16`,
+      tenant,eventType:'dms.validity.expiring',eventKey:`dms-validity:${documentId}:s2:2026-03-16`,
       title:'Dokument läuft in 14 Tagen ab',entityType:'dms_document',entityId:documentId,
     });
     expect(event.body).toContain('Sicherheitskonzept (DMS-1)');
     expect(event.body).toContain('in 14 Tagen');
     expect(recordAuditMock.mock.calls[0]?.[2]).toBe('dms.validity.expiring');
+    const claim=queryMock.mock.calls.find(([sql])=>String(sql).includes('INSERT INTO dms_reminder_state'));
+    expect(claim?.[1]).toEqual([
+      tenant,`dms-validity:${documentId}:s2:2026-03-16`,documentId,'validity',2,14,'2026-03-16',
+      'dms.validity.expiring','Dokument läuft in 14 Tagen ab',expect.any(String),null,
+    ]);
   });
 
   it('ist beim zweiten Lauf idempotent durch INSERT ... ON CONFLICT',async()=>{
@@ -104,16 +109,48 @@ describe('DMS-Fristenerinnerungen über die bestehende Notification-Infrastruktu
     const claims=queryMock.mock.calls.filter(([sql])=>String(sql).includes('INSERT INTO dms_reminder_state'));
     expect(claims).toHaveLength(2);
     expect(String(claims[0][0])).toContain('ON CONFLICT(tenant_id,event_key) DO NOTHING');
+    expect(String(claims[0][0])).toContain('stage,days,due_date');
+    expect(claims[0]?.[1]).toEqual([
+      tenant,`dms-validity:${documentId}:s5:2026-03-02`,documentId,'validity',5,0,'2026-03-02',
+      'dms.validity.expiring','Dokument läuft heute ab',expect.any(String),null,
+    ]);
     expect(recordAuditMock).toHaveBeenCalledTimes(1);
   });
 
   it('erinnert an überfällige Prüfungen und abgelaufene Gültigkeit',async()=>{
-    documentRows=[documentRow({valid_until:'2026-03-01',review_on:'2026-02-25'})];
+    // -1 Tag ist konfiguriert; kürzer überfällige Fristen lösen noch keine Eskalation aus.
+    documentRows=[documentRow({valid_until:'2026-03-01',review_on:'2026-03-01'})];
     expect((await processDmsReminders(now)).queued).toBe(2);
     expect(queuedEvents().map(event=>event.eventType)).toEqual(['dms.validity.expiring','dms.review.due']);
     expect(queuedEvents()[0].title).toBe('Dokument abgelaufen');
     expect(queuedEvents()[1].title).toBe('Dokumentprüfung überfällig');
     expect(queuedEvents()[1].body).toContain('überfällig');
+    expect(queuedEvents().map(event=>event.eventKey)).toEqual([
+      `dms-validity:${documentId}:s6:2026-03-01`,`dms-review:${documentId}:s6:2026-03-01`,
+    ]);
+  });
+
+  it('verwendet für Prüferinnerungen keinen laufenden Tag im Ereignisschlüssel',async()=>{
+    documentRows=[documentRow({review_on:'2026-03-01'})]; // gestern = konfigurierter Erinnerungstag
+    expect((await processDmsReminders(now)).queued).toBe(1);
+    expect(queuedEvents()[0].eventKey).toBe(`dms-review:${documentId}:s6:2026-03-01`);
+    expect(queuedEvents()[0].eventKey).not.toContain('2026-03-02');
+    // Ein zweiter Lauf am selben Tag darf keine zweite Prüferinnerung erzeugen.
+    expect((await processDmsReminders(now)).queued).toBe(0);
+    expect(queuedEvents()).toHaveLength(1);
+  });
+
+  it('eskaliert mit gestuftem Schlüssel und gespeichertem Dokumentbezug',async()=>{
+    documentRows=[documentRow({review_on:'2026-02-25'})]; // 5 Tage überfällig -> Schwelle 3
+    expect((await processDmsReminders(now)).queued).toBe(1);
+    expect(queuedEvents()[0]).toMatchObject({
+      eventType:'dms.escalation.raised',eventKey:`dms-escalation:${documentId}:s7:3:2026-02-25`,
+      title:'DMS-Frist eskaliert',entityType:'dms_document',entityId:documentId,
+    });
+    const escalation=queryMock.mock.calls.find(([sql])=>String(sql).trim().startsWith('INSERT INTO escalation_log'));
+    expect(escalation?.[1]).toEqual([tenant,documentId,null,expect.stringContaining('Stufe 7')]);
+    const statusUpdate=queryMock.mock.calls.find(([sql])=>String(sql).includes("escalation_status='escalated'"));
+    expect(statusUpdate?.[1]).toEqual([tenant,documentId]);
   });
 
   it('ignoriert nicht konfigurierte Tage und legt nur In-App-Zielsubscriptions an',async()=>{
@@ -125,6 +162,19 @@ describe('DMS-Fristenerinnerungen über die bestehende Notification-Infrastruktu
     expect(String(subscriptions[0]?.[0])).toContain("'in_app'");
     documentRows=[documentRow({valid_until:'2026-03-11'})]; // 9 Tage, nicht konfiguriert
     expect((await processDmsReminders(now)).queued).toBe(0);
+  });
+
+  it('leitet den Zustellstatus ausschließlich aus zugestellten Provider-Ereignissen ab',async()=>{
+    expect(await syncDmsReminderDelivery()).toEqual({updated:0});
+    const sync=queryMock.mock.calls.find(([sql])=>String(sql).includes('UPDATE dms_reminder_state s SET'));
+    expect(sync?.[1]).toEqual([tenant]);
+    const sql=String(sync?.[0]);
+    expect(sql).toMatch(/AND d\.event_key=s\.event_key AND d\.status='sent'\) THEN 'delivered'/);
+    expect(sql).toContain("AND d.event_key=s.event_key AND d.status IN ('pending','processing')) THEN 'processing'");
+    expect(sql).toContain("d.status='failed'");
+    expect(sql).toContain("COALESCE(s.delivered_at,(SELECT min(d.sent_at)");
+    expect(sql).toContain('max(d.attempts)');
+    expect(sql).not.toMatch(/d\.status='queued'\) THEN 'delivered'/);
   });
 
   it('nutzt Worker-Lease und gibt sie auch bei Fehlern frei',async()=>{

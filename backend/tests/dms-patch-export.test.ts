@@ -53,7 +53,7 @@ beforeEach(()=>{
     const text=String(sql);
     if(text.includes('FROM sessions'))return result([activeUser]);
     if(text.includes('pg_advisory_xact_lock'))return result([]);
-    if(text.includes('FROM dms_documents d LEFT JOIN dms_versions'))return result([currentDocument]);
+    if(text.includes('/* dms:documents-select */'))return result([currentDocument]);
     if(text.includes('SELECT * FROM dms_documents WHERE'))return result([currentDocument]);
     if(text.includes('UPDATE dms_documents')){
       const reset=text.includes("approval_status='pending_approval'");
@@ -167,13 +167,13 @@ describe('DMS-Export und erweiterte Suche',()=>{
   it('weist unbekannte Exportformate zurück',async()=>{
     const response=await request(app).get('/api/v1/dms/documents/export').query({format:'exe'}).set('Cookie',csrf);
     expect(response.status).toBe(400);
-    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN'))).toBe(false);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('/* dms:documents-select */'))).toBe(false);
   });
 
   it('sucht auch über Bereiche, Geräte, NFC und Kategorien',async()=>{
     const response=await request(app).get('/api/v1/dms/documents/query').query({q:'Bereich'}).set('Cookie',csrf);
     expect(response.status).toBe(200);
-    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('/* dms:documents-select */'));
     const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('object_locations l');
     expect(String(call?.[0])).toContain('devices dev');

@@ -42,7 +42,7 @@ beforeEach(()=>{
   queryMock.mockImplementation(async(sql:string)=>{
     if(sql.includes('FROM sessions'))return result([activeUser]);
     if(sql.includes('UPDATE dms_documents'))return result([approved]);
-    if(sql.includes('FROM dms_documents d LEFT JOIN dms_versions'))return result([listRow]);
+    if(sql.includes('/* dms:documents-select */'))return result([listRow]);
     if(sql.includes('FROM dms_documents WHERE'))return result([document]);
     if(sql.includes('FROM dms_versions'))return result([availableVersion]);
     return result([]);
@@ -123,7 +123,7 @@ describe('DMS approval workflow',()=>{
       title:'Security plan',approval_status:'approved',computed_status:'gueltig',
     }));
     expect(response.body[0].versions).toEqual([expect.objectContaining({version_no:1,lifecycle_state:'available'})]);
-    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'));
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('/* dms:documents-select */'));
     const call=calls[calls.length-1];
     expect(String(call?.[0])).toContain('d.site_id = ANY($2::uuid[])');
     expect(String(call?.[0])).toContain('d.employee_id=$');
@@ -135,6 +135,6 @@ describe('DMS approval workflow',()=>{
     expect(response.status).toBe(400);
     const multiple=await request(app).get('/api/v1/dms/documents').query({employee_id:[employee,employee]}).set('Cookie',csrf);
     expect(multiple.status).toBe(400);
-    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM dms_documents d LEFT JOIN dms_versions'))).toBe(false);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('/* dms:documents-select */'))).toBe(false);
   });
 });

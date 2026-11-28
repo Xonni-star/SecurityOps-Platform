@@ -15,12 +15,15 @@ export type DmsMetadataTarget={
   employee_id?:string|null;
   employee_document_category?:string|null;
   responsible_employee_id?:string|null;
+  deputy_employee_id?:string|null;
   location_id?:string|null;
   device_id?:string|null;
   nfc_device_id?:string|null;
   valid_from?:string|null;
   valid_until?:string|null;
   review_on?:string|null;
+  next_review_on?:string|null;
+  next_action?:string|null;
 };
 
 const employeeCategories=['contract','qualification','training','instruction','personal','other'];
@@ -41,6 +44,8 @@ export function validateDmsMetadataTarget(target:DmsMetadataTarget):string|null{
   if(target.location_id&&!target.site_id)return 'Für einen Objektbereich ist ein Objekt erforderlich';
   if(target.valid_from&&target.valid_until&&target.valid_until<target.valid_from)return 'Gültig bis darf nicht vor gültig ab liegen';
   if(target.valid_from&&target.review_on&&target.review_on<target.valid_from)return 'Die nächste Prüfung darf nicht vor gültig ab liegen';
+  if(target.valid_from&&target.next_review_on&&target.next_review_on<target.valid_from)return 'Die nächste Wiedervorlage darf nicht vor gültig ab liegen';
+  if(target.next_action!=null&&target.next_action.trim().length<1)return 'Die nächste Maßnahme darf nicht leer sein';
   return null;
 }
 
@@ -58,11 +63,13 @@ export function dmsMetadataFieldErrors(target:DmsMetadataTarget):Record<string,s
   if(message.startsWith('Ungültige Mitarbeiter'))return {employee_document_category:message};
   if(message.startsWith('Kundenkategorie'))return {customer_id:message,customer_document_category:message};
   if(message.includes('Kunden- und Mitarbeiterzuordnung'))return {customer_id:message,employee_id:message};
-  if(message.includes('Personaldokument'))return {employee_id:message,employee_document_category:message};
+  if(message.includes('Personalunterlage'))return {employee_id:message,employee_document_category:message};
   if(message.includes('Gerät und NFC'))return {device_id:message,nfc_device_id:message};
   if(message.startsWith('Für einen Objektbereich'))return {site_id:message,location_id:message};
   if(message.startsWith('Gültig bis'))return {valid_from:message,valid_until:message};
   if(message.startsWith('Die nächste Prüfung'))return {valid_from:message,review_on:message};
+  if(message.startsWith('Die nächste Wiedervorlage'))return {valid_from:message,next_review_on:message};
+  if(message.startsWith('Die nächste Maßnahme'))return {next_action:message};
   return {title:message};
 }
 
@@ -70,8 +77,8 @@ export function dmsMetadataFieldErrors(target:DmsMetadataTarget):Record<string,s
 export const approvalRelevantDmsFields=[
   'title','description','document_number','document_type','site_id','customer_id',
   'customer_document_category','employee_id','employee_document_category',
-  'responsible_employee_id','location_id','device_id','nfc_device_id',
-  'valid_from','valid_until','review_on',
+  'responsible_employee_id','deputy_employee_id','location_id','device_id','nfc_device_id',
+  'valid_from','valid_until','review_on','next_review_on',
 ] as const;
 
 export function approvalRelevantChanges(body:Record<string,unknown>):string[]{
