@@ -6,10 +6,11 @@ import {MemoryRouter} from 'react-router-dom';
 
 const apiMock=vi.hoisted(()=>vi.fn());
 const permissionMock=vi.hoisted(()=>vi.fn((_code:string)=>true));
+const currentUserMock=vi.hoisted(()=>vi.fn(()=>({id:'pruefer-id',email:'pruefer@example.invalid',role:'admin',permissions:[]} as {id?:string;email:string;role:string;permissions:string[]})));
 vi.mock('../src/lib/api',()=>({
   api:(path:string,options?:RequestInit)=>apiMock(path,options),
   hasPermission:(code:string)=>permissionMock(code),
-  storedUser:()=>({email:'pruefer@example.invalid',role:'admin',permissions:[]}),
+  storedUser:()=>currentUserMock(),
   csrf:()=>'csrf-token',
 }));
 
@@ -35,11 +36,11 @@ const queryResponse={
   rows:[row],total:1,page:1,pages:1,page_size:25,stats,
   filter_options:{sites:[{id:siteId,name:'Objekt Nord'}],customers:[],employees:[],responsible_employees:[],types:['Konzept'],document_numbers:['DMS-1']},
 };
-const approval={id:documentId,title:row.title,document_type:'Konzept',created_by_email:'autor@example.invalid',site_name:'Objekt Nord',customer_name:null,created_at:row.created_at,current_version:row.current_version,scan_status:'available'};
+const approval={id:documentId,title:row.title,document_number:'DMS-1',document_type:'Konzept',created_by:'autor-id',created_by_email:'autor@example.invalid',site_name:'Objekt Nord',customer_name:null,created_at:row.created_at,submitted_at:row.created_at,current_version:row.current_version,scan_status:'available'};
 
-function defaultApi(path:string){
+function defaultApi(path:string,_options?:RequestInit){
   if(path.startsWith('/dms/documents/query'))return Promise.resolve(queryResponse);
-  if(path.startsWith('/dms/overview'))return Promise.resolve({approvals:[approval],stats});
+  if(path.startsWith('/dms/overview'))return Promise.resolve({approvals:[approval],stats,activities:[{id:'a1',event_type:'dms.document.approved',entity_type:'dms_document',entity_id:documentId,details:{},created_at:row.created_at,actor_email:'autor@example.invalid'}]});
   if(path.endsWith('/history'))return Promise.resolve([]);
   if(path.includes('/return-for-revision')||path.includes('/approve')||path.includes('/request-review'))return Promise.resolve({...row,approval_status:'pending_approval'});
   if(path.startsWith('/sites'))return Promise.resolve([{id:siteId,name:'Objekt Nord'}]);
@@ -52,7 +53,9 @@ function renderDms(){
 }
 
 beforeEach(()=>{
-  cleanup();apiMock.mockReset();permissionMock.mockReset();permissionMock.mockReturnValue(true);
+  cleanup();apiMock.mockReset();permissionMock.mockReset();currentUserMock.mockReset();
+  permissionMock.mockReturnValue(true);
+  currentUserMock.mockReturnValue({id:'pruefer-id',email:'pruefer@example.invalid',role:'admin',permissions:[]});
   apiMock.mockImplementation(defaultApi);
 });
 afterEach(()=>vi.restoreAllMocks());
@@ -60,10 +63,10 @@ afterEach(()=>vi.restoreAllMocks());
 describe('Dokumentenmanagement-Oberfläche',()=>{
   it('zeigt echte Kennzahlen und serverseitig gelieferte Dokumente',async()=>{
     renderDms();
+    const table=await screen.findByRole('table',{name:'Gefilterte Dokumente'});
     const kpis=await screen.findByRole('button',{name:'Nach Freigegeben filtern'});
     expect(kpis.textContent).toContain('2');
     expect(screen.getByRole('button',{name:'Nach In Prüfung filtern'}).textContent).toContain('1');
-    const table=await screen.findByRole('table',{name:'Gefilterte Dokumente'});
     expect(within(table).getByText('Sicherheitskonzept 2026')).toBeTruthy();
     expect(within(table).getByText('Gültig')).toBeTruthy();
     expect(within(table).getByText('Freigegeben')).toBeTruthy();
@@ -136,5 +139,72 @@ describe('Dokumentenmanagement-Oberfläche',()=>{
     renderDms();
     expect((await screen.findAllByText(row.title)).length).toBeGreaterThan(0);
     expect(screen.getByText(/Dokumente warten derzeit auf Prüfung und Freigabe/)).toBeTruthy();
+  });
+
+  it('setzt über die Prüf-Kennzahlen die korrekten Review-Filter',async()=>{
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.click(screen.getByRole('button',{name:'Nach Prüfung fällig filtern'}));
+    await waitFor(()=>{
+      const url=apiMock.mock.calls.map(([path])=>String(path)).find(path=>path.startsWith('/dms/documents/query?review_status=due'));
+      expect(url).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button',{name:'Nach Prüfung überfällig filtern'}));
+    await waitFor(()=>{
+      const url=apiMock.mock.calls.map(([path])=>String(path)).find(path=>path.startsWith('/dms/documents/query?review_status=overdue'));
+      expect(url).toBeTruthy();
+    });
+  });
+
+  it('lädt eine offene Freigabe direkt per ID, auch wenn sie nicht in der Tabelle steht',async()=>{
+    apiMock.mockImplementation((path:string,options?:RequestInit)=>{
+      if(path.startsWith('/dms/overview'))return Promise.resolve({approvals:[{...approval,id:'00000000-0000-4000-8000-0000000000f9',title:'Freigabe außerhalb der Seite'}],stats,activities:[]});
+      return defaultApi(path,options);
+    });
+    renderDms();
+    const button=await screen.findByRole('button',{name:'Freigabe außerhalb der Seite'});
+    fireEvent.click(button);
+    const dialog=await screen.findByRole('dialog',{name:row.title});
+    expect(within(dialog).getByText('Änderungshistorie')).toBeTruthy();
+    expect(apiMock.mock.calls.some(([path])=>String(path)==='/dms/documents/00000000-0000-4000-8000-0000000000f9')).toBe(true);
+  });
+
+  it('blendet die Selbstfreigabe aus und verweist auf die unabhängige Prüfung',async()=>{
+    const ownRow={...row,created_by:'pruefer-id'};
+    apiMock.mockImplementation((path:string,options?:RequestInit)=>{
+      if(path.startsWith('/dms/overview'))return Promise.resolve({approvals:[{...approval,created_by:'pruefer-id'}],stats,activities:[]});
+      if(path===`/dms/documents/${documentId}`)return Promise.resolve(ownRow);
+      return defaultApi(path,options);
+    });
+    renderDms();
+    const button=await screen.findByRole('button',{name:'Akte öffnen'});
+    fireEvent.click(button);
+    const dialog=await screen.findByRole('dialog',{name:row.title});
+    expect(within(dialog).queryByRole('button',{name:'Freigeben'})).toBeNull();
+    expect(within(dialog).getByText(/unabhängige Prüfperson/)).toBeTruthy();
+  });
+
+  it('entprellt die Suche und ignoriert verspätete Antworten vorheriger Filter',async()=>{
+    let resolveStale:((value:unknown)=>void)|undefined;
+    const staleResponse={...queryResponse,rows:[{...row,id:'stale-row',title:'Altes Dokument'}]};
+    const freshResponse={...queryResponse,rows:[{...row,id:'fresh-row',title:'Neues Dokument'}]};
+    apiMock.mockImplementation((path:string,options?:RequestInit)=>{
+      const text=String(path);
+      if(text.startsWith('/dms/documents/query')&&text.includes('approval_status=draft'))return Promise.resolve(freshResponse);
+      if(text.startsWith('/dms/documents/query')&&text.includes('q=Alt'))return new Promise(resolve=>{resolveStale=resolve;});
+      return defaultApi(path,options);
+    });
+    renderDms();
+    await screen.findByRole('table',{name:'Gefilterte Dokumente'});
+    fireEvent.change(screen.getByPlaceholderText('Titel, Nummer, Art, Objekt …'),{target:{value:'Alt'}});
+    // Unmittelbar nach der Eingabe darf noch keine Suchanfrage stattfinden.
+    expect(apiMock.mock.calls.filter(([path])=>String(path).includes('q=Alt'))).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button',{name:'Filter anwenden'}));
+    await waitFor(()=>expect(resolveStale).toBeTruthy());
+    await userEvent.selectOptions(screen.getByLabelText('Freigabestatus'),'draft');
+    await waitFor(()=>expect(screen.getByText('Neues Dokument')).toBeTruthy());
+    resolveStale?.(staleResponse);
+    await waitFor(()=>expect(screen.queryByText('Altes Dokument')).toBeNull());
+    expect(screen.getByText('Neues Dokument')).toBeTruthy();
   });
 });

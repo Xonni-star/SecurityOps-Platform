@@ -1,123 +1,171 @@
-# Abschlussbericht – DMS-Professionalisierung
+# Abschlussbericht – DMS-Professionalisierung (Follow-up)
 
 ## 1. Auftrag und Stand
 
-Der Dokumentenbereich wurde auf `feature/dms-professionalisierung` (Basis: `origin/master` / `daa3456`) vollständig professionalisiert. Der vorherige Leitstellen-/Einsatz-Auftrag ist mit PR [#68](https://github.com/Xonni-star/SecurityOps-Platform/pull/68) abgeschlossen und gemergt.
+Der Bereich **Dokumente & Auswertungen → Dokumente** wurde auf dem eigenen Branch
+`feature/dms-professionalization` (Basis: `origin/master` / `1148cc6`, Stand 28.11.2026)
+fachlich und technisch vervollständigt. Die vorausgegangenen Arbeiten aus PR [#68],
+PR [#69] und PR [#70] sind bereits in `master` gemergt; der offene Kundenberichte-PR
+[#71] wurde nicht verändert.
 
-Die Arbeit umfasst Backend, Datenbank, Frontend, Automatisierungstests, E2E-Tests und eine browsergestützte Abnahme mit Admin-, Operator- und Viewer-Rolle auf Desktop und Tablet. Alle Änderungen sind lokal umgesetzt und verifiziert; es wurden keine Produktionsdaten verändert und keine Produktionsmigration ausgeführt.
+Der Fokus dieses Follow-ups lag auf den reproduzierbaren P0-Fehlern und den
+P1-Anforderungen aus der Bestandsaufnahme:
 
-Review-Pull-Request: [#69 – DMS-Professionalisierung abschließen](https://github.com/Xonni-star/SecurityOps-Platform/pull/69) (`feature/dms-professionalisierung` → `master`). Ein direkter Merge in `master` erfolgt nicht.
+- „Prüfung fällig“ filtert tatsächlich serverseitig und ist von „überfällig“ getrennt.
+- Kennzahlen und Filteroptionen stammen aus autorisierten Basiszeilen, nicht aus der
+  gefilterten Tabellenseite.
+- Dokumentenakten sind direkt per ID ladbar – auch außerhalb der aktuellen Liste.
+- Selbstfreigabe ist im Frontend ausgeblendet und im Backend auch für Systemadmins
+  verbindlich untersagt.
+- Unzulässige Statuswechsel, Freigabeentzug bei neuer Fassung und Download-Sperren
+  sind serverseitig erzwungen.
+- Fristen, Aktivitäten, vollständige Fassungen, kombinierbare Filter, Debouncing und
+  Race-Schutz sind umgesetzt.
+
+Es wurden keine Produktionsmigrationen, keine Produktionsdatenabgleiche und keine
+Deployments ausgeführt. `iptv-android/` blieb untracked und unberührt.
 
 ## 2. Umsetzung
 
 ### 2.1 Backend und Datenbank
 
-- Zentrale DMS-Routen in `backend/src/routes/dms.ts` serverseitig gehärtet:
-  - filterbare, sortierbare und seitenweise Dokumentabfrage über `GET /dms/documents/query`;
-  - echte Kennzahlen über `GET /dms/overview` aus autorisierten Dokumentdaten;
-  - Audit-Historie über `GET /dms/documents/:documentId/history`;
-  - Archivierung, Wiederherstellung und Löschen mit Status- und RBAC-Guards;
-  - Upload, Virenprüfung, Preview und Download nur für die konkrete freigegebene `available`-Version;
-  - Download/Preview auditiert, Dateinamen sanitisiert, gelöschte Dokumente aus Schreibzugriffen ausgeschlossen;
-  - Freigabe-Race über `pg_advisory_xact_lock`, `FOR UPDATE` und guardiertes `UPDATE` entschärft;
-  - keine Selbstfreigabe ohne Admin-Sonderrecht; neue Fassung entzieht die Freigabe in derselben Transaktion.
-- Idempotenz für Versionen über `sync_receipts` mit der neuen Aktion `dms.document.version`; zwischenzeitliche Scan-/Freigabestände werden in der Receipt-Antwort nachgelagert korrigiert (`backend/src/services/offline-sync.ts`).
-- Additive Migration `backend/migrations/069_dms_professionalisierung.sql`:
-  - erweiterte `sync_receipts`-Action-Liste;
-  - Konsistenz-Constraint für `document_status`/`deleted_at`;
-  - Indizes für Status-, Freigabe-, Lösch- und Fassungsabfragen;
-  - Trigger zur automatischen Pflege von `updated_at`.
-  - Die Migration wurde lokal angewendet (`Applied 1 migration(s)`). Bestehende Migrationen und Daten blieben unberührt.
-- OpenAPI-Definitionen und Coverage-Test um alle neuen Endpunkte ergänzt.
+- Neue additive Migration `backend/migrations/070_dms_review_metadata.sql`:
+  `submitted_at`, `submitted_by`, `approved_version_id`, `original_filename`,
+  Fremdschlüssel `dms_documents_approved_version_fkey` sowie Indizes. Die Migration
+  wurde lokal angewendet (`Applied 1 migration(s)`); bestehende Migrationen wurden
+  nicht verändert. `backend/tests/dms-migration.test.ts` prüft die Sortierung.
+- `backend/src/routes/dms.ts`:
+  - `review_status`-Filter mit `due|overdue|due_soon|pending|none` und Trennung in
+    `result.base` (Kennzahlen/Optionen) und `result.filtered` (Tabelle).
+  - `document_id`-Filter und direkter, autorisierter Abruf
+    `GET /api/v1/dms/documents/{documentId}` über `result.filtered[0]`.
+  - Erweiterte Kennzahlen: `scan_error`, `review_overdue`, `frist_today`,
+    `frist_7d`, `frist_30d`, `frist_overdue` und quarantänebereinigte Statuswerte.
+  - Overview liefert `document_number`, `submitted_at`, `submitted_by_email`,
+    `created_by`, `scan_status` und einen autorisierten `activities`-Feed.
+  - Einreichung, Freigabe, Rückgabe, Archivierung, Wiederherstellung und Löschen
+    pflegen die neuen Review-Metadaten und den `approval_feedback`.
+  - Download und Vorschau sind auf die freigegebene Fassung gepinnt; eine neue
+    Version entzieht Freigabe und `approved_version_id` transaktional.
+  - Die Audit-Historie ist mit `dms:read` erreichbar; Viewer sehen echte Einträge
+    statt eines künstlichen Hinweises oder einer `403`.
+- Selbstfreigabe: Die bisherige Systemadmin-Ausnahme wurde entfernt. Ein expliziter
+  Test prüft, dass auch ein `superadmin` das eigene Dokument nicht freigeben kann.
+- Dateitypen: WebP wurde in Whitelist, Magic-Bytes-Prüfung, `.env.example` und
+  `docker-compose.production.yml` ergänzt.
+- OpenAPI: `GET /dms/documents/{documentId}` und `review_status` sind dokumentiert
+  und in der Coverage-Prüfung erfasst.
 
 ### 2.2 Frontend
 
-`frontend/src/pages/Dms.tsx` wurde vollständig neu aufgebaut:
+`frontend/src/pages/Dms.tsx` wurde entsprechend erweitert:
 
-- KPI-Karten mit Klickfilter; Werte ausschließlich aus `GET /dms/overview`.
-- Kombinierbare serverseitige Filter, Sortierung und Pagination.
-- Detailansicht mit Metadaten, Fassungen, Aufbewahrung, Vorschau, Download und auditierter Historie.
-- Freigabeworkflow inklusive Einreichen, Freigeben, Zurückgeben, Archivieren, Wiederherstellen und Löschen.
-- Upload mit Drag-and-drop, Fortschritt, Abbruch und Idempotenz-ID.
-- RBAC-Gates im UI; Sicherheitsgrenzen bleiben serverseitig.
-- Statusanzeige aus `computed_status`/`status_label`; `lifecycle_state` bleibt der Datei-/Scanstatus.
-- Für Viewer wird die Audit-Historie nicht abgefragt; stattdessen erscheint ein rollengerechter Hinweis. Damit entsteht kein unnötiger `403` durch eine rein visuelle Detailansicht.
-- Styles in `frontend/src/polish.css` für KPI-Aktivzustände, Filter, Tabellen, Modale, Historie, Progress und Drag-and-drop ergänzt.
+- 13 KPI-Karten inklusive „Virenscanfehler“, „Prüfung fällig“ und „Prüfung
+  überfällig“; Klick setzt den echten Filter (`review_status=due|overdue`), „Gesamt“
+  setzt ihn zurück.
+- Neue Sektion „Fristen und Sicherheit“ mit heute / 7 / 30 Tagen / überfällig und
+  Quarantäne-Hinweis; Berechnung erfolgt serverseitig in `Europe/Berlin`.
+- Neue Sektion „Aktuelle Aktivitäten“ mit echten Audit-Ereignissen und direkter
+  Aktenöffnung.
+- Offene Freigaben als vollständige Tabelle mit Titel, Nummer, Kunde, Objekt,
+  Ersteller, Einreichdatum, Fassung, Virenscanstatus und Aktion. Die Akte wird über
+  `GET /dms/documents/:id` geladen, nicht über die aktuelle Tabellenauswahl.
+- Freigabe-Button wird bei `created_by === storedUser().id` ausgeblendet; der
+  Hinweis auf die unabhängige Prüfperson ist rollengerecht formuliert.
+- Vollständige Dokumentenakte mit Stammdaten, Gültigkeit, Prüf- und Freigabestatus,
+  freigegebener Fassung, Dateiname, Verknüpfungen, Fassungsverlauf und Historie.
+- Sichere versionsbezogene Vorschau und Downloads: PDF, Bild, Text mit Zoom und
+  Vollbild; Downloadname nutzt `original_filename`; nicht freigegebene, abgelehnte
+  und quarantänisierte Fassungen bieten keinen Download an.
+- Listenladen mit `AbortController`, Sequenz-Guard und 250-ms-Debouncing für die
+  Suche; verspätete Antworten älterer Filter werden verworfen.
+- Upload und neue Fassung übermitteln `file_name`, damit der Originaldateiname in
+  Akte und Download erhalten bleibt.
 
-Verwendet wurden die vorhandenen Komponenten `Badge`, `ResponsiveTable`, `Pagination`, `Modal`, `Section`, `LoadingSkeleton`, `EmptyState` und `ErrorState` sowie die zentralen deutschen Status-/Formatierungshelper.
+Styles für Aktivitätsliste, Vorschau-Steuerung, Vollbild und Textvorschau wurden in
+`frontend/src/polish.css` ergänzt. Bestehende Komponenten und deutsche
+Formatierungshelper wurden weiterverwendet.
 
 ## 3. Tests und Verifikation
 
 | Prüfung | Ergebnis |
 | --- | --- |
-| Backend vollständig (`POSTGRES_TEST_DATABASE_URL`, MinIO-Env) | **74 Suites / 673 Tests bestanden** |
-| Frontend vollständig | **18 Dateien / 190 Tests bestanden** |
-| Typecheck + Build Backend | bestanden |
-| Typecheck + Build Frontend | bestanden |
-| DMS-E2E (`e2e/dms.spec.ts`) | **2 Tests bestanden** |
-| DMS-Migration, RLS/Mandantentrennung, Retention/Backup, Rechte-Matrix | bestanden |
-| Browserabnahme Admin/Operator/Viewer, Desktop/Tablet | **11 Prüfpunkte, 0 Browserfehler, 0 API-Fehler** |
+| Backend vollständig (`npm test -w backend -- --runInBand`) | **65 Suites / 626 Tests bestanden**, 11 Suites / 65 Tests übersprungen |
+| Frontend vollständig (`npm test -w frontend`) | **19 Dateien / 198 Tests bestanden** |
+| Typecheck Backend + Frontend | bestanden |
+| ESLint (`npm run lint`) | 0 Fehler, 0 Warnungen |
+| Build Backend + Frontend | bestanden (nur bekannter Chunk-Größenhinweis) |
+| E2E isoliert (`dms.spec.ts`, `reporting-center.spec.ts`) | **4 Tests bestanden** |
+| Migration `070` lokal angewendet | bestanden |
+| Browserabnahme `/dms` (reload, KPI, Rückweg, Konsole, Netzwerk) | bestanden |
 
 Neue bzw. erweiterte Testdateien:
 
-- `backend/tests/dms-professionalisierung.test.ts`
-- `backend/tests/dms-upload.test.ts`
-- `backend/tests/dms-approval.test.ts`
-- `backend/tests/dms-berechtigungen.test.ts`
-- `backend/tests/dms-migration.test.ts`
-- `backend/tests/dms-rls.integration.test.ts`
-- `backend/tests/dms-retention-backup.test.ts`
-- `backend/tests/openapi-coverage.test.ts`
-- `frontend/tests/dms.test.tsx`
-- `e2e/dms.spec.ts`
+- `backend/tests/dms-review-metadata.test.ts` (neu): Review-Filter, direkte Akte,
+  404/400, Kennzahlen, Aktivitäten.
+- `backend/tests/dms-approval.test.ts`: expliziter Test gegen Selbstfreigabe mit
+  Systemadmin-Recht.
+- `backend/tests/dms-professionalisierung.test.ts`,
+  `backend/tests/dms-migration.test.ts`, `backend/tests/openapi-coverage.test.ts`,
+  `backend/tests/device-management.test.ts`: an neue Felder/Filter angepasst.
+- `frontend/tests/dms.test.tsx`: KPI-Filter, direkte ID-Öffnung, Selbstfreigabe,
+  Debouncing und Race-Schutz.
+- `e2e/dms.spec.ts`: P0-Regressionen inklusive Freigabe außerhalb der Seite,
+  Selbstfreigabe 403, Versions-Pinnung, Review-Filter und KPI-Unabhängigkeit.
+
+Die E2E-Läufe nutzten ausschließlich die isolierte Fixture
+(`E2E_FIXTURE=isolated`) mit Testkonten. Es wurden keine produktiven Dokumente
+verändert.
 
 ## 4. Browserabnahme
 
-Die Abnahme lief gegen `http://localhost:5173` mit den lokalen Testkonten für Admin, Operator und Viewer. Dokumentiert sind die Screenshots unter `docs/QA/screenshots/`, die maschinellen Ergebnisse in `docs/QA/screenshots/dms-browser-acceptance.json`.
+Die aktuelle Oberfläche wurde gegen `http://localhost:5173/dms` erneut geladen und
+geprüft:
 
-Abgedeckte Szenarien:
+- Alle 13 KPI-Karten, die Fristenübersicht, „Aktuelle Aktivitäten“, offene
+  Freigaben und die gefilterte Dokumenttabelle werden gerendert.
+- Klick auf „Prüfung fällig“ setzt `Prüfstatus = Prüfung fällig` und löst
+  `GET /api/v1/dms/documents/query?review_status=due&…` mit HTTP 200 aus.
+- Klick auf „Gesamt“ entfernt den Prüffilter wieder und lädt die ungefilterte
+  Übersicht erneut mit HTTP 200.
+- Console: 0 Fehler. Netzwerk: 0 fehlgeschlagene Anfragen in dieser Prüfung.
 
-1. Admin/Desktop: Kennzahlen, Uploadformular, Filter und Tabelle sichtbar; KPI-Klick setzt den Freigabefilter.
-2. Admin/Tablet: keine horizontale Überlaufbreite (`0 px`).
-3. Operator: Dokument hochgeladen, geprüft und zur Freigabe eingereicht.
-4. Admin: Fremdfreigabe nach erfolgreicher Virenprüfung; Freigabestatus und Audit sichtbar.
-5. Viewer: nur Lese-, Vorschau- und Downloadaktionen; keine Freigabe-, Upload- oder Löschbuttons.
-6. Viewer/Tablet: keine horizontale Überlaufbreite (`0 px`).
-7. Versionierung: neue Fassung v2 entzieht die Freigabe sofort.
-8. Audit: Freigabeentzug und erneute Freigabe in der Historie nachvollziehbar.
-9. Aufräumen: Testdokument über die Oberfläche gelöscht.
-
-Screenshots:
-
-- `docs/QA/screenshots/dms-admin-desktop.png`
-- `docs/QA/screenshots/dms-admin-tablet.png`
-- `docs/QA/screenshots/dms-admin-kennzahlen.png`
-- `docs/QA/screenshots/dms-operator-upload.png`
-- `docs/QA/screenshots/dms-operator-detail-entwurf.png`
-- `docs/QA/screenshots/dms-admin-detail-freigegeben.png`
-- `docs/QA/screenshots/dms-viewer-detail.png`
-- `docs/QA/screenshots/dms-viewer-tablet.png`
-- `docs/QA/screenshots/dms-admin-historie.png`
-
-Während der Abnahme traten keine Konsolenfehler und keine fehlgeschlagenen API-Requests auf. `net::ERR_ABORTED` wurde ausschließlich bei wiederholten Navigationen/Reloads beobachtet und ist kein Anwendungsfehler.
+Historisch enthält `docs/QA/screenshots/dms-browser-acceptance.json` aus der
+vorherigen Abnahme `net::ERR_ABORTED`-Einträge. Diese traten bei wiederholten
+Navigationen/Reloads auf und waren keine Anwendungsfehler; in der erneuten
+gezielten Prüfung traten keine abgebrochenen Anfragen auf.
 
 ## 5. Sicherheit und Datenhaltung
 
-- Alle Zugriffe sind serverseitig über Mandant, Standort, Kunde/Mitarbeiter und RBAC abgesichert; Frontend-Sichtbarkeit ist keine Sicherheitsgrenze.
-- Freigabe und Download folgen dem Zustandsautomaten Entwurf → Virenprüfung → Prüfung → Freigabe/Rückgabe.
-- Eine neue Version entzieht die Freigabe transaktional; Download und Preview sind nur für `available` + `approved` möglich.
-- Uploads sind idempotent; identische Wiederholungen erzeugen keine Doppelversionen.
-- Löschen entfernt Dokumente aus der aktiven Ansicht, erhält aber die Audit-Historie.
-- Keine Produktionsdaten, keine Produktionsmigration, keine externen Aktionen.
+- Mandanten-, Standort-, Kunden-/Mitarbeiter- und RBAC-Prüfungen bleiben
+  serverseitig; Frontend-Sichtbarkeit ist keine Sicherheitsgrenze.
+- Freigabe und Download folgen dem Zustandsautomaten Entwurf → Virenprüfung →
+  Prüfung → Freigabe/Rückgabe. Quarantäne, `rejected` und nicht freigegebene
+  Fassungen sind nicht herunterladbar.
+- Freigabeentzug bei neuer Version ist transaktional und betrifft auch
+  `approved_version_id`; Download und Vorschau folgen genau dieser Fassung.
+- Selbstfreigabe ist auch für Systemadmins verboten und wird zusätzlich im UI
+  ausgeblendet.
+- Uploads bleiben idempotent und werden nach Typ, Magic Bytes, Größe und Scanstatus
+  geprüft; der Originaldateiname wird sanitisiert und auditiert.
+- Statuswechsel und alle Workflow-Schritte werden als Audit-Ereignisse
+  protokolliert; die Historie ist mit `dms:read` autorisiert sichtbar.
 
 ## 6. Bekannte Einschränkungen
 
-- Ein Abgleich mit Produktionsdaten und eine Produktionsmigration konnten ohne ausdrücklichen Zugang/Freigabe nicht durchgeführt werden.
-- Externe Benachrichtigungs- und Notrufkanäle sind lokal nicht konfiguriert; ein erfolgreicher Versand wird nicht vortäuscht.
-- Die Audit-Historie ist bewusst nur für Rollen mit `dms:write` sichtbar. Viewer erhalten einen erklärenden Hinweis statt einer `403`.
-- Der Frontend-Build meldet unverändert einen chunk-size-Hinweis über 500 kB; er ist nicht funktional und wurde in dieser Arbeit nicht thematisiert.
-- `iptv-android/` bleibt untracked und wurde nicht verändert oder in den Commit einbezogen.
+- Ein Abgleich mit Produktionsdaten, eine Produktionsmigration und ein
+  Produktionsdeploy wurden ohne ausdrückliche Freigabe nicht durchgeführt.
+- Externe Benachrichtigungen werden weiterhin nur über einen real konfigurierten
+  Provider versendet; lokal wird kein erfolgreicher Versand vortäuscht.
+- DMS-spezifische PDF-/XLSX-/CSV-Exporte (P2) wurden in diesem Follow-up nicht neu
+  eingeführt; das bestehende Reporting-Zentrum blieb unverändert und ist über die
+  E2E-Tests gegen Regressionen geprüft.
+- Der Frontend-Build meldet unverändert einen nicht funktionalen
+  Chunk-Größenhinweis über 500 kB.
+- `iptv-android/` bleibt untracked und wurde nicht einbezogen.
 
-## 7. Abschluss
+## 7. Review-Übergabe
 
-Das DMS ist funktional, sicherheitstechnisch gehärtet, vollständig getestet und browserabgenommen. Die Grundlage für das anschließende Reporting-Zentrum ist damit geschaffen. Die Änderungen werden auf einem eigenen Feature-Branch committet und per Pull Request zur Review eingereicht; ein direkter Merge in `master` erfolgt nicht.
+Die Änderungen liegen auf `feature/dms-professionalization` und werden per Pull
+Request zur Review eingereicht. Ein Merge in `master` erfolgt nicht durch die
+ausführende Instanz.

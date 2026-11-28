@@ -49,7 +49,7 @@ async function uploadBody(overrides:Row={}):Promise<Row>{
   return {
     title,description:'Isolierter E2E-Test des Freigabeworkflows.',site_id:siteId,
     document_number:`E2E-DMS-${runId}`,document_type:'E2E-Test',
-    content_type:'text/plain',content_base64:base64,client_mutation_id:mutationId,
+    content_type:'text/plain',file_name:'dms-e2e.txt',content_base64:base64,client_mutation_id:mutationId,
     ...overrides,
   };
 }
@@ -101,8 +101,33 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   expect([403,409]).toContain(beforeApproval.status());
 
   await post(operator,`/api/v1/dms/documents/${documentId}/request-review`,{},200);
+  // P0-Regression: Hochladende dürfen auch mit Admin-Recht nicht selbst freigeben.
+  await send(operator,`/api/v1/dms/documents/${documentId}/approve`,{feedback:null},403);
   const approved=await post(admin,`/api/v1/dms/documents/${documentId}/approve`,{feedback:`E2E ${runId}`},200);
   expect(approved.approval_status).toBe('approved');
+  expect(String(approved.approved_version_id)).toBe(String(initial.version.id));
+
+  // P0-Regression: die Akte ist unabhängig von Liste und Pagination per ID ladbar.
+  const direct=await operator.context.get(`/api/v1/dms/documents/${documentId}`,{headers:operator.headers});
+  const directBody=await readJson(direct,'Direkte Dokumentenakte');
+  expect(directBody.id).toBe(documentId);
+  expect(String(directBody.approved_version_id)).toBe(String(initial.version.id));
+  expect(directBody.submitted_at).toBeTruthy();
+  expect(directBody.versions[0].original_filename).toBe('dms-e2e.txt');
+
+  // P0-Regression: die Kennzahl „Prüfung fällig“ filtert tatsächlich, und die
+  // Kennzahlen bleiben unabhängig von der aktuellen Tabellenauswahl.
+  const reviewDate=new Date(Date.now()+7*86_400_000).toISOString().slice(0,10);
+  const patched=await admin.context.patch(`/api/v1/dms/documents/${documentId}`,{
+    headers:admin.headers,data:{review_on:reviewDate},
+  });
+  await expectStatus(patched,200,'Prüfdatum setzen');
+  const all=await queryDocuments(operator,{site_id:siteId,q:title});
+  const due=await queryDocuments(operator,{site_id:siteId,q:title,review_status:'due_soon'});
+  expect(due.total).toBeGreaterThan(0);
+  expect(due.rows.every((row:Row)=>row.review_state==='due_soon')).toBe(true);
+  expect(due.stats.review_due).toBe(all.stats.review_due);
+  expect(due.stats.total).toBe(all.stats.total);
 
   const download=await viewer.context.get(
     `/api/v1/dms/documents/${documentId}/versions/${initial.version.id}/download`,{headers:viewer.headers},
@@ -111,10 +136,18 @@ test('Dokumente zuverlässig hochladen, freigeben, versionieren und löschen',as
   expect(await download.text()).toBe(cleanContent);
 
   const version=await post(operator,`/api/v1/dms/documents/${documentId}/versions`,{
-    content_base64:base64,content_type:'text/plain',client_mutation_id:randomUUID(),
+    content_base64:base64,content_type:'text/plain',file_name:'dms-e2e-v2.txt',client_mutation_id:randomUUID(),
   },201);
   expect(version.version_no).toBe(2);
   expect(version.approval_invalidated).toBe(true);
+  const afterVersion=await operator.context.get(`/api/v1/dms/documents/${documentId}`,{headers:operator.headers});
+  const afterVersionBody=await readJson(afterVersion,'Akte nach neuer Fassung');
+  expect(afterVersionBody.approved_version_id).toBeFalsy();
+  expect(afterVersionBody.versions[0].original_filename).toBe('dms-e2e-v2.txt');
+  const revoked=await viewer.context.get(
+    `/api/v1/dms/documents/${documentId}/versions/${initial.version.id}/download`,{headers:viewer.headers},
+  );
+  expect([403,404,409]).toContain(revoked.status());
 
   const filtered=await queryDocuments(operator,{
     site_id:siteId,q:title,approval_status:'pending_approval',scan_status:'available',
@@ -174,6 +207,13 @@ test('DMS-Oberfläche zeigt Kennzahlen, Filter und Freigaben ohne Browserfehler'
     await page.getByLabel('Freigabestatus').selectOption('approved');
     await page.getByRole('button',{name:'Filter anwenden'}).click();
     await expect(page.getByLabel('Freigabestatus')).toHaveValue('approved');
+    // P0-Regression: Klick auf „Prüfung fällig“ setzt den echten Prüffilter,
+    // und „Gesamt“ führt zurück zur ungefilterten Übersicht.
+    await page.getByRole('button',{name:'Nach Prüfung fällig filtern'}).click();
+    await expect(page.getByLabel('Prüfstatus')).toHaveValue('due');
+    await expect(page.getByLabel('Freigabestatus')).toHaveValue('');
+    await page.getByRole('button',{name:'Nach Gesamt filtern'}).click();
+    await expect(page.getByLabel('Prüfstatus')).toHaveValue('');
     expect(errors,`Browserfehler auf der DMS-Seite: ${errors.join(' | ')}`).toEqual([]);
   }finally{
     if(uiDocumentId&&admin){
