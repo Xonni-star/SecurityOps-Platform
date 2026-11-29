@@ -1,6 +1,6 @@
 # Abschlussbericht – Kundenbericht-Center: Export-, Kennzahlen- und Portalprofessionalisierung
 
-Datum: 2026-11-29 · Branch: `feature/customer-report-center-professionalization` · Basis: `dc0f770` (PR #81 bleibt offen; kein direkter Merge auf `master`)
+Datum: 2026-11-29 · Branch: `feature/customer-report-center-professionalization` · Basis: `dc0f770` · PR: [#82](https://github.com/Xonni-star/SecurityOps-Platform/pull/82) (PR #81 bleibt offen; kein direkter Merge auf `master`)
 
 Dieser Bericht ersetzt die frühere P23-Dokumentation in dieser Datei. Deren Stand ist über den Merge `dc0f770` und PR #81 im Git-Verlauf erhalten.
 
@@ -68,8 +68,8 @@ Die Portalzugriffsliste benötigt weiterhin `account_security:manage` mit Tenant
 - Der Vite-Build meldet einen Chunk über 500 kB. Das betrifft die bestehende Bundle-Struktur und ist kein Funktionsfehler.
 - Die lokale Migrationstabelle enthält weiterhin die bereits aus P23 bekannte Lücke bei `069_dms_professionalisierung.sql`; diese Arbeit benötigt keine neue Migration und hat keine Migration erneut ausgeführt.
 - Externe Benachrichtigungs-/Notrufkanäle sind nicht konfiguriert; ein Versand wird nicht vortäuscht.
-- Es erfolgte kein Produktionszugriff und kein Produktionsdatenabgleich. Der Push/PR steht nach dem Abschlussbericht noch aus; PR #81 bleibt getrennt offen.
+- Es erfolgte kein Produktionszugriff und kein Produktionsdatenabgleich. Push und PR #82 sind erfolgt; beim Erstellen des PRs liefen 5 von 10 CI-Checks bereits erfolgreich, die übrigen standen noch aus. PR #81 bleibt getrennt offen.
 
 ## 12. Produktionsbereitschaft
 
-Die fachlichen und technischen Prüfungen sind grün; PDF und XLSX wurden anhand echter erzeugter Dateien verifiziert, nicht nur anhand von Mocks. Die Änderungen sind additiv bzw. ersetzen ausschließlich die verlustbehafteten Export- und Paginationsteile. Nach Commit, Push und PR-Review ist der Stand für die Integration in den Regelbetrieb geeignet. Ein Produktions-Rollout sollte wie bisher über den bestehenden Compose-/Migrationsprozess und mit bestätigter CI erfolgen; ohne diese Freigabe bleibt der Stand eine geprüfte, noch nicht ausgerollte Änderung.
+Die fachlichen und technischen Prüfungen sind grün; PDF und XLSX wurden anhand echter erzeugter Dateien verifiziert, nicht nur anhand von Mocks. Die Änderungen sind additiv bzw. ersetzen ausschließlich die verlustbehafteten Export- und Paginationsteile. Nach PR-Review und vollständig grüner CI ist der Stand für die Integration in den Regelbetrieb geeignet. Ein Produktions-Rollout sollte wie bisher über den bestehenden Compose-/Migrationsprozess und mit bestätigter CI erfolgen; ohne diese Freigabe bleibt der Stand eine geprüfte, noch nicht ausgerollte Änderung.
