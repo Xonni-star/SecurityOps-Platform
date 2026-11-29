@@ -29,6 +29,8 @@ export const fixture={
   priorityId:'00000000-0000-4000-8000-000000000107',
   criticalPriorityId:'00000000-0000-4000-8000-000000000109',
   adminUserId:'00000000-0000-4000-8000-000000000119',
+  portalUserId:'00000000-0000-4000-8000-000000000120',
+  portalEmail:process.env.E2E_PORTAL_EMAIL??'e2e-portal@example.invalid',
   operationalDeviceId:'00000000-0000-4000-8000-000000000117',
 };
 

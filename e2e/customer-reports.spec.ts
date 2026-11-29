@@ -35,9 +35,11 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
 
   let author:Session|undefined;
   let approver:Session|undefined;
-  let viewer:Session|undefined;
+  let portal:Session|undefined;
   let customerId='';
+  let otherCustomerId='';
   let releaseId='';
+  let fingerprint='';
   let incidentId='';
 
   try{
@@ -46,19 +48,22 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       expect(ready.ok(),`Backend nicht bereit: HTTP ${ready.status()}`).toBeTruthy();
       const paths=await openApiPaths(request);
       for(const path of ['/customer-reports/kinds','/customer-reports/releases','/customer-reports/preview/{kind}',
-        '/customer-reports/releases/{id}/approve','/customer-reports/releases/{id}/export',
-        '/customer-portal/releases','/customer-portal/releases/{id}']) {
-        expect(hasPath(paths,path,'get')||hasPath(paths,path,'post'),`OpenAPI fehlt: ${path}`).toBeTruthy();
+        '/customer-reports/management/overview','/customer-reports/releases/{id}/approve',
+        '/customer-reports/releases/{id}/history','/customer-reports/releases/{id}/export',
+        '/customer-portal/releases','/customer-portal/releases/{id}','/customer-portal/access',
+        '/customer-portal/access/{userId}/{customerId}']) {
+        expect(['get','post','put','patch'].some(method=>hasPath(paths,path,method)),
+          `OpenAPI fehlt: ${path}`).toBeTruthy();
       }
       author=await loginApi(playwright,email,password,'playwright-customer-reports-author');
       approver=await loginApi(playwright,adminEmail,adminPassword,'playwright-customer-reports-approver');
-      viewer=await loginApi(playwright,process.env.E2E_VIEWER_EMAIL??'e2e-viewer@example.invalid',
-        password,'playwright-customer-reports-viewer');
-      for(const session of [author,approver,viewer])expect(session.tenantId).toBe(fixture.tenantId);
+      portal=await loginApi(playwright,fixture.portalEmail,password,'playwright-customer-reports-portal');
+      for(const session of [author,approver,portal])expect(session.tenantId).toBe(fixture.tenantId);
       expect(permissionList(author)).toContain('customer_reports:write');
       expect(permissionList(approver)).toContain('customer_reports:approve');
-      expect(permissionList(viewer)).toContain('customer_portal:read');
-      expect(permissionList(viewer)).not.toContain('customer_reports:export');
+      expect(permissionList(portal)).toContain('customer_portal:read');
+      expect(permissionList(portal)).not.toContain('customer_reports:read');
+      expect(permissionList(portal)).not.toContain('customer_reports:export');
     });
 
     await test.step('Entwurf aus echten Fachdaten und Vier-Augen-Freigabe',async()=>{
@@ -70,6 +75,17 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
         headers:approver!.headers,data:{site_id:siteId,relationship_type:'operational'},
       });
       expect(linked.status()).toBe(201);
+
+      const otherCustomer=await approver!.context.post('/api/v1/customers',{
+        headers:approver!.headers,data:{name:`E2E Kundenbericht Fremd GmbH ${runId}`,customer_status:'active'},
+      });
+      otherCustomerId=String((await readJson(otherCustomer,'Fremdkunde anlegen')).id);
+
+      const access=await approver!.context.put('/api/v1/customer-portal/access',{
+        headers:approver!.headers,data:{user_id:fixture.portalUserId,customer_id:customerId,site_ids:[siteId]},
+      });
+      expect(access.status()).toBe(200);
+      expect((await readJson(access,'Portalzuordnung')).status).toBe('active');
 
       const createdIncident=await approver!.context.post('/api/v1/einsatz/incidents',{
         headers:approver!.headers,data:{
@@ -95,6 +111,17 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
         'category','id','label','metric','occurred_at','site_id','site_name','status',
       ]);
       expect(JSON.stringify(previewBody.rows)).not.toContain(confidentialNote);
+      expect(previewBody.summary).toEqual(expect.objectContaining({
+        total:(previewBody.rows as Row[]).length,completeness_percent:100,
+      }));
+      expect(previewBody.comparison).toEqual(expect.objectContaining({
+        current_total:Number(previewBody.filter.total),
+      }));
+      expect(['up','down','unchanged','unknown']).toContain(previewBody.comparison.direction);
+      if(previewBody.comparison.available)
+        expect(Number(previewBody.comparison.previous_total)).toBeGreaterThan(0);
+      else
+        expect(String(previewBody.comparison.note)).toContain('Vergleichswerte');
 
       const draft=await author!.context.post('/api/v1/customer-reports/releases',{
         headers:author!.headers,data:{title,kind:'incidents',customer_id:customerId,
@@ -102,6 +129,7 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       });
       const draftBody=await readJson(draft,'Kundenberichtsentwurf');
       releaseId=String(draftBody.id);
+      fingerprint=String(draftBody.fingerprint);
       expect(draft.status()).toBe(201);
       expect(draftBody.status).toBe('draft');
       expect(draftBody.row_count).toBeGreaterThan(0);
@@ -111,6 +139,15 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
         headers:author!.headers,data:{},
       });
       expect((await readJson(submitted,'Einreichung')).status).toBe('in_review');
+
+      const history=await author!.context.get(`/api/v1/customer-reports/releases/${releaseId}/history`,{
+        headers:author!.headers,
+      });
+      const historyBody=await readJson(history,'Statushistorie');
+      expect((historyBody.history as Row[]).length).toBeGreaterThanOrEqual(2);
+      expect((historyBody.history as Row[])[0]).toEqual(expect.objectContaining({
+        version:1,to_status:'draft',fingerprint:draftBody.fingerprint,
+      }));
 
       await errorJson(await author!.context.post(`/api/v1/customer-reports/releases/${releaseId}/approve`,{
         headers:author!.headers,data:{},
@@ -122,17 +159,41 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       expect((await readJson(approved,'Freigabe')).status).toBe('approved');
     });
 
+    await test.step('Managementübersicht und professioneller PDF-Export',async()=>{
+      const overview=await approver!.context.get('/api/v1/customer-reports/management/overview',{
+        headers:approver!.headers,
+      });
+      const overviewBody=await readJson(overview,'Managementübersicht');
+      expect(Number(overviewBody.total)).toBeGreaterThan(0);
+      expect(Number(overviewBody.row_total)).toBeGreaterThan(0);
+      expect((overviewBody.recent as Row[]).some(row=>row.id===releaseId)).toBeTruthy();
+      const own=(overviewBody.recent as Row[]).find(row=>row.id===releaseId)!;
+      expect(own.integrity_valid).toBe(true);
+
+      const pdf=await approver!.context.get(`/api/v1/customer-reports/releases/${releaseId}/export`,{
+        headers:approver!.headers,params:{format:'pdf'},
+      });
+      expect(pdf.status()).toBe(200);
+      const pdfText=(await pdf.body()).toString('latin1');
+      expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
+      expect(pdfText).toContain('KUNDENBERICHT');
+      expect(pdfText).toContain('Management-Zusammenfassung');
+      expect(pdfText).toContain('Nachweisdetails');
+      expect(pdfText).toContain(fingerprint);
+      expect(Number(pdf.headers()['x-report-export-version'])).toBe(2);
+    });
+
     await test.step('Kundenportal nur mit freigegebenem Schnappschuss',async()=>{
-      const list=await viewer!.context.get('/api/v1/customer-portal/releases',{
-        headers:viewer!.headers,params:{customer_id:customerId},
+      const list=await portal!.context.get('/api/v1/customer-portal/releases',{
+        headers:portal!.headers,params:{customer_id:customerId},
       });
       const listBody=await readJson(list,'Kundenportal-Liste');
       expect(listBody.read_only).toBe(true);
       expect(listBody.export_allowed).toBe(false);
       expect((listBody.releases as Row[]).some(row=>row.id===releaseId)).toBeTruthy();
 
-      const detail=await viewer!.context.get(`/api/v1/customer-portal/releases/${releaseId}`,{
-        headers:viewer!.headers,
+      const detail=await portal!.context.get(`/api/v1/customer-portal/releases/${releaseId}`,{
+        headers:portal!.headers,
       });
       const detailBody=await readJson(detail,'Kundenportal-Detail');
       expect(detailBody.export_allowed).toBe(false);
@@ -140,8 +201,18 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       expect(JSON.stringify(detailBody.rows)).not.toContain(confidentialNote);
       expect(JSON.stringify(detailBody.rows)).not.toContain('description');
 
-      await errorJson(await viewer!.context.get(`/api/v1/customer-reports/releases/${releaseId}/export`,{
-        headers:viewer!.headers,params:{format:'csv'},
+      const ownOnly=await portal!.context.get('/api/v1/customer-portal/releases',{
+        headers:portal!.headers,
+      });
+      const ownOnlyBody=await readJson(ownOnly,'Kundenportal ohne Parameter');
+      expect((ownOnlyBody.releases as Row[]).every(row=>row.customer_id===customerId)).toBe(true);
+      expect((ownOnlyBody.releases as Row[]).some(row=>row.id===releaseId)).toBeTruthy();
+      await errorJson(await portal!.context.get('/api/v1/customer-portal/releases',{
+        headers:portal!.headers,params:{customer_id:otherCustomerId},
+      }),403,'Fremder Kunde als Parameter');
+
+      await errorJson(await portal!.context.get(`/api/v1/customer-reports/releases/${releaseId}/export`,{
+        headers:portal!.headers,params:{format:'csv'},
       }),403,'Export mit Kundenportal-Lesezugriff');
 
       for(const format of ['csv','pdf','xlsx']){
@@ -156,16 +227,16 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
     await test.step('Kundenportal in der Oberfläche: schreibgeschützt ohne Export',async()=>{
       const portalPage=await page.context().newPage();
       try{
-        await loginUi(portalPage,process.env.E2E_VIEWER_EMAIL??'e2e-viewer@example.invalid',password);
+        await loginUi(portalPage,fixture.portalEmail,password);
         await portalPage.goto(`/customer-reports?customer_id=${customerId}`);
         await portalPage.getByRole('button',{name:'Kundenportal'}).click();
         await expect(portalPage.getByText('Schreibgeschützte Ansicht ausschließlich freigegebener eigener Berichte. Exporte sind hier bewusst nicht verfügbar.')).toBeVisible();
         await expect(portalPage.getByRole('row',{name:new RegExp(title)})).toBeVisible();
-        await portalPage.screenshot({path:'docs/QA/screenshots/customer-reports-viewer-portal-e2e.png',fullPage:true});
+        await portalPage.screenshot({path:'docs/QA/screenshots/customer-reports-customer-portal-e2e.png',fullPage:true});
         await portalPage.getByRole('row',{name:new RegExp(title)}).getByRole('button',{name:'Öffnen'}).click();
         await expect(portalPage.getByText('Exportfunktionen sind im Kundenportal nicht enthalten.')).toBeVisible();
         await expect(portalPage.getByRole('button',{name:/exportieren/i})).toHaveCount(0);
-        await portalPage.screenshot({path:'docs/QA/screenshots/customer-reports-viewer-portal-detail-e2e.png',fullPage:true});
+        await portalPage.screenshot({path:'docs/QA/screenshots/customer-reports-customer-portal-detail-e2e.png',fullPage:true});
       }finally{
         await portalPage.close();
       }
@@ -190,13 +261,29 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       await page.screenshot({path:'docs/QA/screenshots/customer-reports-admin-tablet-release-e2e.png',fullPage:true});
     });
 
+    await test.step('Deaktivierte Portalzuordnung sperrt den Zugriff sofort',async()=>{
+      const disabled=await approver!.context.patch(
+        `/api/v1/customer-portal/access/${fixture.portalUserId}/${customerId}`,{
+          headers:approver!.headers,data:{status:'disabled'},
+        });
+      expect(disabled.status()).toBe(200);
+      await errorJson(await portal!.context.get('/api/v1/customer-portal/releases',{
+        headers:portal!.headers,params:{customer_id:customerId},
+      }),403,'Deaktivierter Portalzugang');
+      const enabled=await approver!.context.patch(
+        `/api/v1/customer-portal/access/${fixture.portalUserId}/${customerId}`,{
+          headers:approver!.headers,data:{status:'active'},
+        });
+      expect(enabled.status()).toBe(200);
+    });
+
     await test.step('Widerruf entzieht dem Portal sofort den Zugriff',async()=>{
       const revoked=await approver!.context.post(`/api/v1/customer-reports/releases/${releaseId}/revoke`,{
         headers:approver!.headers,data:{reason:`E2E Widerruf ${runId}`},
       });
       expect((await readJson(revoked,'Widerruf')).status).toBe('revoked');
-      await errorJson(await viewer!.context.get(`/api/v1/customer-portal/releases/${releaseId}`,{
-        headers:viewer!.headers,
+      await errorJson(await portal!.context.get(`/api/v1/customer-portal/releases/${releaseId}`,{
+        headers:portal!.headers,
       }),404,'Widerrufener Bericht im Kundenportal');
     });
 
@@ -212,6 +299,6 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       await page.screenshot({path:'docs/QA/screenshots/customer-reports-admin-desktop-releases-e2e.png',fullPage:true});
     });
   }finally{
-    for(const session of [author,approver,viewer])await session?.context.dispose();
+    for(const session of [author,approver,portal])await session?.context.dispose();
   }
 });

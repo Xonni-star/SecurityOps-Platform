@@ -11,7 +11,8 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({
 
 const {
   customerReportCsvLines,customerReportDayRange,customerReportFilterResponse,
-  customerReportFingerprint,customerReportTextLines,isCustomerReportKind,
+  customerReportFingerprint,customerReportSnapshotFingerprint,customerReportTextLines,
+  checkCustomerReportIntegrity,isCustomerReportKind,
 }=await import('../src/services/customer-report-domain.js');
 
 const row={
@@ -53,6 +54,24 @@ describe('customer-report-domain',()=>{
     expect(first).toMatch(/^[a-f0-9]{64}$/);
     expect(customerReportFingerprint('incidents',filters,[row])).toBe(first);
     expect(customerReportFingerprint('incidents',filters,[{...row,status:'Offen'}])).not.toBe(first);
+  });
+
+  it('bleibt der Fingerprint nach jsonb-Speicherung mit umsortierten Schlüsseln stabil',()=>{
+    const filters={from:'2026-11-01',to:'2026-11-28',site_id:'site-1'};
+    const meta={snapshotAt:'2026-11-28T10:00:00.000Z',dataVersion:'2026-11-28T09:00:00.000Z',
+      allowedSiteIds:['site-1'],exportVersion:2,
+      comparison:{available:true,current_total:1,previous_total:2,change_percent:-50,direction:'down',note:null}};
+    const fingerprint=customerReportSnapshotFingerprint('incidents',filters,[row],meta);
+    const reorderedRow=Object.fromEntries(Object.entries(row).reverse());
+    const reorderedComparison=Object.fromEntries(Object.entries(meta.comparison).reverse());
+    expect(customerReportSnapshotFingerprint('incidents',filters,[reorderedRow],{
+      ...meta,comparison:reorderedComparison,
+    })).toBe(fingerprint);
+    expect(checkCustomerReportIntegrity({
+      kind:'incidents',filters,rows:[reorderedRow],row_count:1,fingerprint,
+      fingerprint_version:2,snapshot_at:new Date(meta.snapshotAt),data_version:meta.dataVersion,
+      allowed_site_ids:meta.allowedSiteIds,comparison:JSON.stringify(reorderedComparison),
+    })).toEqual(expect.objectContaining({valid:true}));
   });
 
   it('exportiert Deutsch mit Semikolon und ohne vertrauliche Felder',()=>{

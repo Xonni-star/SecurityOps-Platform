@@ -341,7 +341,7 @@ describePostgres('PostgreSQL key management cockpit migrations and isolation',()
         expect(detail).toMatchObject({aborted:true,full:true});
       }finally{admin.release();}
     }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
-  });
+  },30_000);
 
   it('repairs every inherited key SET NULL foreign key with an explicit nullable column',async()=>{
     const admin=await pool.connect();

@@ -38,6 +38,7 @@ const ids = {
   authorUser: "00000000-0000-4000-8000-000000000114",
   viewerUser: "00000000-0000-4000-8000-000000000118",
   adminUser: "00000000-0000-4000-8000-000000000119",
+  portalUser: "00000000-0000-4000-8000-000000000120",
   fixtureSession: "00000000-0000-4000-8000-000000000115",
   ruleProfile: "00000000-0000-4000-8000-000000000116",
   operationalDevice: "00000000-0000-4000-8000-000000000117",
@@ -82,6 +83,15 @@ try {
       ON CONFLICT(id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,
         role='admin',mfa_secret_ciphertext=NULL,mfa_secret_nonce=NULL,mfa_secret_tag=NULL,mfa_enrolled_at=NULL,updated_at=now()`,
     [ids.adminUser, ids.tenant, adminEmail, await argon2.hash(adminPassword!, { type: argon2.argon2id })],
+  );
+  // Externer Portalbenutzer ohne interne Berichtsrechte. Die Zuordnung zu einem
+  // Kunden erfolgt ausschließlich über customer_portal_access.
+  await client.query(
+    `INSERT INTO users(id,tenant_id,email,password_hash,role,mfa_secret_ciphertext,mfa_secret_nonce,mfa_secret_tag,mfa_enrolled_at)
+      VALUES($1,$2,$3,$4,'customer_portal_user',NULL,NULL,NULL,NULL)
+      ON CONFLICT(id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,
+        role='customer_portal_user',mfa_secret_ciphertext=NULL,mfa_secret_nonce=NULL,mfa_secret_tag=NULL,mfa_enrolled_at=NULL,updated_at=now()`,
+    [ids.portalUser, ids.tenant, process.env.E2E_PORTAL_EMAIL ?? "e2e-portal@example.invalid", hash],
   );
   await client.query(
     `INSERT INTO tenant_mfa_policies(tenant_id,required_roles,updated_at)
@@ -196,6 +206,8 @@ try {
       email,
       adminEmail,
       authorEmail: "e2e-author@example.invalid",
+      portalEmail: process.env.E2E_PORTAL_EMAIL ?? "e2e-portal@example.invalid",
+      portalUserId: ids.portalUser,
       tenantId: ids.tenant,
       siteId: ids.site,
       employeeId: ids.employee,
