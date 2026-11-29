@@ -167,6 +167,22 @@ export async function customerReportRows(tenantId:string,kind:CustomerReportKind
   return {rows,total:Number(count.rows[0]?.total??0),page,page_size:pageSize};
 }
 
+/**
+ * Reihenfolge-unabhängige JSON-Kanonisierung. PostgreSQL jsonb speichert
+ * Objektschlüssel nicht in Einfügereihenfolge; ohne Kanonisierung wäre ein
+ * gespeicherter Snapshot nach dem Laden nicht mehr reproduzierbar.
+ */
+function canonicalJson(value:unknown):unknown{
+  if(value instanceof Date)return value.toISOString();
+  if(Array.isArray(value))return value.map(canonicalJson);
+  if(value&&typeof value==='object'){
+    return Object.keys(value as Record<string,unknown>).sort().reduce<Record<string,unknown>>((result,key)=>{
+      result[key]=canonicalJson((value as Record<string,unknown>)[key]);return result;
+    },{});
+  }
+  return value;
+}
+
 /** Fingerprint der ersten Generation; bestehende Snapshots bleiben lesbar. */
 export function customerReportFingerprint(kind:string,filters:CustomerReportFilters,rows:CustomerReportRow[]){
   const canonical={kind,from:filters.from??null,to:filters.to??null,site_id:filters.site_id??null,
@@ -210,7 +226,7 @@ export function customerReportSnapshotFingerprint(
     export_version:meta.exportVersion??CUSTOMER_REPORT_EXPORT_VERSION,
     comparison:meta.comparison??null,rows,
   };
-  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+  return createHash('sha256').update(JSON.stringify(canonicalJson(canonical))).digest('hex');
 }
 
 export type CustomerReportIntegrity={

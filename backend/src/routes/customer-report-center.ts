@@ -97,13 +97,18 @@ function parseComparison(value:ReleaseRow['comparison']):CustomerReportCompariso
  * Externe Kundenidentität ausschließlich aus der Datenbank. Ein übergebener
  * customer_id-Parameter ist niemals ein Berechtigungsnachweis.
  */
-export async function portalIdentity(req:Request):Promise<PortalIdentity>{
+export async function portalIdentity(req:Request,expectedCustomerId?:string|null):Promise<PortalIdentity>{
   if(isInternalStaff(req))return {internal:true,customerId:null,siteIds:[]};
+  // Ein Benutzer kann mehrere aktive Zuordnungen haben. Der gewünschte Kunde
+  // wird nur als Filter auf bereits erteilte Zugriffe verwendet, niemals als
+  // Berechtigungsnachweis. Ohne Filter gilt die zuletzt erteilte Zuordnung.
   const result=await query(
     `SELECT pa.customer_id,pa.allowed_site_ids FROM customer_portal_access pa
      JOIN customers c ON c.tenant_id=pa.tenant_id AND c.id=pa.customer_id
-     WHERE pa.tenant_id=$1 AND pa.user_id=$2 AND pa.status='active' AND c.customer_status='active'`,
-    [req.user!.tenantId,req.user!.id]);
+     WHERE pa.tenant_id=$1 AND pa.user_id=$2 AND pa.status='active' AND c.customer_status='active'
+       AND ($3::uuid IS NULL OR pa.customer_id=$3)
+     ORDER BY pa.created_at DESC,pa.id DESC LIMIT 1`,
+    [req.user!.tenantId,req.user!.id,expectedCustomerId??null]);
   const access=result.rows[0] as {customer_id:string;allowed_site_ids:string[]|string}|undefined;
   if(!access)throw fail('Kein aktiver Kundenportalzugang vorhanden',403);
   return {internal:false,customerId:access.customer_id,siteIds:parseSites(access.allowed_site_ids)};
@@ -182,8 +187,17 @@ async function releaseFor(req:Request,id:string,permission:string,portal=false,i
      WHERE r.tenant_id=$1 AND r.id=$2`,[req.user!.tenantId,id]);
   const release=result.rows[0] as ReleaseRow|undefined;
   if(!release)throw fail('Kundenbericht nicht gefunden',404);
-  assertReleaseScope(req,release,scope,portal,identity);
-  if(portal)await assertPortalLinks(req,release);
+  if(portal){
+    if(release.status!=='approved')throw fail('Freigegebener Kundenbericht nicht gefunden',404);
+    // Die Kundenidentität wird aus dem authentifizierten Benutzer und der
+    // Datenbankzuordnung ermittelt. Die Zuordnung wird anhand des bereits
+    // geladenen Berichts ausgewählt, nicht anhand eines Client-Parameters.
+    const resolved=identity??(isInternalStaff(req)
+      ?undefined
+      :await portalIdentity(req,release.customer_id));
+    assertReleaseScope(req,release,scope,true,resolved);
+    await assertPortalLinks(req,release);
+  }else assertReleaseScope(req,release,scope,false,identity);
   return release;
 }
 async function lockedRelease(client:Client,req:Request,id:string):Promise<ReleaseRow>{
@@ -541,8 +555,8 @@ customerReportCenterRouter.get('/customer-portal/releases',
   requirePermission('customer_portal:read',{allowedScopes:scopes}),async(req,res,next)=>{
   try{
     const scope=userScope(req,'customer_portal:read');
-    const identity=await portalIdentity(req);
     const requested=requestedCustomer(req);
+    const identity=await portalIdentity(req,requested);
     if(!identity.internal){
       if(requested&&requested!==identity.customerId)throw fail('Kein Zugriff auf diesen Kunden',403);
     }
@@ -567,8 +581,7 @@ customerReportCenterRouter.get('/customer-portal/releases',
 customerReportCenterRouter.get('/customer-portal/releases/:id',
   requirePermission('customer_portal:read',{allowedScopes:scopes}),async(req,res,next)=>{
   try{
-    const identity=await portalIdentity(req);
-    const release=await releaseFor(req,String(req.params.id),'customer_portal:read',true,identity);
+    const release=await releaseFor(req,String(req.params.id),'customer_portal:read',true);
     await recordAudit(req.user!.tenantId,req.user!.id,'customer.portal.released_viewed','customer_portal',
       release.id,{kind:release.kind,customer_id:release.customer_id,row_count:Number(release.row_count)});
     res.json({...portalRelease(release),rows:parseRows(release.rows),

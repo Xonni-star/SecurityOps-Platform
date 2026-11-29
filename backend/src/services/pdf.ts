@@ -172,7 +172,7 @@ export type CustomerReportPdfInput={
   title:string;kind_label:string;customer_name:string|null;from:string;to:string;
   rows:CustomerReportPdfRow[];summary:CustomerReportPdfSummary;
   comparison?:CustomerReportPdfComparison|null;fingerprint:string;
-  snapshot_at?:string|null;export_version?:number;documentation_profile?:string|null;
+  snapshot_at?:string|Date|null;export_version?:number;documentation_profile?:string|null;
 };
 
 function reportHeader(title:string,pageNumber:number,pageCount:number):string[]{
@@ -189,6 +189,12 @@ function reportHeader(title:string,pageNumber:number,pageCount:number):string[]{
 
 function coverPage(input:CustomerReportPdfInput):Buffer{
   const generated=berlinDay(new Date());
+  // node-postgres liefert timestamptz als Date-Objekt; der PDF-Generator
+  // akzeptiert bewusst beide Formen, damit Exporte unabhängig vom Treiber
+  // denselben Datenstand ausweisen.
+  const snapshotDay=input.snapshot_at
+    ?new Date(input.snapshot_at).toISOString().slice(0,10)
+    :null;
   const parts=[
     pdfRect(0,0,PAGE_WIDTH,PAGE_HEIGHT,COLORS.light),
     pdfRect(0,PAGE_HEIGHT-260,PAGE_WIDTH,260,COLORS.navy),
@@ -211,7 +217,7 @@ function coverPage(input:CustomerReportPdfInput):Buffer{
     pdfText('Integritätsnachweis',MARGIN+14,212,10,'F2',COLORS.blue),
     pdfText(`SHA-256: ${input.fingerprint}`,MARGIN+14,188,8,'F1',COLORS.dark),
     pdfText(`Snapshotschutz: Exportversion ${input.export_version??2}`+
-      `${input.snapshot_at?` · Datenstand ${input.snapshot_at.slice(0,10)}`:''}`,MARGIN+14,168,8,'F1',COLORS.muted),
+      `${snapshotDay?` · Datenstand ${snapshotDay}`:''}`,MARGIN+14,168,8,'F1',COLORS.muted),
     ...wrapLine(input.documentation_profile??'DIN 77200 – Dokumentationsprofil, keine Zertifizierung',76)
       .map((line,index)=>pdfText(line,MARGIN+14,146-index*11,7.5,'F1',COLORS.muted)),
     pdfText(`Erstellt am ${generated} · Europe/Berlin`,MARGIN,80,8,'F1',COLORS.muted),
