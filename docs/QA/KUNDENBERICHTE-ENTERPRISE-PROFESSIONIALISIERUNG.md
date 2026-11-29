@@ -128,6 +128,7 @@ Die Fixture erzeugt jetzt einen dedizierten externen Portalbenutzer `e2e-portal@
 | UI-Login im Portal HTTP 403 `Herkunft nicht zulässig` | Backend erlaubte nur `localhost:5173`, E2E nutzt `127.0.0.1:5173` | Backend im QA-Lauf mit expliziten CORS-Origins gestartet; Produktkonfiguration unverändert |
 | Deaktivierte Portalzuordnung schien noch Zugriff zu gewähren | Test fragte ohne Kundenfilter und sah eine andere aktive Zuordnung | E2E-Prüfung auf die konkrete deaktivierte Kunden-ID umgestellt |
 | `keys-rls.integration.test.ts` Timeout bei 10.050 Exportzeilen | Lokale I/O dauerte länger als Jest-Default von 5 s | Expliziter Test-Timeout von 30 s; Fachlogik unverändert |
+| CI `verify` (`customer-reports-enterprise.integration.test.ts`) mit `AggregateError` / `Connection terminated unexpectedly` | Test hatte einen lokalen DB-URL-Fallback und lief dadurch auch im DB-losen Verify-Job | Fallback entfernt (Skip ohne `POSTGRES_TEST_DATABASE_URL`); Datenbankprüfung lokal gegen frisch migrierte Testdatenbank ausgeführt |
 
 ## 14. Testmatrix und tatsächliche Ergebnisse
 
@@ -136,7 +137,8 @@ Die Fixture erzeugt jetzt einen dedizierten externen Portalbenutzer `e2e-portal@
 | Typecheck Backend + Frontend | `npm run typecheck` | grün |
 | Lint | `npm run lint` | grün |
 | Production Build | `npm run build` | grün (nur bekannter Chunk-Size-Hinweis) |
-| Backend Unit + Integration | `POSTGRES_TEST_DATABASE_URL=… npm test -w backend -- --runInBand` | **92 Suites, 939 Tests, alle grün** |
+| Backend Unit + Integration mit DB | `POSTGRES_TEST_DATABASE_URL=… npm test -w backend -- --runInBand --testTimeout=30000` | **92 Suites, 939 Tests, alle grün** |
+| Backend wie CI-`verify` ohne DB | `npm test -w backend -- --runInBand` | **77 Suites / 835 Tests grün**, 15 Suites / 104 Tests korrekt übersprungen |
 | Frontend Tests | `npm test -w frontend` | **23 Dateien, 253 Tests, alle grün** |
 | RLS-Integration Kundenberichte | Testdatenbank `securityops_crm_enterprise_test` | 5 geprüfte Fälle grün |
 | Gezielter Kundenbericht-E2E | `npx playwright test e2e/customer-reports.spec.ts` | 1 Test grün (8,6 s) |
@@ -170,3 +172,4 @@ Restrisiken / Hinweise:
 - Die lokale E2E-Umgebung benötigt `CORS_ORIGIN` mit `http://127.0.0.1:5173`, wenn die Oberfläche über diese Adresse aufgerufen wird. Die Produktivkonfiguration erfordert weiterhin explizite externe Origins.
 - Der Build weist einen bekannten Hinweis auf ein großes Frontend-Chunk auf; dieser ist nicht durch diese Änderung eingeführt worden.
 - Der P15-Branch bleibt separat und ist nicht in `master` gemergt.
+- Die neue Datenbankintegritätsprüfung wird im CI-`verify`-Job korrekt übersprungen. Der bestehende `postgres-integration`-Job wurde nicht erweitert, da Workflow-Änderungen in dieser Push-Umgebung keine `workflow`-Berechtigung haben; die fünf DB-Fälle wurden lokal gegen eine frisch migrierte Testdatenbank ausgeführt und waren grün.

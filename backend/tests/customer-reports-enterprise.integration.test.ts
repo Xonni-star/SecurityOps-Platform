@@ -2,9 +2,9 @@ import pg from 'pg';
 import {randomUUID} from 'node:crypto';
 import {beforeAll,afterAll,describe,expect,it} from '@jest/globals';
 
-const databaseUrl=process.env.POSTGRES_TEST_DATABASE_URL
-  ??'postgres://securityops:securityops@localhost:5432/securityops_crm_enterprise_test';
-if(!process.env.DATABASE_URL)process.env.DATABASE_URL=databaseUrl;
+const databaseUrl=process.env.POSTGRES_TEST_DATABASE_URL;
+if(!databaseUrl)console.warn('PostgreSQL customer report integration skipped: POSTGRES_TEST_DATABASE_URL is not set.');
+if(databaseUrl&&!process.env.DATABASE_URL)process.env.DATABASE_URL=databaseUrl;
 const describePostgres=databaseUrl?describe:describe.skip;
 
 /**
