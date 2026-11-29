@@ -19,6 +19,13 @@ const HEADER_HEIGHT=58;
 const BODY_TOP=PAGE_HEIGHT-HEADER_HEIGHT-14;
 const BODY_BOTTOM=52;
 const LEADING=11;
+/** Kopfzeile: fester Bereich für die Seitenzahl, variabler Bereich für den Titel. */
+const PAGE_NUMBER_RESERVE=120;
+const TITLE_PAGE_NUMBER_GAP=16;
+const TITLE_AREA_WIDTH=CONTENT_WIDTH-PAGE_NUMBER_RESERVE-TITLE_PAGE_NUMBER_GAP;
+const HEADER_TITLE_TOP=20;
+const MAX_HEADER_TITLE_LINES=4;
+const MIN_HEADER_TITLE_SIZE=7;
 
 const FONT_REGULAR=readFileSync(new URL('../../assets/fonts/DejaVuSans.ttf',import.meta.url));
 const FONT_BOLD=readFileSync(new URL('../../assets/fonts/DejaVuSans-Bold.ttf',import.meta.url));
@@ -94,13 +101,36 @@ type TextOptions={
   font?:PDFFont;size?:number;leading?:number;color?:Rgb;x?:number;maxWidth?:number;
 };
 
+type HeaderGeometry={
+  lines:string[];
+  size:number;
+  leading:number;
+  height:number;
+  bodyTop:number;
+};
+
+/** Titel und Seitenzahl erhalten getrennte Bereiche; der Titel wird nie gekürzt. */
+function headerGeometry(title:string,bold:PDFFont):HeaderGeometry{
+  let size=9;
+  let lines=wrapText(title,bold,KIT_BOLD,size,TITLE_AREA_WIDTH);
+  while(lines.length>MAX_HEADER_TITLE_LINES&&size>MIN_HEADER_TITLE_SIZE){
+    size-=0.5;
+    lines=wrapText(title,bold,KIT_BOLD,size,TITLE_AREA_WIDTH);
+  }
+  const leading=size+3;
+  const height=Math.max(HEADER_HEIGHT,HEADER_TITLE_TOP+lines.length*leading+8);
+  return {lines,size,leading,height,bodyTop:PAGE_HEIGHT-height-14};
+}
+
 class PdfLayout{
   readonly doc:PDFDocument;
   readonly pages:PDFPage[]=[];
   readonly titles:string[]=[];
+  readonly headers:HeaderGeometry[]=[];
   readonly regular:PDFFont;
   readonly bold:PDFFont;
   page!:PDFPage;
+  header!:HeaderGeometry;
   y=BODY_TOP;
   currentTitle='Reporting-Zentrum';
 
@@ -112,7 +142,9 @@ class PdfLayout{
     this.page=this.doc.addPage([PAGE_WIDTH,PAGE_HEIGHT]);
     this.pages.push(this.page);
     this.titles.push(title);
-    this.y=BODY_TOP;
+    this.header=headerGeometry(title,this.bold);
+    this.headers.push(this.header);
+    this.y=this.header.bodyTop;
   }
   need(height:number){
     if(this.y-height<BODY_BOTTOM)this.newPage(this.currentTitle);
@@ -147,13 +179,17 @@ class PdfLayout{
     const generated=berlinDateTime(new Date());
     this.pages.forEach((page,index)=>{
       const title=this.titles[index]??runningTitle;
-      this.rect(0,PAGE_HEIGHT-HEADER_HEIGHT,PAGE_WIDTH,HEADER_HEIGHT,COLORS.navy,page);
-      const titleLines=wrapText(title,this.bold,KIT_BOLD,9,CONTENT_WIDTH-150);
-      titleLines.forEach((line,lineIndex)=>page.drawText(line,{
-        x:MARGIN,y:PAGE_HEIGHT-20-lineIndex*11,size:9,font:this.bold,color:color(COLORS.light),
+      const geometry=this.headers[index]??headerGeometry(title,this.bold);
+      this.rect(0,PAGE_HEIGHT-geometry.height,PAGE_WIDTH,geometry.height,COLORS.navy,page);
+      geometry.lines.forEach((line,lineIndex)=>page.drawText(line,{
+        x:MARGIN,y:PAGE_HEIGHT-HEADER_TITLE_TOP-lineIndex*geometry.leading,
+        size:geometry.size,font:this.bold,color:color(COLORS.light),
       }));
-      page.drawText(`Seite ${index+1} von ${total}`,{
-        x:PAGE_WIDTH-MARGIN-76,y:PAGE_HEIGHT-25,size:8,font:this.regular,color:color(COLORS.white),
+      const pageNumber=`Seite ${index+1} von ${total}`;
+      const pageNumberWidth=this.regular.widthOfTextAtSize(pageNumber,8);
+      page.drawText(pageNumber,{
+        x:PAGE_WIDTH-MARGIN-pageNumberWidth,y:PAGE_HEIGHT-25,size:8,
+        font:this.regular,color:color(COLORS.white),
       });
       page.drawLine({
         start:{x:MARGIN,y:48},end:{x:PAGE_WIDTH-MARGIN,y:48},
@@ -268,23 +304,57 @@ export type CustomerReportPdfInput={
 };
 
 export const COMPLETENESS_LABEL='Datenfeld-Vollständigkeit';
-export const COMPLETENESS_NOTE='Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.';
+export const COMPLETENESS_NOTE='Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.';
 
-function kpiCard(layout:PdfLayout,label:string,value:string,x:number,width:number,tone:Rgb){
-  layout.need(82);
+type KpiCardInput={label:string;value:string;x:number;width:number;tone:Rgb};
+const KPI_LABEL_SIZE=8.5;
+const KPI_LABEL_LEADING=10.5;
+const KPI_LABEL_TOP=18;
+const KPI_VALUE_GAP=8;
+const KPI_VALUE_LEADING=20;
+const KPI_DIVIDER_GAP=8;
+const KPI_BOTTOM_PADDING=10;
+const KPI_MIN_HEIGHT=74;
+
+/** Große Werte werden verkleinert, aber niemals verworfen. */
+function kpiValueSize(value:string,font:PDFFont,kit:FontkitFont,availableWidth:number){
+  for(const size of [18,16,14,12,10])
+    if(wrapText(value,font,kit,size,availableWidth).length===1)return size;
+  return 10;
+}
+
+function kpiCards(layout:PdfLayout,cards:KpiCardInput[]){
+  if(!cards.length)return;
+  const prepared=cards.map(card=>{
+    const availableWidth=Math.max(8,card.width-20);
+    const labelLines=wrapText(card.label,layout.bold,KIT_BOLD,KPI_LABEL_SIZE,availableWidth);
+    const valueSize=kpiValueSize(card.value,layout.bold,KIT_BOLD,availableWidth);
+    const valueLines=wrapText(card.value,layout.bold,KIT_BOLD,valueSize,availableWidth);
+    const firstValueOffset=KPI_LABEL_TOP+(labelLines.length-1)*KPI_LABEL_LEADING
+      +KPI_LABEL_SIZE*0.2+KPI_VALUE_GAP+valueSize;
+    const lastValueOffset=firstValueOffset+(valueLines.length-1)*KPI_VALUE_LEADING;
+    const height=Math.max(KPI_MIN_HEIGHT,lastValueOffset+KPI_DIVIDER_GAP+KPI_BOTTOM_PADDING);
+    return {card,labelLines,valueLines,valueSize,firstValueOffset,height};
+  });
+  const rowHeight=Math.max(...prepared.map(item=>item.height));
+  layout.need(rowHeight+8);
   const top=layout.y;
-  layout.rect(x,top-74,width,74,COLORS.white);
-  layout.rect(x,top-74,width,4,tone);
-  wrapText(label,layout.bold,KIT_BOLD,8.5,width-20).slice(0,2).forEach((line,index)=>
-    layout.page.drawText(line,{
-      x:x+10,y:top-20-index*10,size:8.5,font:layout.bold,color:color(COLORS.muted),
+  const dividerY=top-rowHeight+KPI_BOTTOM_PADDING;
+  for(const item of prepared){
+    const {card}=item;
+    layout.rect(card.x,top-rowHeight,card.width,rowHeight,COLORS.white);
+    layout.rect(card.x,top-rowHeight,card.width,4,card.tone);
+    item.labelLines.forEach((line,index)=>layout.page.drawText(line,{
+      x:card.x+10,y:top-KPI_LABEL_TOP-index*KPI_LABEL_LEADING,
+      size:KPI_LABEL_SIZE,font:layout.bold,color:color(COLORS.muted),
     }));
-  const valueLines=wrapText(value,layout.bold,KIT_BOLD,18,width-20);
-  valueLines.slice(0,2).forEach((line,index)=>layout.page.drawText(line,{
-    x:x+10,y:top-48-index*18,size:18,font:layout.bold,color:color(tone),
-  }));
-  layout.line(x+10,top-64,x+width-10,top-64,COLORS.line,0.4);
-  layout.y=top-82;
+    item.valueLines.forEach((line,index)=>layout.page.drawText(line,{
+      x:card.x+10,y:top-item.firstValueOffset-index*KPI_VALUE_LEADING,
+      size:item.valueSize,font:layout.bold,color:color(card.tone),
+    }));
+    layout.line(card.x+10,dividerY,card.x+card.width-10,dividerY,COLORS.line,0.4);
+  }
+  layout.y=top-rowHeight-8;
 }
 
 function cover(input:CustomerReportPdfInput,layout:PdfLayout){
@@ -304,12 +374,14 @@ function cover(input:CustomerReportPdfInput,layout:PdfLayout){
   layout.text(`Snapshot-Version: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
     {size:9,color:COLORS.muted});
   layout.space(14);
-  kpiCard(layout,'Nachweise',String(input.summary.total),MARGIN,120,COLORS.blue);
-  kpiCard(layout,COMPLETENESS_LABEL,
-    input.summary.completeness_percent===null?'–':`${input.summary.completeness_percent} %`,
-    MARGIN+130,120,COLORS.teal);
-  kpiCard(layout,'Freigabestatus',reportStatusLabel(input.release_status??'approved'),
-    MARGIN+260,CONTENT_WIDTH-260,COLORS.navy);
+  kpiCards(layout,[
+    {label:'Nachweise',value:String(input.summary.total),x:MARGIN,width:120,tone:COLORS.blue},
+    {label:COMPLETENESS_LABEL,
+      value:input.summary.completeness_percent===null?'–':`${input.summary.completeness_percent} %`,
+      x:MARGIN+130,width:120,tone:COLORS.teal},
+    {label:'Freigabestatus',value:reportStatusLabel(input.release_status??'approved'),
+      x:MARGIN+260,width:CONTENT_WIDTH-260,tone:COLORS.navy},
+  ]);
   layout.space(8);
   layout.text('Integritätsnachweis',{font:layout.bold,size:10,color:COLORS.blue});
   layout.text(`SHA-256: ${input.fingerprint}`,{size:8,leading:11});
@@ -331,13 +403,15 @@ function summary(input:CustomerReportPdfInput,layout:PdfLayout){
     {size:8.5,color:COLORS.muted});
   layout.space(10);
   const cardWidth=(CONTENT_WIDTH-3*10)/4;
-  kpiCard(layout,'Nachweise gesamt',String(input.summary.total),MARGIN,cardWidth,COLORS.blue);
-  layout.y+=82;
-  kpiCard(layout,'Abgeschlossene Nachweise',String(input.summary.closed),MARGIN+cardWidth+10,cardWidth,COLORS.teal);
-  layout.y+=82;
-  kpiCard(layout,'Nicht abgeschlossene Nachweise',String(input.summary.open),MARGIN+(cardWidth+10)*2,cardWidth,COLORS.amber);
-  layout.y+=82;
-  kpiCard(layout,'Auffällige Nachweise',String(input.summary.notable),MARGIN+(cardWidth+10)*3,cardWidth,COLORS.navy);
+  kpiCards(layout,[
+    {label:'Nachweise gesamt',value:String(input.summary.total),x:MARGIN,width:cardWidth,tone:COLORS.blue},
+    {label:'Abgeschlossene Nachweise',value:String(input.summary.closed),
+      x:MARGIN+cardWidth+10,width:cardWidth,tone:COLORS.teal},
+    {label:'Nicht abgeschlossene Nachweise',value:String(input.summary.open),
+      x:MARGIN+(cardWidth+10)*2,width:cardWidth,tone:COLORS.amber},
+    {label:'Auffällige Nachweise',value:String(input.summary.notable),
+      x:MARGIN+(cardWidth+10)*3,width:cardWidth,tone:COLORS.navy},
+  ]);
   layout.space(12);
   const comparison=input.comparison;
   if(comparison?.available){
@@ -357,12 +431,14 @@ function summary(input:CustomerReportPdfInput,layout:PdfLayout){
   const max=Math.max(1,...statuses.map(([,value])=>value));
   if(!statuses.length)layout.text('Keine Daten im Berichtszeitraum.',{size:9,color:COLORS.muted});
   for(const [label,value] of statuses){
-    layout.need(24);
+    const labelLines=wrapText(label,layout.regular,KIT_REGULAR,9,100);
+    const extra=Math.max(24,labelLines.length*11+4);
+    layout.need(labelLines.length*11+extra);
     layout.text(label,{size:9,x:MARGIN,maxWidth:100});
     layout.rect(155,layout.y-27,300,10,COLORS.light);
     layout.rect(155,layout.y-27,Math.max(2,(value/max)*300),10,COLORS.blue);
     layout.page.drawText(String(value),{x:465,y:layout.y-9,size:9,font:layout.bold,color:color(COLORS.dark)});
-    layout.y-=24;
+    layout.y-=extra;
   }
   layout.space(10);
   const categories=Object.entries(input.summary.by_category)
