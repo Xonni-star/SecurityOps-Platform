@@ -1,5 +1,5 @@
 import type {AuthUser} from '../types/models.js';
-import {effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {effectivePermissionScope,normalizePermissionGrants,type PermissionScope} from '../types/authorization.js';
 import {
   REPORTING_KEY_FLAGS,REPORTING_SOON_DAYS,REPORTING_TIMEZONE,
   type ReportingKeyFlag,
@@ -64,6 +64,33 @@ export const REPORTING_MODULE_PERMISSIONS:Record<ReportingModuleSlug,string>={
   measures:'operations_measures:read',
   audit:'audit:read',
 };
+/**
+ * Maschinenlesbare Berechtigungsmatrix aller 13 Module. Die Werte entsprechen
+ * den Scope-Regeln der jeweiligen Fachmodule. `own` bleibt überall ausgeschlossen:
+ * Der zentrale SQL-Vertrag kennt keinen Owner-Filter, und `resource_owners`
+ * existiert nur für Objekte/Geräte, nicht für die hier zusammengeführten
+ * Fachdatensätze. Ein `own`-Grant würde sonst fälschlich mandantenweit lesen.
+ */
+export const REPORTING_MODULE_SCOPES:Record<ReportingModuleSlug,PermissionScope[]>={
+  schedule:['tenant','site','system'],
+  qualifications:['tenant','site','system'],
+  documents:['tenant','site','system'],
+  retention:['tenant','site','system'],
+  keys:['tenant','site','system'],
+  handover:['tenant','site','system'],
+  maintenance:['tenant','site','system'],
+  incidents:['tenant','site','system'],
+  alarms:['tenant','site','system'],
+  // Kunden- und Zeiterfassungs-Routen erlauben keinen Site-Scope; das Reporting
+  // darf hier nicht weiter lesen als das Fachmodul.
+  customers:['tenant','system'],
+  worktime:['tenant','system'],
+  measures:['tenant','site','system'],
+  // Auditsitzungen tragen keinen Objektbezug. Ein Site-Scope könnte hier nur
+  // leere Ergebnisse erzeugen und würde fachlich eine falsche Sicherheit suggerieren.
+  audit:['tenant','system'],
+};
+
 export type ReportingFormat='csv'|'pdf'|'xlsx';
 export type ReportingSort='occurred_at'|'label'|'status';
 
@@ -458,6 +485,7 @@ const SNAPSHOT_SQL:Partial<Record<ReportingModuleSlug,(context:SnapshotContext)=
       NULL::uuid AS site_id,NULL::uuid AS customer_id,employee_id,ARRAY[employee_id] AS employee_ids,
       (${stichtag}::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
       details,false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst,
+      false::boolean AS flag_ungeklaert,
       CASE WHEN status IN ('gueltig','bald faellig') THEN (valid_until-${stichtag}) ELSE NULL END AS metric,
       'Tage bis Ablauf' AS metric_label
     FROM bewertet`;
@@ -473,6 +501,7 @@ const SNAPSHOT_SQL:Partial<Record<ReportingModuleSlug,(context:SnapshotContext)=
       jsonb_build_object('Gueltig ab',to_char(d.valid_from,'YYYY-MM-DD'),
         'Gueltig bis',to_char(d.valid_until,'YYYY-MM-DD')) AS details,
       false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst,
+      false::boolean AS flag_ungeklaert,
       (d.valid_until-${stichtag}) AS metric,'Tage' AS metric_label
       FROM dms_documents d
       WHERE d.tenant_id=$1 AND d.document_status='active' AND d.valid_until IS NOT NULL`;
@@ -480,20 +509,67 @@ const SNAPSHOT_SQL:Partial<Record<ReportingModuleSlug,(context:SnapshotContext)=
   keys:({asOf})=>{
     const stichtag=`'${asOf}'::date`;
     const tagesende=`((${stichtag}+1)::timestamp AT TIME ZONE 'Europe/Berlin')`;
-    return `WITH bewertet AS (
+    // Der Stichtag wird ausschließlich aus den vorhandenen, unveränderlichen
+    // Ereignissen rekonstruiert. Aktuelle Stammdatenfelder der keys-Tabelle
+    // dürfen den historischen Zustand nicht verfälschen. Wo keine Ereignisse
+    // bis zum Stichtag vorliegen, bleibt der Zustand bewusst ungeklärt.
+    return `WITH vorhanden AS (
+      SELECT tenant_id,key_id FROM key_movements
+      WHERE tenant_id=$1 AND created_at<${tagesende}
+      GROUP BY tenant_id,key_id
+      UNION
+      SELECT tenant_id,id AS key_id FROM keys
+      WHERE tenant_id=$1 AND created_at<${tagesende}
+    ),
+    letzte_bewegung AS (
+      SELECT DISTINCT ON (tenant_id,key_id)
+        tenant_id,key_id,to_status::text AS bewegungsstatus,
+        holder_user_id,holder_employee_id,created_at AS bewegungszeit,id::text AS bewegungs_id
+      FROM key_movements
+      WHERE tenant_id=$1 AND created_at<${tagesende}
+      ORDER BY tenant_id,key_id,created_at DESC,id DESC
+    ),
+    letzte_ausgabe AS (
+      SELECT DISTINCT ON (tenant_id,key_id)
+        tenant_id,key_id,due_at,created_at AS ausgegeben_am,id::text AS ausgabe_id
+      FROM key_receipts
+      WHERE tenant_id=$1 AND kind='issue' AND created_at<${tagesende}
+      ORDER BY tenant_id,key_id,created_at DESC,id DESC
+    ),
+    letzte_rueckgabe AS (
+      SELECT DISTINCT ON (tenant_id,key_id)
+        tenant_id,key_id,created_at AS zurueckgegeben_am,id::text AS rueckgabe_id
+      FROM key_receipts
+      WHERE tenant_id=$1 AND kind='return' AND created_at<${tagesende}
+      ORDER BY tenant_id,key_id,created_at DESC,id DESC
+    ),
+    bewertet AS (
       SELECT k.*,
         CASE
-          WHEN k.status IN ('lost','blocked','deactivated') THEN k.status
-          WHEN k.status IN ('issued','overdue') AND k.due_at IS NULL THEN 'issued'
-          WHEN k.status IN ('issued','overdue') AND k.due_at<${tagesende} THEN 'overdue'
-          WHEN k.status IN ('issued','overdue') THEN 'issued'
-          ELSE k.status END AS anzeigestatus,
+          WHEN b.key_id IS NULL THEN NULL::text
+          WHEN b.bewegungsstatus IN ('lost','blocked','deactivated') THEN b.bewegungsstatus
+          WHEN b.bewegungsstatus IN ('issued','overdue') AND a.due_at IS NULL THEN 'issued'
+          WHEN b.bewegungsstatus IN ('issued','overdue') AND a.due_at<${tagesende} THEN 'overdue'
+          WHEN b.bewegungsstatus IN ('issued','overdue') THEN 'issued'
+          ELSE b.bewegungsstatus END AS anzeigestatus,
+        b.holder_user_id AS historischer_halter_user,
+        b.holder_employee_id AS historischer_halter_mitarbeiter,
+        a.due_at AS historische_faelligkeit,
+        a.ausgegeben_am,r.zurueckgegeben_am,
+        (b.key_id IS NULL OR EXISTS (SELECT 1 FROM key_loss_reports l
+          WHERE l.tenant_id=k.tenant_id AND l.key_id=k.id AND l.reported_at IS NOT NULL
+            AND l.reported_at<${tagesende} AND l.status='closed' AND l.updated_at>=${tagesende})) AS zustand_ungeklaert,
         zustand.condition AS letzter_zustand,
         inv.found AS inventur_gefunden,
         inv.expected_present AS inventur_erwartet,
         EXISTS (SELECT 1 FROM key_loss_reports l WHERE l.tenant_id=k.tenant_id AND l.key_id=k.id
-          AND l.status<>'closed' AND l.lost_at<${tagesende}) AS offene_verlustmeldung
+          AND l.status<>'closed' AND l.lost_at<${tagesende}
+          AND l.reported_at IS NOT NULL AND l.reported_at<${tagesende}) AS offene_verlustmeldung
       FROM keys k
+      JOIN vorhanden v ON v.tenant_id=k.tenant_id AND v.key_id=k.id
+      LEFT JOIN letzte_bewegung b ON b.tenant_id=k.tenant_id AND b.key_id=k.id
+      LEFT JOIN letzte_ausgabe a ON a.tenant_id=k.tenant_id AND a.key_id=k.id
+      LEFT JOIN letzte_rueckgabe r ON r.tenant_id=k.tenant_id AND r.key_id=k.id
       LEFT JOIN LATERAL (
         SELECT i.actual_condition,i.found,i.expected_present
         FROM key_inventory_check_items i
@@ -518,23 +594,31 @@ const SNAPSHOT_SQL:Partial<Record<ReportingModuleSlug,(context:SnapshotContext)=
     )
     SELECT k.id::text AS id,concat_ws(' · ',k.key_code,k.label) AS label,
       k.anzeigestatus AS status,k.site_id,NULL::uuid AS customer_id,
-      k.holder_employee_id AS employee_id,
-      COALESCE(array_remove(ARRAY[k.holder_employee_id,k.responsible_employee_id]::uuid[],NULL),'{}'::uuid[]) AS employee_ids,
+      k.historischer_halter_mitarbeiter AS employee_id,
+      COALESCE(array_remove(ARRAY[k.historischer_halter_mitarbeiter,k.responsible_employee_id]::uuid[],NULL),'{}'::uuid[]) AS employee_ids,
       (${stichtag}::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
-      jsonb_build_object('Typ',k.key_type,'Ausgabe',to_char(k.issued_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
-        'Rueckgabe',to_char(k.returned_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
-        'Faellig',to_char(k.due_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+      jsonb_build_object('Typ',k.key_type,
+        'Ausgabe',to_char(k.ausgegeben_am AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+        'Rueckgabe',to_char(k.zurueckgegeben_am AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+        'Faellig',to_char(k.historische_faelligkeit AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
         'Letzter Zustand',k.letzter_zustand,
         'Inventur gefunden',CASE WHEN k.inventur_erwartet IS NULL THEN NULL ELSE k.inventur_gefunden END,
-        'Halter',COALESCE(u.email,e.name),'Verantwortlich',er.name) AS details,
+        'Halter am Stichtag',COALESCE(u.email,e.name),
+        'Verantwortlich (aktueller Stamm)',er.name,
+        'Objekt (aktueller Stamm)',k.site_id::text,
+        'Historische Rekonstruktion',CASE WHEN k.zustand_ungeklaert
+          THEN 'unvollständig – Ereignisse oder Verlustmeldungsverlauf bis zum Stichtag unvollständig'
+          ELSE 'aus Schlüsselereignissen bis zum Stichtag' END) AS details,
       NULL::numeric AS metric,NULL::text AS metric_label,
       COALESCE(k.letzter_zustand='nonfunctional',false) AS flag_defekt,
-      COALESCE(k.anzeigestatus IN ('issued','overdue') AND k.holder_user_id IS NULL AND k.holder_employee_id IS NULL,false) AS flag_ohne_halter,
+      COALESCE(k.anzeigestatus IN ('issued','overdue') AND k.historischer_halter_user IS NULL
+        AND k.historischer_halter_mitarbeiter IS NULL,false) AS flag_ohne_halter,
       COALESCE(k.anzeigestatus='lost' OR k.offene_verlustmeldung
-        OR (k.inventur_erwartet=true AND k.inventur_gefunden=false),false) AS flag_vermisst
+        OR (k.inventur_erwartet=true AND k.inventur_gefunden=false),false) AS flag_vermisst,
+      COALESCE(k.zustand_ungeklaert,false) AS flag_ungeklaert
     FROM bewertet k
-    LEFT JOIN users u ON u.tenant_id=k.tenant_id AND u.id=k.holder_user_id
-    LEFT JOIN employees e ON e.tenant_id=k.tenant_id AND e.id=k.holder_employee_id
+    LEFT JOIN users u ON u.tenant_id=k.tenant_id AND u.id=k.historischer_halter_user
+    LEFT JOIN employees e ON e.tenant_id=k.tenant_id AND e.id=k.historischer_halter_mitarbeiter
     LEFT JOIN employees er ON er.tenant_id=k.tenant_id AND er.id=k.responsible_employee_id`;
   },
 };
@@ -551,7 +635,8 @@ function resolvedModuleSql(slug:ReportingModuleSlug,filters:ReportingFilters){
   // gemeinsame Filter- und Aggregationsvertrag für alle Module identisch ist.
   const inner=snapshot
     ?raw
-    :`SELECT f.*,false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst FROM (${raw}) f`;
+    :`SELECT f.*,false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst,
+       false::boolean AS flag_ungeklaert FROM (${raw}) f`;
   return `WITH fachdaten AS (${inner}),
   aufgeloest AS (
     SELECT f.*,
@@ -580,7 +665,7 @@ function resolvedModuleSql(slug:ReportingModuleSlug,filters:ReportingFilters){
   )
   SELECT id,label,status,scope_site_id AS site_id,scope_customer_id AS customer_id,
     employee_id,employee_ids,occurred_at,details,metric,metric_label,
-    flag_defekt,flag_ohne_halter,flag_vermisst
+    flag_defekt,flag_ohne_halter,flag_vermisst,flag_ungeklaert
   FROM aufgeloest`;
 }
 
@@ -602,6 +687,7 @@ export interface ReportingRow {
   flag_defekt?:boolean;
   flag_ohne_halter?:boolean;
   flag_vermisst?:boolean;
+  flag_ungeklaert?:boolean;
   total?:number;
 }
 
@@ -677,7 +763,8 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   }
   const flagClause=(parameter:string)=>`(${parameter}::text='defekt' AND n.flag_defekt
       OR ${parameter}::text='ohne_halter' AND n.flag_ohne_halter
-      OR ${parameter}::text='vermisst' AND n.flag_vermisst)`;
+      OR ${parameter}::text='vermisst' AND n.flag_vermisst
+      OR ${parameter}::text='ungeklaert' AND n.flag_ungeklaert)`;
   clauses.push(filters.flag?flagClause('$14'):'($14::text IS NULL)');
   clauses.push(filters.secondaryFlag?flagClause('$18'):'($18::text IS NULL)');
   if((slug==='documents'||slug==='retention')&&!customerDocumentsVisible){
@@ -693,7 +780,7 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   SELECT count(*) OVER()::integer AS total,
     f.id,f.label,f.status,f.site_id,f.customer_id,f.employee_id,f.employee_ids,f.occurred_at,
     s.name AS site_name,dc.name AS customer_name,e.name AS employee_name,
-    f.details,f.metric,f.metric_label,f.flag_defekt,f.flag_ohne_halter,f.flag_vermisst
+    f.details,f.metric,f.metric_label,f.flag_defekt,f.flag_ohne_halter,f.flag_vermisst,f.flag_ungeklaert
   FROM filtered f
   LEFT JOIN sites s ON s.tenant_id=$1 AND s.id=f.site_id
   LEFT JOIN employees e ON e.tenant_id=$1 AND e.id=f.employee_id
@@ -722,7 +809,8 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
       COALESCE(SUM((details->>'Zugewiesene Mitarbeiter')::numeric),0) AS zuweisungen,
       COALESCE(SUM(CASE WHEN flag_defekt THEN 1 ELSE 0 END),0)::integer AS defekt,
       COALESCE(SUM(CASE WHEN flag_ohne_halter THEN 1 ELSE 0 END),0)::integer AS ohne_halter,
-      COALESCE(SUM(CASE WHEN flag_vermisst THEN 1 ELSE 0 END),0)::integer AS vermisst
+      COALESCE(SUM(CASE WHEN flag_vermisst THEN 1 ELSE 0 END),0)::integer AS vermisst,
+      COALESCE(SUM(CASE WHEN flag_ungeklaert THEN 1 ELSE 0 END),0)::integer AS ungeklaert
     FROM filtered GROUP BY status
   )
   SELECT COALESCE(SUM(anzahl),0)::integer AS total,
@@ -733,7 +821,8 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
     COALESCE(SUM(defekt),0)::integer AS flag_defekt,
     COALESCE(SUM(ohne_halter),0)::integer AS flag_ohne_halter,
     COALESCE(SUM(vermisst),0)::integer AS flag_vermisst,
-    COALESCE(jsonb_object_agg(status,anzahl),'{}'::jsonb) AS statuses
+    COALESCE(SUM(ungeklaert),0)::integer AS flag_ungeklaert,
+    COALESCE(jsonb_object_agg(COALESCE(status,'ungeklaert'),anzahl),'{}'::jsonb) AS statuses
   FROM grouped`;
   const groupedText=(dimension:string)=>`WITH normalized AS (${inner}),
   filtered AS (

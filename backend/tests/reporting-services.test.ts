@@ -106,7 +106,7 @@ describe('reporting services',()=>{
       statuses:{unbesetzt:2,besetzt:8,approved:10,open:3,gueltig:10,done:4},
     }]});
     const dashboard=await reportingDashboard(filters,'11111111-1111-4111-8111-111111111111',null,false,run);
-    expect(dashboard.kpis).toHaveLength(26);
+    expect(dashboard.kpis).toHaveLength(27);
     expect(dashboard.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
     const staffQuote=dashboard.kpis.find(kpi=>kpi.id==='besetzungsquote');
     expect(staffQuote).toMatchObject({value:80,unit:'%',module:'schedule',trend:'flat'});
