@@ -303,8 +303,12 @@ Die vorstehend offen markierten Punkte sind nicht unter „erfolgreich“ zu ver
 
 ## 17. Commit-ID
 
-Implementierungs-Commit: `TODO_IMPLEMENTATION_COMMIT`
+Implementierungs-Commit: `7437ac3e23490d18869c3e9fdfda62854cbbb6dd`
+
+Kurzform: `7437ac3`. Der anschließende, reine Metadaten-Commit ergänzt lediglich diese Angaben und die PR-Nummer im Bericht.
 
 ## 18. PR-Nummer
 
-`TODO_PR_NUMBER` (`feature/reporting-final-security-audit` → `master`)
+PR #78: `feature/reporting-final-security-audit` → `master`
+
+URL: https://github.com/Xonni-star/SecurityOps-Platform/pull/78
