@@ -3,7 +3,8 @@
 **Datum:** 2026-11-29  
 **Branch:** `feature/watchbook-professionalization`  
 **Ausgangsbasis:** `origin/master` `9465861`  
-**PR:** noch nicht erstellt; kein Merge ohne Freigabe  
+**Commit:** `825e03d`  
+**PR:** [#84](https://github.com/Xonni-star/SecurityOps-Platform/pull/84) offen; kein Merge ohne Freigabe  
 **Abgrenzung:** Der offene P33-PR [#83](https://github.com/Xonni-star/SecurityOps-Platform/pull/83) wurde nicht verändert oder gemergt. `iptv-android/` ist unversioniert und wird nicht Teil dieses Changesets.
 
 ## 1. Ziel und Vorgehen
@@ -99,7 +100,7 @@ Geänderte bzw. neue Dateien dieses Changesets:
 - Tests: `backend/tests/watchbook.test.ts`, `backend/tests/watchbook-integrity.test.ts`, `backend/tests/watchbook.integration.test.ts`, `backend/tests/watchbook-routes.test.ts`, `frontend/tests/watchbook.test.tsx`, `e2e/watchbook.spec.ts`
 - Doku: dieser Bericht
 
-Die Änderungen sind zum Zeitpunkt dieses Berichts noch nicht committet und der Branch noch nicht gepusht. Ein PR wird vorbereitet, aber ohne Freigabe nicht gemergt. `iptv-android/` bleibt ausdrücklich ausgeschlossen.
+Die Änderungen wurden als `825e03d` committet und auf `origin/feature/watchbook-professionalization` gepusht. PR [#84](https://github.com/Xonni-star/SecurityOps-Platform/pull/84) ist offen und wartet auf Review; ein Merge erfolgt ohne Freigabe nicht. `iptv-android/` bleibt ausdrücklich ausgeschlossen.
 
 ## 7. Fazit
 
