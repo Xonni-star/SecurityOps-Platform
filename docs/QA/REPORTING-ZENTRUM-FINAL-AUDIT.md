@@ -23,6 +23,7 @@
 | F-09 | A11y | KPI-`aria-label` verdeckte den vollständig sichtbaren Transparenztext; Chart-Zeilen hatten einen `aria-label`, der den sichtbaren Text nicht enthielt; Sidebar-Gruppenlabels hatten 4,18:1 Kontrast. | Lighthouse `label-content-name-mismatch` und `color-contrast`; Screenreaderinkonsistenz. | KPI-`aria-label` entfernt; Chart-`aria-label` entfernt und Kontext in `title` verlagert; `.nav-label`-Farbe auf `#8ea3bb` (6,12:1). |
 | F-10 | SEO | `/robots.txt` wurde vom SPA-Fallback als HTML ausgeliefert. | Lighthouse SEO 0,8. | `frontend/public/robots.txt` mit `Disallow: /` ergänzt. |
 | F-11 | E2E | Der KPI-Drilldown-Test las einen entfernten `aria-label`; danach wurde versehentlich das Modul-*Kürzel* statt des Slugs aus dem sichtbaren Text geprüft. | E2E war nach A11y-Änderung rot. | Test prüft jetzt URL-`modul=` und Sichtbarkeit des Detailbereichs; die KPI-Zuordnung ist zusätzlich durch Unit-Tests abgesichert. |
+| F-12 | CI/Docker | `frontend/tests/reports.test.tsx` nutzte `Array.prototype.at()`, das bei `lib: ES2020` nicht zur Verfügung steht. Im lokalen inkrementellen `tsc -b` war der Fehler durch den vorhandenen `tsconfig.tsbuildinfo` maskiert; der frische Docker-Build scheiterte in `browser-e2e` und `production-compose`. | Zwei PR-Checks waren rot, obwohl lokal grün gemeldet wurde. | `.at(-1)` durch Indexzugriff ersetzt; `tsc -b --force` und `npm run typecheck` laufen jetzt auch ohne inkrementellen Cache grün. |
 
 ## Änderungen
 
@@ -117,6 +118,7 @@
 | Prüfung | Ergebnis |
 |---|---|
 | `npm run typecheck` | grün |
+| `npx tsc -b --force` (Frontend, ohne inkrementellen Cache) | grün |
 | `npm run lint` | grün |
 | `POSTGRES_TEST_DATABASE_URL=… npm test -w backend -- --runInBand` | **88 Suites / 880 Tests grün** |
 | davon `reporting-center.integration.test.ts` | **10/10 grün** |

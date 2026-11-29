@@ -184,7 +184,8 @@ describe('Reporting-Zentrum',()=>{
     fireEvent.change(screen.getByLabelText('Von'),{target:{value:'2026-10-01'}});
     fireEvent.click(screen.getByRole('button',{name:'Filter anwenden'}));
     await vi.waitFor(()=>expect(pushState).toHaveBeenCalled());
-    const pushed=String(pushState.mock.calls.at(-1)?.[2]);
+    const calls=pushState.mock.calls;
+    const pushed=String(calls[calls.length-1]?.[2]);
     expect(pushed).toContain('von=2026-10-01');
     setUrl('?von=2026-09-01&bis=2026-09-30&modul=documents');
     window.dispatchEvent(new PopStateEvent('popstate'));
