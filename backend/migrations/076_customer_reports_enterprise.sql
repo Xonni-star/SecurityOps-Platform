@@ -92,10 +92,10 @@ CREATE POLICY tenant_isolation ON customer_portal_access
 -- Sie gewährt weder interne Berichtsrechte noch Exportrechte.
 ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE users ADD CONSTRAINT users_role_check
-  CHECK (role IN ('admin','operator','viewer','superadmin','customer_portal_user'));
+  CHECK (role IN ('admin','operator','viewer','superadmin','customer_portal_user','reporting_manager'));
 ALTER TABLE role_permissions DROP CONSTRAINT IF EXISTS role_permissions_role_check;
 ALTER TABLE role_permissions ADD CONSTRAINT role_permissions_role_check
-  CHECK (role IN ('admin','operator','viewer','superadmin','customer_portal_user'));
+  CHECK (role IN ('admin','operator','viewer','superadmin','customer_portal_user','reporting_manager'));
 
 INSERT INTO role_permissions(role, permission_id, scope)
   SELECT 'customer_portal_user', id, 'tenant' FROM permissions
