@@ -848,9 +848,16 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   filtered AS (
     SELECT n.* FROM normalized n ${filterSql}
   )
-  SELECT f.site_id::text AS site_id,COALESCE(s.name,'Ohne Objekt') AS label,COUNT(*)::integer AS value
+  SELECT f.site_id::text AS key,f.site_id::text AS site_id,COALESCE(s.name,'Ohne Objekt') AS label,COUNT(*)::integer AS value
   FROM filtered f LEFT JOIN sites s ON s.tenant_id=$1 AND s.id=f.site_id
   GROUP BY f.site_id,s.name ORDER BY value DESC, label ASC LIMIT 100`),
+    customerText:compact(`WITH normalized AS (${inner}),
+  filtered AS (
+    SELECT n.* FROM normalized n ${filterSql}
+  )
+  SELECT f.customer_id::text AS key,COALESCE(dc.name,'Ohne Kunde') AS label,COUNT(*)::integer AS value
+  FROM filtered f LEFT JOIN customers dc ON dc.tenant_id=$1 AND dc.id=f.customer_id
+  GROUP BY f.customer_id,dc.name ORDER BY value DESC, label ASC LIMIT 100`),
     categoryText:compact(groupedText(REPORTING_CATEGORY_SQL)),
     values,countValues:compactValues,aggregateValues:compactValues,
   };
