@@ -95,4 +95,4 @@ Einschränkungen: Der asynchrone Integritätslauf ist prozesslokal (`setImmediat
 
 ## 12 Abschluss und PR
 
-Die Kundenberichtskette ist vollständig abgesichert und produktionsreif: Backend, Frontend, Exporte, RBAC, Audit, Migration und QA sind konsistent. PR #80 wurde zwischenzeitlich gemergt; P23 wird als Follow-up-PR desselben Branches ausgeliefert und verweist auf #80. Abschließender PR-Link: <<PR_LINK>>.
+Die Kundenberichtskette ist vollständig abgesichert und produktionsreif: Backend, Frontend, Exporte, RBAC, Audit, Migration und QA sind konsistent. PR #80 wurde zwischenzeitlich gemergt; P23 wird als Follow-up-PR desselben Branches ausgeliefert und verweist auf #80. Abschließender PR: [PR #81 – Kundenberichte: Portal-, Integritäts- und Exportkette absichern (P23-Follow-up zu #80)](https://github.com/Xonni-star/SecurityOps-Platform/pull/81).
