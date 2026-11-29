@@ -365,6 +365,7 @@ const domainLabels: Record<StatusDomain, Record<string, string>> = {
     operator: 'Disponent',
     viewer: 'Betrachter',
     reporting_manager: 'Reporting-Verantwortlicher',
+    watchbook_object_lead: 'Objektleitung (Wachbuch)',
   },
   channel: {
     in_app: 'In-App',
