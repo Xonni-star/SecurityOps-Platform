@@ -7,6 +7,7 @@ import {pdfReportLines} from '../services/pdf.js';
 import {customerReportDayRange} from '../services/customer-report-domain.js';
 import {csvCell} from '../services/reporting-domain.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {portalIdentity} from './customer-report-center.js';
 
 const uuid=z.string().uuid();
 const reportKind=z.enum(['control-walks','watchbook','alarms','incidents']);
@@ -94,8 +95,14 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
     const from=typeof req.query.from==='string'?new Date(req.query.from):new Date(Date.now()-30*86400000);
     const to=typeof req.query.to==='string'?new Date(req.query.to):new Date();
     const siteId=typeof req.query.site_id==='string'?uuid.parse(req.query.site_id):undefined;
-    const customerId=typeof req.query.customer_id==='string'?uuid.parse(req.query.customer_id):undefined;
+    let customerId=typeof req.query.customer_id==='string'?uuid.parse(req.query.customer_id):undefined;
     if(Number.isNaN(from.valueOf())||Number.isNaN(to.valueOf())||from>to)throw Object.assign(new Error('Ungültiger Zeitraum'),{status:400});
+    const identity=portal?await portalIdentity(req):null;
+    if(identity&&!identity.internal){
+      if(customerId&&customerId!==identity.customerId)throw Object.assign(new Error('Kein Zugriff auf diesen Kunden'),{status:403});
+      if(!identity.customerId)throw Object.assign(new Error('Kein aktiver Kundenportalzugang vorhanden'),{status:403});
+      customerId=identity.customerId;
+    }
     const permission=portal?'customer_portal:read':'customer_reports:export';
     const scope=scopeSite(req,siteId,permission);
     let siteIds:string[]|undefined;
@@ -116,6 +123,12 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
       siteIds=siteIds?siteIds.filter(id=>permitted.has(id)):(req.user!.siteIds??[]);
       if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
       if(customerId&&siteIds.length===0)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
+    }
+    if(identity&&!identity.internal){
+      const permitted=new Set(identity.siteIds);
+      siteIds=siteIds?siteIds.filter(id=>permitted.has(id)):[...permitted];
+      if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
+      if(!siteIds.length)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
     }
     const released=portal?await releasedPortalRows(req,kind,from,to,customerId,siteId):null;
     const rows=released?released.rows:await rowsFor(req,kind,from,to,siteId,siteIds);
