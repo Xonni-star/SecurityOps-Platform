@@ -473,6 +473,25 @@ describe('Kundenberichtswesen – API',()=>{
     expect(bytes.subarray(xrefOffset,xrefOffset+4).toString()).toBe('xref');
   });
 
+  it('hält den vollständigen Titel im Kopf eines per Route exportierten PDFs',async()=>{
+    const title='Sicherheitsnachweis über Kontrollgänge und Einsatzereignisse mit erweiterter Dokumentation der Prüfergebnisse inklusive Sonderzeichen ÄÖÜ ß € für Q4';
+    activeRelease=release({title,status:'approved',approved_by:approver,
+      approved_at:'2026-11-28T10:00:00.000Z'});
+    const response=await request(app).get(`/api/v1/customer-reports/releases/${releaseId}/export?format=pdf`)
+      .set('Cookie','securityops_session=opaque').responseType('blob');
+    expect(response.status).toBe(200);
+    const pdf=await extractPdfText(Buffer.from(response.body));
+    const header=pdf.segments.filter(segment=>segment.y>770&&segment.font.includes('DejaVuSans-Bold')
+      &&segment.size<=9&&!/^Seite \d+ von \d+$/.test(segment.text));
+    expect(header.some(segment=>segment.text.includes('ÄÖÜ ß €'))).toBe(true);
+    expect(pdf.pages[0]).toContain('ÄÖÜ ß €');
+    const pageNumberX=Math.min(...pdf.segments.filter(segment=>/^Seite \d+ von \d+$/.test(segment.text))
+      .map(segment=>segment.x));
+    expect(Math.max(...header.map(segment=>segment.x+segment.width))).toBeLessThan(pageNumberX);
+    for(let page=1;page<=pdf.pageCount;page++)
+      expect(header.some(segment=>segment.page===page)).toBe(true);
+  });
+
   it('schreibt Management-Kennzahlen und Fingerprint in den XLSX-Export',async()=>{
     activeRelease=release({status:'approved',approved_by:approver,approved_at:'2026-11-28T10:00:00.000Z'});
     const response=await request(app).get(`/api/v1/customer-reports/releases/${releaseId}/export?format=xlsx`)
@@ -755,7 +774,7 @@ describe('Kundenberichtswesen – API',()=>{
       status:'running',checked:0,unchecked:1,complete:false,
       run_id:'00000000-0000-4000-8000-0000000000b3',
     }));
-    expect(overview.body.completeness_label).toBe('Datenfeld-Vollständigkeit = Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.');
+    expect(overview.body.completeness_label).toBe('Datenfeld-Vollständigkeit = Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.');
     expect(overview.body.metric_definitions.offene_berichtsprozesse).toContain('Entwurf');
     expect(overview.body.metric_definitions.nicht_abgeschlossene_nachweise).toContain('Status');
     expect(overview.body.metric_definitions.abgeschlossene_nachweise).toContain('abgeschlossenen Statuswerten');

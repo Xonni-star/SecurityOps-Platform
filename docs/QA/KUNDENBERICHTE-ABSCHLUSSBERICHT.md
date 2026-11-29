@@ -32,7 +32,7 @@ Es gibt keinen `maxLines`-Parameter und keine Ellipsen mehr. `wrapText()` umbroc
 
 ## 6. Eindeutige Kennzahlen
 
-Die Managementübersicht und die UI verwenden jetzt `Offene Berichtsprozesse`, `Nicht abgeschlossene Nachweise`, `Abgeschlossene Nachweise` und `Auffällige Nachweise`. `metric_definitions` wurden auf die neuen Keys `offene_berichtsprozesse`, `nicht_abgeschlossene_nachweise`, `abgeschlossene_nachweise` und `auffällig` umgestellt. `completeness_percent` heißt `Datenfeld-Vollständigkeit` und wird exakt erklärt mit „Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.“ Diese Bezeichnung und Erläuterung erscheinen auch in PDF und XLSX.
+Die Managementübersicht und die UI verwenden jetzt `Offene Berichtsprozesse`, `Nicht abgeschlossene Nachweise`, `Abgeschlossene Nachweise` und `Auffällige Nachweise`. `metric_definitions` wurden auf die neuen Keys `offene_berichtsprozesse`, `nicht_abgeschlossene_nachweise`, `abgeschlossene_nachweise` und `auffällig` umgestellt. `completeness_percent` heißt `Datenfeld-Vollständigkeit` und wird exakt erklärt mit „Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.“ Diese Bezeichnung und Erläuterung erscheinen auch in PDF und XLSX.
 
 ## 7. Serverseitige Portal-Pagination
 
@@ -73,3 +73,38 @@ Die Portalzugriffsliste benötigt weiterhin `account_security:manage` mit Tenant
 ## 12. Produktionsbereitschaft
 
 Die fachlichen und technischen Prüfungen sind grün; PDF und XLSX wurden anhand echter erzeugter Dateien verifiziert, nicht nur anhand von Mocks. Die Änderungen sind additiv bzw. ersetzen ausschließlich die verlustbehafteten Export- und Paginationsteile. Nach PR-Review und vollständig grüner CI ist der Stand für die Integration in den Regelbetrieb geeignet. Ein Produktions-Rollout sollte wie bisher über den bestehenden Compose-/Migrationsprozess und mit bestätigter CI erfolgen; ohne diese Freigabe bleibt der Stand eine geprüfte, noch nicht ausgerollte Änderung.
+
+## 13. P33 – PDF-Layoutoptimierung
+
+Branch: `feature/customer-reports-pdf-layout-p33` · Basis: `origin/master` `9465861` (Merge von PR #82) · PR: [#83](https://github.com/Xonni-star/SecurityOps-Platform/pull/83) (offen, nicht gemergt). P33 baut auf dem gemergten P32-Stand auf, arbeitet nicht im alten P32-Branch und verändert keine Migrationen, kein Datenmodell und keine Abhängigkeiten.
+
+### 13.1 Kopfzeilen und Seitenzahlen
+
+`headerGeometry()` misst den Titel mit derselben eingebetteten Bold-Schrift und derselben Schriftgröße, mit der er gezeichnet wird. Für Titel und Seitenzahl sind getrennte horizontale Bereiche reserviert: Der Titelbereich endet 16 pt vor dem gemessenen Seitenzahltext. Die Schriftgröße wird von 9 pt bis 7 pt reduziert, wenn der Titel mehr als vier Zeilen benötigt; danach wächst die Kopfzeilenhöhe dynamisch und verschiebt den Body-Anfang kontrolliert nach unten. Der Titel wird vollständig gezeichnet, nicht gekürzt, mit Ellipsen oder hart abgeschnittenen Zeilen. Alle Zeilen bleiben innerhalb des dunklen Kopfzeilenbereichs. Die Seitenzahl wird mit `widthOfTextAtSize()` rechtsbündig gemessen und läuft auch bei mehrstelligen Seitenzahlen nicht in den Titel oder über den rechten Rand. Die Kopfzeile wird pro Seite aus der gespeicherten Geometrie gezeichnet; Abschnittswechsel (Deckblatt, Management-Zusammenfassung, Verteilung, Nachweisdetails) behalten das bestehende Verhalten, Folgeseiten derselben Tabelle wiederholen ihren jeweiligen Kopfzeilentitel.
+
+### 13.2 KPI-Karten
+
+Die harte Begrenzung auf zwei Zeilen (`slice(0, 2)`) ist entfernt. `kpiCards()` misst Labels und Werte zeilenweise mit den eingebetteten Fonts, wählt für große Werte absteigend 18/16/14/12/10 pt und berechnet eine gemeinsame Kartenhöhe aus der tatsächlich längsten Kartenkolumnen. Die Trennlinie liegt unterhalb der letzten Wertzeile, nicht mehr bei einer festen y-Koordinate. Deckblatt und Management-Zusammenfassung übernehmen die berechnete Höhe; das frühere `layout.y += 82` entfällt. Auch die Statusverteilung reserviert jetzt Platz für mehrzeilige Labels wie `Reihenfolge abweichend`. Ein Test mit `12345678901`, `1234567890`, `123456789`, langem Statuswert und dem dreizeiligen Label `Nicht abgeschlossene Nachweise` prüft den vollständigen Text und die tatsächliche Linienposition im erzeugten PDF.
+
+### 13.3 Unicode und Grammatik
+
+Die DejaVu-Regular/Bold-Assets und ihre Einbettung bleiben unverändert. `ÄÖÜ äöü ß`, `€`, typografische Zeichen und weitere von DejaVu unterstützte europäische Zeichen bleiben verlustfrei und mit ToUnicode extrahierbar. Nicht vorhandene Glyphen werden sichtbar als `[U+XXXX]` markiert; ein Test mit `Å É Ð Ł Þ Ş Č Ž µ † ‡ • …`, CJK-Zeichen und einem Emoji prüft genau dieses Verhalten. Messung und Zeichnung verwenden dieselben Fontparameter. Die zentrale Konstante `COMPLETENESS_NOTE` lautet jetzt korrekt „Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.“ Die Tests in Backend und Frontend sowie dieser Bericht wurden nachgezogen. Der fachlich anders lautende Text in `customer-report-domain.ts` (`Anteil der Datensätzen ...` im Kontext eines anderen Feldes) blieb unverändert.
+
+### 13.4 Testsupport und tatsächlich ausgeführte Prüfungen
+
+`backend/tests/helpers/pdf-text.ts` extrahiert jetzt zusätzlich zu Text pro Seite die Segmentkoordinaten `x`, `y`, Schriftgröße, gemessene Breite und gezeichnete Linien aus dem echten Content-Stream. Die Prüfungen arbeiten mit real erzeugten PDF-Dateien, nicht mit geratenen Byte-Mustern.
+
+| Prüfung | Ergebnis |
+|---|---|
+| `npm test -w backend -- --runInBand tests/reporting-services.test.ts` | 20/20 grün, einschließlich neuer P33-Tests für langen/extremen Titel, Unicode und KPI-Geometrie |
+| `npm test -w backend -- --runInBand tests/customer-report-center.test.ts` | 34/34 grün, einschließlich neuem Route-Test für langen Titel und überarbeiteter Grammatikerwartung |
+| `npm test -w backend -- --runInBand --testPathPattern='customer-report|reporting-services'` | 4 Suites grün, 1 Suite übersprungen; 66 Tests grün, 6 übersprungen |
+| `npm test -w backend -- --runInBand` (vollständig) | 78/93 Suites grün, 862 Tests grün, 105 übersprungen, 0 fehlgeschlagen |
+| `npx vitest run tests/customer-reports.test.tsx` (Frontend) | 19/19 grün |
+| `npm run typecheck -w backend` | grün |
+| `npm run build -w backend` | grün |
+| `npm run lint` (Repository) | grün |
+
+### 13.5 Abgrenzung und bekannte Einschränkungen
+
+Es gibt keine neue Abhängigkeit, keine neue Migration, kein Redesign und keine Änderung an Exportlogik, Snapshots, SHA-256, Vier-Augen, Audit, Mandantentrennung, Portal-RBAC, CSV-Injection-Schutz oder XLSX-Langtexten. Pixelgenaue Bildvergleiche wurden nicht durchgeführt; die Layoutprüfung stützt sich auf extrahierten ToUnicode-Text und echte Content-Stream-Koordinaten. CJK-Zeichen werden mangels Glyphe sichtbar markiert statt gerendert. Ein PR wird vorbereitet, aber ohne Freigabe nicht gemergt.

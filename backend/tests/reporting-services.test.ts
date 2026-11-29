@@ -89,7 +89,7 @@ describe('reporting services',()=>{
         category:'Einsatz',label:longLabel,status:'Abgeschlossen',metric:1}],
       summary:{total:1,closed:1,open:0,notable:0,by_status:{Abgeschlossen:1},
         by_category:{Einsatz:1},by_site:{'Nordgebäude':1},completeness_percent:100,
-        completeness_note:'Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.'},
+        completeness_note:'Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.'},
       fingerprint:'a'.repeat(64),report_number:'BER-2026-001',release_status:'approved',
       report_version:2,snapshot_at:'2026-11-28T09:00:00.000Z',export_version:2,
     }));
@@ -99,10 +99,79 @@ describe('reporting services',()=>{
     expect(pdf.text).toContain('Datenstand 28.11.2026, 10:00 Uhr');
     expect(pdf.text).toContain('05.11.2026, 11:00 Uhr');
     expect(pdf.text).toContain('Datenfeld-Vollständigkeit: 100 %');
-    expect(pdf.text).toContain('Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.');
+    expect(pdf.text).toContain('Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.');
     expect(pdf.text).toContain('A'.repeat(400));
     expect(pdf.text).toContain('Ümlaut-Ende');
     expect(pdf.text).not.toContain('…');
+  });
+
+  it('hält lange Berichtstitel vollständig in der Kopfzeile und getrennt von der Seitenzahl',async()=>{
+    const title='Sicherheitsnachweis über ausgewählte Kontrollgänge und Einsatzereignisse mit erweiterter Dokumentation der mandantenübergreifenden Prüfergebnisse für das vierte Quartal 2026 inklusive Sonderzeichen ÄÖÜ ß €';
+    const pdf=await extractPdfText(await pdfCustomerReport({
+      title,kind_label:'Einsätze',customer_name:'Nordlicht GmbH',
+      from:'2026-11-01',to:'2026-11-28',
+      rows:[{occurred_at:'2026-11-05T10:00:00Z',site_name:'Objekt',category:'Einsatz',
+        label:'Prüfung',status:'Abgeschlossen',metric:1}],
+      summary:{total:1,closed:1,open:0,notable:0,by_status:{Abgeschlossen:1},
+        by_category:{Einsatz:1},by_site:{Objekt:1},completeness_percent:100,completeness_note:null},
+      fingerprint:'a'.repeat(64),
+    }));
+    // Der Titel steht im Body und zusätzlich in der Kopfzeile; jede Folgeseite
+    // behält eine Kopfzeile (mit dem Titel des jeweiligen Abschnitts).
+    const header=pdf.segments.filter(segment=>segment.y>770&&segment.font.includes('DejaVuSans-Bold')
+      &&segment.size<=9&&!/^Seite \d+ von \d+$/.test(segment.text));
+    for(let page=1;page<=pdf.pageCount;page++)
+      expect(header.some(segment=>segment.page===page)).toBe(true);
+    const titleHeader=header.filter(segment=>segment.text.startsWith('Sicherheitsnachweis'));
+    expect(titleHeader.length).toBeGreaterThan(0);
+    expect(pdf.pages[0]).toContain('mandantenübergreifenden');
+    expect(pdf.pages[0]).toContain('ÄÖÜ ß €');
+    const maxTitleRight=Math.max(...titleHeader.map(segment=>segment.x+segment.width));
+    const minPageNumberX=Math.min(...pdf.segments
+      .filter(segment=>/^Seite \d+ von \d+$/.test(segment.text)).map(segment=>segment.x));
+    expect(maxTitleRight).toBeLessThan(minPageNumberX);
+    const lowestHeaderY=Math.min(...header.map(segment=>segment.y));
+    const highestBodyY=Math.max(...pdf.segments
+      .filter(segment=>segment.page===1&&segment.y<770).map(segment=>segment.y));
+    expect(highestBodyY).toBeLessThan(lowestHeaderY);
+  });
+
+  it('verteilt außergewöhnliche Titelzeichen sichtbar und ohne Datenverlust',async()=>{
+    const source='Prüfung Å É Ð Ł Þ Ş Č Ž µ † ‡ • … 漢字 😀 ÄÖÜ äöü ß €';
+    const pdf=await extractPdfText(await pdfReportLines([source]));
+    for(const character of Array.from(source)){
+      if(character==='漢'||character==='字')continue;
+      expect(pdf.text).toContain(character);
+    }
+    // Nicht in DejaVu enthaltene Zeichen bleiben als sichtbare Codepunkte erhalten.
+    expect(pdf.text).toContain('[U+6F22][U+5B57]');
+    expect(pdf.text).not.toContain('??');
+  });
+
+  it('zeichnet lange KPI-Texte und große Werte vollständig ohne Linienkollision',async()=>{
+    const pdf=await extractPdfText(await pdfCustomerReport({
+      title:'KPI-Prüfung',kind_label:'Einsätze',customer_name:'Nordlicht GmbH',
+      from:'2026-11-01',to:'2026-11-28',
+      rows:[{occurred_at:'2026-11-05T10:00:00Z',site_name:'Objekt',category:'Einsatz',
+        label:'Prüfung',status:'Abgeschlossen',metric:1}],
+      summary:{total:1234567890,closed:123456789,open:12345678901,notable:1,
+        by_status:{Abgeschlossen:1},by_category:{Einsatz:1},by_site:{Objekt:1},
+        completeness_percent:100,completeness_note:null},
+      fingerprint:'a'.repeat(64),release_status:'Vier Augen geprüft und freigegeben',
+    }));
+    for(const token of ['Nicht','abgeschlossene','Nachweise','12345678901',
+      'Datenfeld-Vollständigkeit','1234567890','123456789','Freigabestatus',
+      'Vier Augen geprüft und freigegeben'])
+      expect(pdf.text).toContain(token);
+    expect(pdf.text).not.toContain('[U+');
+    const dividerY=Math.max(...pdf.lines.filter(line=>line.page===2&&line.y>550&&line.y<760)
+      .map(line=>line.y));
+    const kpiSegments=pdf.segments.filter(segment=>segment.page===2&&[
+      'Nachweise gesamt','Abgeschlossene','Nachweise','Nicht','abgeschlossene',
+      '1234567890','123456789','12345678901','Auffällige',
+    ].includes(segment.text));
+    expect(kpiSegments.length).toBeGreaterThan(0);
+    expect(Math.min(...kpiSegments.map(segment=>segment.y))).toBeGreaterThan(dividerY);
   });
 
   it('liefert die Gesamtzahl auch für eine leere Seite',()=>{

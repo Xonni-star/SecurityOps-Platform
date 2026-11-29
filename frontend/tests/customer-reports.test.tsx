@@ -54,7 +54,7 @@ const baseOverview={
     abgeschlossene_nachweise:'Nachweise mit abgeschlossenen Statuswerten; unabhängig vom Freigabestatus des Berichts.',
     auffällig:'Nachweise mit auffälligem Status.',
   },
-  completeness_label:'Datenfeld-Vollständigkeit = Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.',
+  completeness_label:'Datenfeld-Vollständigkeit = Anteil der Datensätze, bei denen alle definierten Pflichtfelder vorhanden sind.',
   recent:[{...release,status:'approved',integrity_valid:true,data_basis_current:true,data_version:'v3'}],
 };
 const allPermissions=[
