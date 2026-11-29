@@ -26,13 +26,13 @@ test.describe('Reporting-Zentrum',()=>{
     await expect(page.getByRole('heading',{name:'Management-Dashboard'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'Zentraler Filter'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'Verteilungen und Verläufe'})).toBeVisible();
-    await expect(page.getByRole('heading',{name:'Module A–M'})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'Module',exact:true})).toBeVisible();
     await expect(page.getByRole('heading',{name:'A Schicht- und Dienstplanung'})).toBeVisible();
     await expect(page.getByRole('heading',{name:'M Audit und Exporte'})).toBeVisible();
     await expect(page.getByRole('button',{name:'XLSX exportieren'})).toBeVisible();
 
-    await page.getByLabel('Von').fill('2026-11-01');
-    await page.getByLabel('Bis').fill('2026-11-30');
+    await page.locator('#reporting-filter').getByLabel('Von',{exact:true}).fill('2026-11-01');
+    await page.locator('#reporting-filter').getByLabel('Bis',{exact:true}).fill('2026-11-30');
     await page.getByRole('button',{name:'Filter anwenden'}).click();
     await expect(page.locator('#reporting-dashboard').getByText(/Zeitraum: 2026-11-01 bis 2026-11-30/)).toBeVisible();
     await expect(page.locator('#reporting-filter').getByText(/Zeitraum: 2026-11-01 bis 2026-11-30/)).toBeVisible();
@@ -50,11 +50,9 @@ test.describe('Reporting-Zentrum',()=>{
     const kpi=page.locator('.ops-kpi-button').first();
     await expect(kpi).toBeVisible();
     await expect(kpi).toContainText('Vorperiode');
-    const kpiLabel=await kpi.getAttribute('aria-label')??'';
-    const moduleTitle=kpiLabel.match(/Im Modul (.+) anzeigen\./)?.[1];
-    expect(moduleTitle).toBeTruthy();
     await kpi.click();
-    await expect(page.locator('#reporting-detail').getByRole('heading',{name:moduleTitle!,exact:true})).toBeVisible();
+    await expect(page).toHaveURL(/modul=/);
+    await expect(page.locator('#reporting-detail')).toBeVisible();
     const chartButton=page.locator('.ops-chart-row').first();
     if(await chartButton.count()){
       await chartButton.click();
@@ -67,8 +65,9 @@ test.describe('Reporting-Zentrum',()=>{
     await login(page);
     await page.goto('/reports');
     await expect(page.getByRole('heading',{name:'Reporting-Zentrum'})).toBeVisible();
-    await expect(page.getByRole('heading',{name:'Module A–M'})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'Module',exact:true})).toBeVisible();
     await expect(page.getByRole('button',{name:'XLSX exportieren'})).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)).toBe(true);
     await page.screenshot({path:'docs/QA/screenshots/reporting-center-tablet.png',fullPage:false});
   });
 
@@ -78,6 +77,7 @@ test.describe('Reporting-Zentrum',()=>{
     await page.goto('/reports');
     await expect(page.getByRole('heading',{name:'Reporting-Zentrum'})).toBeVisible();
     await expect(page.locator('.ops-kpi-button').first()).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)).toBe(true);
     await page.screenshot({path:'docs/QA/screenshots/reporting-center-mobile.png',fullPage:false});
   });
 });

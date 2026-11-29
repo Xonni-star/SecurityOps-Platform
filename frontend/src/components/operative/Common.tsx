@@ -1,4 +1,4 @@
-import {ReactNode,useEffect} from 'react';
+import {createElement,ReactNode,useEffect,useRef} from 'react';
 import '../../styles/operative.css';
 
 type Tone='neutral'|'critical'|'high'|'medium'|'low'|'good'|'warning'|'info';
@@ -26,12 +26,12 @@ export function ErrorState({message,onRetry,label='Erneut laden'}:{message:strin
   </div>;
 }
 
-export function Section({id,title,description,actions,children}:{
-  id?:string;title:string;description?:string;actions?:ReactNode;children:ReactNode;
+export function Section({id,title,description,actions,level=3,children}:{
+  id?:string;title:string;description?:string;actions?:ReactNode;level?:2|3|4;children:ReactNode;
 }){
   return <section className="ops-section" id={id}>
     <div className="ops-section-head">
-      <div><h3>{title}</h3>{description&&<p>{description}</p>}</div>
+      <div>{createElement(`h${level}`,null,title)}{description&&<p>{description}</p>}</div>
       {actions&&<div className="ops-section-actions">{actions}</div>}
     </div>
     {children}
@@ -82,16 +82,31 @@ export function Pagination({page,pages,total,onChange,label='Einträge'}:{
 export function Modal({title,children,onClose,wide=false,subtitle}:{
   title:string;children:ReactNode;onClose:()=>void;wide?:boolean;subtitle?:string;
 }){
+  const dialogRef=useRef<HTMLElement>(null);
+  const closeRef=useRef<HTMLButtonElement>(null);
+  const onCloseRef=useRef(onClose);
+  onCloseRef.current=onClose;
   useEffect(()=>{
-    const handler=(event:KeyboardEvent)=>{if(event.key==='Escape')onClose();};
+    const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
+    closeRef.current?.focus();
+    const handler=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'){onCloseRef.current();return;}
+      if(event.key!=='Tab'||!dialogRef.current)return;
+      const focusable=Array.from(dialogRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'));
+      if(focusable.length===0)return;
+      const first=focusable[0];const last=focusable[focusable.length-1];
+      if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+      else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+    };
     window.addEventListener('keydown',handler);
-    return ()=>window.removeEventListener('keydown',handler);
-  },[onClose]);
-  return <div className="ops-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
-    <section className={wide?'ops-modal wide':'ops-modal'} role="dialog" aria-modal="true" aria-label={title}>
+    return ()=>{window.removeEventListener('keydown',handler);previous?.focus();};
+  },[]);
+  return <div className="ops-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)onCloseRef.current();}}>
+    <section ref={dialogRef} className={wide?'ops-modal wide':'ops-modal'} role="dialog" aria-modal="true" aria-label={title}>
       <header className="ops-modal-head">
         <div><h3>{title}</h3>{subtitle&&<p>{subtitle}</p>}</div>
-        <button type="button" className="ops-secondary" onClick={onClose} aria-label="Dialog schließen">Schließen</button>
+        <button ref={closeRef} type="button" className="ops-secondary" onClick={onClose} aria-label="Dialog schließen">Schließen</button>
       </header>
       <div className="ops-modal-body">{children}</div>
     </section>

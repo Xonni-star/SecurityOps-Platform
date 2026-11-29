@@ -90,9 +90,9 @@ describe('Qualifikationsverwaltung',()=>{
     apiMock.mockImplementation(defaultApi);
     renderQualifications();
     const kpis=await screen.findByRole('group',{name:'Qualifikationskennzahlen'});
-    expect(within(kpis).getByLabelText('Gesamt').textContent).toContain('12');
-    expect(within(kpis).getByLabelText('Läuft bald ab').textContent).toContain('2');
-    expect(within(kpis).getByLabelText('Nachweis fehlt').textContent).toContain('3');
+    await waitFor(()=>expect(within(kpis).getByLabelText('Gesamt').textContent).toContain('12'));
+    await waitFor(()=>expect(within(kpis).getByLabelText('Läuft bald ab').textContent).toContain('2'));
+    await waitFor(()=>expect(within(kpis).getByLabelText('Nachweis fehlt').textContent).toContain('3'));
     const table=await screen.findByRole('table',{name:'Qualifikationsübersicht'});
     expect(within(table).getByText('Läuft bald ab')).toBeTruthy();
     expect(within(table).getByText('Ava Worker (P-100)')).toBeTruthy();

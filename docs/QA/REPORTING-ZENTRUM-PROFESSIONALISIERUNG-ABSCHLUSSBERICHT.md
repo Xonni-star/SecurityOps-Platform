@@ -146,12 +146,14 @@ Neue und erweiterte Tests:
   - Ableitung aus zeitlich gültiger Mitarbeiterzuordnung;
   - Mehrfachbesetzung zählt als eine Schicht;
   - korrekte Gesamtzahl außerhalb des Seitenbereichs;
-  - Site-Scope über direkte und abgeleitete Zuordnungen.
+  - Site-Scope über direkte und abgeleitete Zuordnungen;
+  - Fristenbewertung am Stichtag unabhängig vom Berichtszeitraum (30/14/1/0/−1/−90 Tage, NULL, ungültige und widerrufene Datensätze);
+  - echte Schlüsselbestände mit Halter, Rückgabezustand, Verlustmeldung und Inventur.
 - Backend-Unit- und Routentests:
   - CSV-Formelschutz inklusive Whitespace-Varianten;
   - PDF-Mehrseitigkeit, Umlaute, WinAnsi-Sonderzeichen, xref;
   - XLSX-Zelltypen und Steuerzeichen;
-  - 18 Dashboard-KPIs mit Vorperiode und Drilldown;
+  - 26 Dashboard-KPIs mit Vorperiode und Drilldown;
   - Analytics-Definitionen;
   - Modulberechtigungen und fachlicher Site-Scope;
   - gekürzte Exporte im Dateiinhalt und Audit;
@@ -168,9 +170,9 @@ Neue und erweiterte Tests:
 | `npm run typecheck` | grün |
 | `npm run lint` | grün |
 | `npm run build` | grün; bekannter, nicht regressiver Chunk-Size-Hinweis des Vite-Builds |
-| Backend mit `POSTGRES_TEST_DATABASE_URL=...` | **88 Suites, 866 Tests, alle grün** |
-| Frontend | **21 Dateien, 229 Tests, alle grün** |
-| PostgreSQL-Reporting-Integration | **6 von 6 Tests grün** |
+| Backend mit `POSTGRES_TEST_DATABASE_URL=...` | **88 Suites, 877 Tests, alle grün** |
+| Frontend | **21 Dateien, 236 Tests, alle grün** |
+| PostgreSQL-Reporting-Integration | **9 von 9 Tests grün** |
 | Reporting-E2E mit isolierter Fixture | **4 von 4 Tests grün** |
 
 Die E2E-Szenarien wurden mit `E2E_FIXTURE=isolated` gegen den laufenden lokalen Stack ausgeführt: zentraler Filter, Live-Module, auditierte Exporte, KPI- und Chart-Drilldowns sowie Tablet- und Smartphone-Ansichten. Die Screenshots liegen unter `docs/QA/screenshots/reporting-center-tablet.png` und `docs/QA/screenshots/reporting-center-mobile.png`. Die E2E-Läufe ergänzen die Unit- und Integrationstests und ersetzen sie nicht.
