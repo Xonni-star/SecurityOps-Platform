@@ -136,12 +136,13 @@ export function BenchmarkPanel({data,loading,error,onRetry,onDrilldown}:{
     {key:'drilldown',label:'Drilldown',render:row=><button type="button" className="ops-secondary"
       onClick={()=>onDrilldown(row)}>Gefilterte Daten</button>},
   ];
+  const summary=data?.summary;
   return <Section level={2} id="intelligence-benchmark" title="Kunden- und Objektvergleich"
     description="Vergleichswerte stammen aus demselben berechtigten reportingQuery-Aggregat und bleiben auf den eigenen Mandanten begrenzt.">
     {error?<ErrorState message={error} onRetry={onRetry}/>:loading?<LoadingSkeleton rows={4}/>:data?
       <>
-        <p className="ops-generated">{data.summary.groups} Gruppen · {formatNumber(data.summary.total)} Datensätze · Mittelwert {formatNumber(data.summary.average)} · Median {formatNumber(data.summary.median)}</p>
-        <ResponsiveTable columns={columns} rows={data.rows} rowKey={row=>row.key}
+        <p className="ops-generated">{summary?`${show(summary.groups)} Gruppen · ${formatNumber(summary.total)} Datensätze · Mittelwert ${formatNumber(summary.average)} · Median ${formatNumber(summary.median)}`:'Keine Vergleichssumme verfügbar.'}</p>
+        <ResponsiveTable columns={columns} rows={data.rows??[]} rowKey={row=>row.key}
           caption={`Vergleich nach ${data.dimension==='customer'?'Kunde':'Objekt'}`}
           empty="Für diesen Filter liegen keine vergleichbaren Gruppen vor."/>
       </>:<EmptyState>Es ist kein Vergleich verfügbar.</EmptyState>}

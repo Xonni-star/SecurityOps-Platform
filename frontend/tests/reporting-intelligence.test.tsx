@@ -107,6 +107,18 @@ describe('Reporting Intelligence Ansicht',()=>{
     expect(callPath('/reports/intelligence/management')).toContain('from=2026-11-01');
   });
 
+  it('bleibt bei fehlender Vergleichssumme ohne erfundene Kennzahlen bedienbar',async()=>{
+    apiMock.mockImplementation(async(path:string)=>{
+      if(path.startsWith('/reports/intelligence/modules'))return modules;
+      if(path.startsWith('/reports/intelligence/management'))return ampel;
+      if(path.startsWith('/reports/intelligence/benchmark'))return {module:'alarms',dimension:'site',filters,rows:[]};
+      if(path.startsWith('/reports/intelligence/'))return page([]);
+      return [];
+    });
+    render(<Reports/>);
+    expect(await screen.findByText('Keine Vergleichssumme verfügbar.')).toBeTruthy();
+  });
+
   it('speichert Schwellenwerte über die geprüfte Schreib-API',async()=>{
     render(<Reports/>);
     const form=await screen.findByRole('form',{name:'Schwellenwert konfigurieren'});
