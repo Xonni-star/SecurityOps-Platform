@@ -14,5 +14,5 @@ export const REPORTING_SOON_DAYS = 30;
 export const REPORTING_TIMEZONE = 'Europe/Berlin';
 
 /** Fachlich zulässige Zusatzmerkmale realer Schlüsseldaten. */
-export const REPORTING_KEY_FLAGS = ['defekt', 'ohne_halter', 'vermisst'] as const;
+export const REPORTING_KEY_FLAGS = ['defekt', 'ohne_halter', 'vermisst', 'ungeklaert'] as const;
 export type ReportingKeyFlag = typeof REPORTING_KEY_FLAGS[number];

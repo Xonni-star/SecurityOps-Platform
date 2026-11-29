@@ -7,6 +7,7 @@ const listWorkTimes=jest.fn(async()=>[{externalId:'shift-1',employeeEmail:'worke
 jest.unstable_mockModule('../src/db/pool.js',()=>({query:queryMock,withTransaction:async (work:(client:unknown)=>Promise<unknown>)=>work({query:queryMock}),withLoginContext:async (_value:string,work:()=>Promise<unknown>)=>work(),withSessionContext:async (_value:string,work:()=>Promise<unknown>)=>work(),withTenantContext:async (_value:string,work:()=>Promise<unknown>)=>work()}));
 jest.unstable_mockModule('../src/services/timescan.js',()=>({createTimeScanAdapter:jest.fn(()=>({listWorkTimes}))}));
 const {app}=await import('../src/app.js');
+const {REPORTING_MODULE_SCOPES,REPORTING_MODULE_PERMISSIONS}=await import('../src/services/reporting-domain.js');
 const result=(rows:unknown[],rowCount=rows.length)=>({rows,rowCount} as unknown as QueryResult);
 const domainReads=['scheduling:read','qualifications:read','dms:read','keys:read','handover:read','devices:read','incidents:read','alarms:read','patrols:read','customers:read','timescan:read','operations_measures:read','employees:read','sites:read'];
 const user={id:'00000000-0000-0000-0000-000000000001',tenantId:'00000000-0000-0000-0000-000000000010',email:'admin@example.com',role:'admin',permissions:['reports:read','timescan:read','timescan:write','audit:read','privacy:write','backup:read','backup:manage','providers:read','settings:read','settings:write',...domainReads]};
@@ -143,6 +144,14 @@ describe('reporting center',()=>{
     expect(response.body.timezone).toBe('Europe/Berlin');
     expect(response.body.modules).toHaveLength(13);
     expect(response.body.modules.map((module:{key:string})=>module.key)).toEqual(['A','B','C','D','E','F','G','H','I','J','K','L','M']);
+    for(const module of response.body.modules as {slug:string;permission:string;allowed_scopes:string[];own_scope:boolean}[]){
+      expect(module.permission).toBe(REPORTING_MODULE_PERMISSIONS[module.slug as keyof typeof REPORTING_MODULE_PERMISSIONS]);
+      expect(module.allowed_scopes).toEqual(REPORTING_MODULE_SCOPES[module.slug as keyof typeof REPORTING_MODULE_SCOPES]);
+      expect(module.own_scope).toBe(false);
+    }
+    const matrix=response.body.modules.filter((module:{slug:string})=>['customers','worktime','audit'].includes(module.slug));
+    expect(matrix).toHaveLength(3);
+    expect(matrix.every((module:{allowed_scopes:string[]})=>module.allowed_scopes.every(scope=>scope!=='site'))).toBe(true);
   });
 
   it('derives the overview from real module queries with Berlin day bounds',async()=>{
@@ -243,6 +252,65 @@ describe('reporting center',()=>{
     expect((call?.[1] as unknown[]|undefined)?.[9]).toEqual([siteId]);
   });
 
+  it('verweigert Site-Scope dort, wo das Fachmodul ihn ebenfalls nicht erlaubt',async()=>{
+    const siteId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const siteUser={...session,site_ids:[siteId],permission_grants:[
+      {code:'reports:read',scope:'tenant'},
+      ...domainReads.map(code=>({code,scope:'site' as const})),
+      {code:'audit:read',scope:'site'},{code:'customers:read',scope:'site'},{code:'timescan:read',scope:'site'},
+    ],permissions:[]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([siteUser]):result([{total:1}]));
+    const response=await request(app).get('/api/v1/reports/center/modules').set('Cookie',csrf.Cookie);
+    const slugs=(response.body.modules as {slug:string}[]).map(module=>module.slug);
+    expect(response.status).toBe(200);
+    expect(slugs).not.toContain('audit');
+    expect(slugs).not.toContain('customers');
+    expect(slugs).not.toContain('worktime');
+    expect(slugs).toContain('schedule');
+    for(const slug of ['audit','customers','worktime']){
+      const denied=await request(app).get(`/api/v1/reports/center/modules/${slug}`).set('Cookie',csrf.Cookie);
+      expect(denied.status).toBe(403);
+    }
+  });
+
+  it('weist own-Scope im Zentrum und in jedem Modul sicher zurück',async()=>{
+    const ownUser={...session,site_ids:[],permission_grants:[
+      {code:'reports:read',scope:'own'},...domainReads.map(code=>({code,scope:'own' as const})),
+      {code:'audit:read',scope:'own'},
+    ],permissions:[]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([ownUser]):result([]));
+    const overview=await request(app).get('/api/v1/reports/center/overview').set('Cookie',csrf.Cookie);
+    expect(overview.status).toBe(403);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('WITH normalized'))).toBe(false);
+
+    queryMock.mockReset();
+    const tenantReports={...ownUser,permission_grants:[
+      {code:'reports:read',scope:'tenant'},...domainReads.map(code=>({code,scope:'own' as const})),
+    ]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([tenantReports]):result([{total:1}]));
+    const modules=await request(app).get('/api/v1/reports/center/modules').set('Cookie',csrf.Cookie);
+    expect(modules.status).toBe(200);
+    expect(modules.body.modules).toHaveLength(0);
+    const denied=await request(app).get('/api/v1/reports/center/modules/schedule').set('Cookie',csrf.Cookie);
+    expect(denied.status).toBe(403);
+  });
+
+  it('übernimmt Rechteänderungen ohne Re-Login aus der Datenbank',async()=>{
+    let grants:unknown[]=[{code:'reports:read',scope:'tenant'},{code:'dms:read',scope:'tenant'}];
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([{...session,permission_grants:grants,permissions:[]}]);
+      return result([reportingRow]);
+    });
+    const allowed=await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
+    expect(allowed.status).toBe(200);
+    grants=[{code:'reports:read',scope:'tenant'},{code:'dms:read',scope:'own'}];
+    const denied=await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
+    expect(denied.status).toBe(403);
+    grants=[{code:'reports:read',scope:'tenant'},{code:'dms:read',scope:'tenant'}];
+    const restored=await request(app).get('/api/v1/reports/center/modules/documents').set('Cookie',csrf.Cookie);
+    expect(restored.status).toBe(200);
+  });
+
   it('liefert das definierte Management-Dashboard mit Vergleichszeitraum',async()=>{
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([session]);
@@ -256,7 +324,7 @@ describe('reporting center',()=>{
       .get('/api/v1/reports/center/dashboard?from=2026-11-01&to=2026-11-30')
       .set('Cookie',csrf.Cookie);
     expect(response.status).toBe(200);
-    expect(response.body.kpis).toHaveLength(26);
+    expect(response.body.kpis).toHaveLength(27);
     expect(response.body.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
     expect(response.body.kpis[0]).toMatchObject({definition:expect.any(String),module:'schedule',drilldown:expect.stringContaining('/reports/center/modules/schedule')});
   });
@@ -275,23 +343,24 @@ describe('reporting center',()=>{
     expect(response.body.charts.every((chart:{definition:string})=>chart.definition.length>10)).toBe(true);
   });
 
-  it('weist gekürzte Exporte im Dateiinhalt und im Audit aus',async()=>{
+  it('begrenzt Exporte auf 5000 Zeilen und weist die Kürzung im Dateiinhalt und im Audit aus',async()=>{
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([session]);
-      if(sql.includes('SELECT COUNT(*)::integer AS total'))return result([{total:2}]);
+      if(sql.includes('SELECT COUNT(*)::integer AS total'))return result([{total:5001}]);
       if(sql.includes('INSERT INTO audit_events'))return result([{id:'audit-1'}]);
-      return result([reportingRow]);
+      return result(Array.from({length:5000},()=>({...reportingRow})));
     });
     const response=await request(app)
       .get('/api/v1/reports/center/export?module=documents&format=csv&from=2026-11-01&to=2026-11-30&status=approved')
       .set('Cookie',csrf.Cookie);
     expect(response.status).toBe(200);
+    expect(response.headers['x-report-row-count']).toBe('5000');
     expect(response.headers['x-report-truncated']).toBe('true');
-    expect(response.text).toContain('Hinweis: Ausgabe gekürzt');
+    expect(response.text).toContain('Hinweis: Ausgabe gekürzt – 5000 von 5001 Datensätzen.');
     const auditCall=queryMock.mock.calls.find(([sql,values])=>
       String(sql).includes('INSERT INTO audit_events')&&String(values).includes('reporting.center.exported'));
     const details=(auditCall?.[1] as unknown[]|undefined)?.[5];
-    expect(details).toMatchObject({status:'approved',truncated:true,count:1,total:2});
+    expect(details).toMatchObject({status:'approved',truncated:true,count:5000,total:5001});
   });
 
   it('benennt periodenpflichtige Exporte trotz Stichtagswunsch korrekt',async()=>{
@@ -322,6 +391,27 @@ describe('reporting center',()=>{
     for(const path of paths){
       const response=await request(app).get(path).set('Cookie',csrf.Cookie);
       expect(response.status).toBe(400);
+    }
+  });
+
+  it('behandelt fremde Fach-IDs als Filter im eigenen Mandanten, nicht als Scope',async()=>{
+    const foreign='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    queryMock.mockImplementation(async(sql:string)=>sessionQuery(sql)??result([reportingRow]));
+    for(const path of [
+      `/api/v1/reports/center/modules/documents?site_id=${foreign}`,
+      `/api/v1/reports/center/modules/documents?customer_id=${foreign}`,
+      `/api/v1/reports/center/modules/documents?employee_id=${foreign}`,
+      `/api/v1/reports/center/analytics?module=documents&site_id=${foreign}`,
+      `/api/v1/reports/center/export?module=documents&format=csv&site_id=${foreign}`,
+    ]){
+      const response=await request(app).get(path).set('Cookie',csrf.Cookie);
+      expect(response.status).toBeLessThan(400);
+    }
+    const calls=queryMock.mock.calls.filter(([sql])=>String(sql).includes('n.site_id=ANY($10::uuid[])'));
+    expect(calls.length).toBeGreaterThan(0);
+    for(const [,values] of calls){
+      expect((values as unknown[])[0]).toBe(session.tenantId);
+      expect((values as unknown[])[9]).toBeNull();
     }
   });
 

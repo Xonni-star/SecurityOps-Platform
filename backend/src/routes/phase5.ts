@@ -10,7 +10,7 @@ import {resolveSecret} from '../services/secrets.js';
 import {pdfReportLines} from '../services/pdf.js';
 import {recordAudit} from '../services/audit.js';
 import {
-  REPORTING_MODULES,REPORTING_MODULE_PERMISSIONS,csvCell,isReportingModuleSlug,parseReportingFilters,reportingDayRange,reportingFilterResponse,
+  REPORTING_MODULES,REPORTING_MODULE_PERMISSIONS,REPORTING_MODULE_SCOPES,csvCell,isReportingModuleSlug,parseReportingFilters,reportingDayRange,reportingFilterResponse,
   reportingIsoWeekRange,reportingModule,reportingQuery,reportingSiteScope,reportCsv,reportHeaders,reportPdfLines,safeReportFilename,
   type ReportingRow,type ReportingModuleSlug,
 } from '../services/reporting-domain.js';
@@ -41,6 +41,9 @@ const LEGACY_REPORT_PERMISSIONS:Record<string,string>={
   employees:'employees:read',sites:'sites:read',patrols:'patrols:read',
   alarms:'alarms:read',incidents:'incidents:read','work-time':'timescan:read',
 };
+
+/** reports:read erlaubt auch Site-Scope; die Fachrechte bleiben zusätzlich aktiv. */
+const reportingPermission=requirePermission('reports:read',{allowedScopes:['tenant','site','system']});
 
 /** Legacy-Berichte nutzen weiterhin ihre Fachrechte, jetzt aber auch den Objekt-Scope. */
 function legacyScope(req:Request,permission:string):string[]|null{
@@ -129,7 +132,7 @@ function csv(rows:Record<string,unknown>[]){
   return `\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
 }
 
-phase5Router.get('/reports/statistics',requirePermission('reports:read'),async(req,res,next)=>{
+phase5Router.get('/reports/statistics',reportingPermission,async(req,res,next)=>{
   try{
     const {from,to}=range(req);const tenant=req.user!.tenantId;
     const scopes={
@@ -203,7 +206,6 @@ phase5Router.get('/admin/provider-status',requirePermission('providers:read'),as
 // Reporting-Zentrum: ein zentraler Filter- und Exportvertrag für alle
 // Fachmodule A–M. Die Routen liegen vor /reports/:kind, damit sie nicht als
 // unbekannter Report-Kind-Wert interpretiert werden.
-const reportingPermission=requirePermission('reports:read',{allowedScopes:['tenant','site','system']});
 /** customer_documents:read gilt nur auf Mandanten-/Systemebene, nie für Site-Scope. */
 function customerDocumentsVisible(req:Request):boolean{
   const user=req.user!;
@@ -227,7 +229,7 @@ function canReadReportingModule(req:Request,slug:ReportingModuleSlug):boolean{
   return canUsePermission({
     userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,
     siteIds:user.siteIds??[],grants,
-  },REPORTING_MODULE_PERMISSIONS[slug],['tenant','site','system']);
+  },REPORTING_MODULE_PERMISSIONS[slug],REPORTING_MODULE_SCOPES[slug]);
 }
 
 /** Objekt-Scope aus dem Fachrecht des jeweiligen Moduls ableiten. */
@@ -246,7 +248,10 @@ function requireReportingModule(req:Request,slug:string):ReportingModuleSlug{
 }
 
 phase5Router.get('/reports/center/modules',reportingPermission,async(req,res)=>{
-  res.json({modules:visibleReportingModules(req),timezone:'Europe/Berlin'});
+  res.json({modules:visibleReportingModules(req).map(module=>({
+    ...module,permission:REPORTING_MODULE_PERMISSIONS[module.slug],
+    allowed_scopes:REPORTING_MODULE_SCOPES[module.slug],own_scope:false,
+  })),timezone:'Europe/Berlin'});
 });
 
 phase5Router.get('/reports/center/overview',reportingPermission,async(req,res,next)=>{
@@ -259,14 +264,18 @@ phase5Router.get('/reports/center/overview',reportingPermission,async(req,res,ne
       const {countText,countValues}=reportingQuery(module.slug,req.user!.tenantId,filters,scopes[index],1,customerDocumentsVisible(req));
       const result=await query<{total:number}>(countText,countValues);
       return {key:module.key,slug:module.slug,title:module.title,description:module.description,
-        time_field:module.time_field,filters:module.filters,total:Number(result.rows[0]?.total??0)};
+        time_field:module.time_field,filters:module.filters,
+        permission:REPORTING_MODULE_PERMISSIONS[module.slug],
+        allowed_scopes:REPORTING_MODULE_SCOPES[module.slug],
+        own_scope:false,
+        total:Number(result.rows[0]?.total??0)};
     }));
     res.json({generated_at:new Date().toISOString(),timezone:'Europe/Berlin',filters:reportingFilterResponse(filters),
       scope:scopes.some(scope=>scope!==null)?'site':'tenant',site_count:siteIds.length,modules});
   }catch(error){next(error);}
 });
 
-/** Additives Management-Dashboard: 26 definierte KPIs inklusive Vorperiode. */
+/** Additives Management-Dashboard: 27 definierte KPIs inklusive Vorperiode. */
 phase5Router.get('/reports/center/dashboard',reportingPermission,async(req,res,next)=>{
   try{
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
@@ -396,7 +405,7 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
   }catch(error){next(error);}
 });
 
-phase5Router.get('/reports/:kind',requirePermission('reports:read'),async(req,res,next)=>{
+phase5Router.get('/reports/:kind',reportingPermission,async(req,res,next)=>{
   try{
     const kind=String(req.params.kind);
     const permission=LEGACY_REPORT_PERMISSIONS[kind];

@@ -27,6 +27,7 @@ interface Aggregat {
   flag_defekt:number;
   flag_ohne_halter:number;
   flag_vermisst:number;
+  flag_ungeklaert:number;
 }
 
 interface KpiDefinition {
@@ -59,7 +60,7 @@ export const DASHBOARD_KPIS:KpiDefinition[]=[
   {id:'schichten_besetzt',label:'Besetzte Schichten',definition:'Schichten mit mindestens einer zugeordneten Person; Mehrfachbesetzung zählt als eine Schicht.',unit:'Schichten',module:'schedule',basis:'zeitraum',statusGruppe:['besetzt','mehrfach besetzt'],gut_bei:'hoch',value:a=>a.staffed},
   {id:'schichten_unbesetzt',label:'Unbesetzte Schichten',definition:'Schichten ohne gültige Zuordnung im gewählten Zeitraum.',unit:'Schichten',module:'schedule',basis:'zeitraum',status:'unbesetzt',gut_bei:'niedrig',value:a=>count(a.statuses,'unbesetzt')},
   {id:'besetzungsquote',label:'Besetzungsquote',definition:'Prozentualer Anteil besetzter an allen Schichten des Zeitraums.',unit:'%',module:'schedule',basis:'zeitraum',gut_bei:'hoch',drilldownHinweis:'Die Kennzahl ist ein Verhältnis; der Drilldown zeigt alle Schichten der Grundgesamtheit.',value:a=>a.total?Math.round(a.staffed/a.total*1000)/10:0},
-  {id:'schicht_besetzungen',label:'Zugewiesene Mitarbeiter',definition:'Summe der gültigen Mitarbeiterzuordnungen über alle Schichten des Zeitraums.',unit:'Zuordnungen',module:'schedule',basis:'zeitraum',gut_bei:'neutral',value:a=>a.assignments},
+  {id:'schicht_besetzungen',label:'Zugewiesene Mitarbeiter',definition:'Summe der gültigen Mitarbeiterzuordnungen über alle Schichten des Zeitraums.',unit:'Zuordnungen',module:'schedule',basis:'zeitraum',gut_bei:'neutral',drilldownHinweis:'Der Drilldown zeigt die einzelnen Schichten; die Spalte „Zugewiesene Mitarbeiter“ summiert sich auf diese Kennzahl.',value:a=>a.assignments},
   {id:'qualifikationen_gueltig',label:'Gültige Qualifikationen',definition:'Qualifikationen am Stichtag mit gültigem Katalog, vorhandenem und freigegebenem Nachweis sowie Ablauf nach der bald-fälligen Schwelle; abgelaufene, widerrufene, ungültige und noch nicht gültige Nachweise sind ausgeschlossen.',unit:'Nachweise',module:'qualifications',basis:'stichtag',status:'gueltig',gut_bei:'hoch',value:a=>count(a.statuses,'gueltig')},
   {id:'qualifikationen_abgelaufen',label:'Abgelaufene Qualifikationen',definition:'Qualifikationen mit Ablaufdatum vor dem Stichtag oder abgelaufenem Nachweis; fehlt das Ablaufdatum, wird der Datensatz nicht gezählt.',unit:'Nachweise',module:'qualifications',basis:'stichtag',status:'abgelaufen',gut_bei:'niedrig',value:a=>count(a.statuses,'abgelaufen')},
   {id:'qualifikationen_30_tage',label:'Qualifikationen bald fällig',definition:'Gültige Qualifikationen mit Ablaufdatum vom Stichtag bis einschließlich 30 Tage danach; ungültige, widerrufene oder nachweislose Datensätze werden nicht gezählt.',unit:'Nachweise',module:'qualifications',basis:'stichtag',status:'bald faellig',gut_bei:'niedrig',value:a=>a.metric_soon},
@@ -76,6 +77,7 @@ export const DASHBOARD_KPIS:KpiDefinition[]=[
   {id:'schluessel_ueberfaellig',label:'Überfällige Schlüsselrückgaben',definition:'Ausgegebene Schlüssel, deren Rückgabefrist vor dem Stichtag liegt.',unit:'Schlüssel',module:'keys',basis:'stichtag',status:'overdue',gut_bei:'niedrig',value:a=>count(a.statuses,'overdue')},
   {id:'schluessel_vermisst',label:'Vermisste Schlüssel',definition:'Schlüssel mit Status verloren, einer zum Stichtag nicht abgeschlossenen echten Verlustmeldung oder einer Bestandsprüfung, in der der Schlüssel erwartet aber nicht gefunden wurde.',unit:'Schlüssel',module:'keys',basis:'stichtag',flag:'vermisst',gut_bei:'niedrig',value:a=>a.flag_vermisst},
   {id:'schluessel_ohne_halter',label:'Ausgegeben ohne Halter',definition:'Ausgegebene Schlüssel am Stichtag ohne zugeordneten Benutzer und ohne zugeordneten Mitarbeiter.',unit:'Schlüssel',module:'keys',basis:'stichtag',flag:'ohne_halter',gut_bei:'niedrig',value:a=>a.flag_ohne_halter},
+  {id:'schluessel_ungeklaert',label:'Schlüssel mit ungeklärtem Zustand',definition:'Erfasste Schlüssel ohne auswertbare Bewegung bis zum Stichtag oder mit einem erst nach dem Stichtag geschlossenen Verlustmeldungsverlauf; der Zustand wird nicht aus aktuellen Stammdaten erraten.',unit:'Schlüssel',module:'keys',basis:'stichtag',flag:'ungeklaert',gut_bei:'niedrig',drilldownHinweis:'Der Drilldown zeigt alle Schlüssel mit unvollständiger Historie bis zum Stichtag.',value:a=>a.flag_ungeklaert},
   {id:'alarme_offen',label:'Offene Alarme',definition:'Alarme mit Status open, acknowledged oder escalated im gewählten Zeitraum.',unit:'Alarme',module:'alarms',basis:'zeitraum',statusGruppe:['open','acknowledged','escalated'],gut_bei:'niedrig',value:a=>count(a.statuses,'open','acknowledged','escalated')},
   {id:'alarme_geloest',label:'Gelöste Alarme',definition:'Alarme mit Status resolved im gewählten Zeitraum.',unit:'Alarme',module:'alarms',basis:'zeitraum',status:'resolved',gut_bei:'hoch',value:a=>count(a.statuses,'resolved')},
   {id:'vorfaelle_offen',label:'Offene Vorfälle',definition:'Vorfälle mit Status initiated, en_route oder on_site im gewählten Zeitraum.',unit:'Vorfälle',module:'incidents',basis:'zeitraum',statusGruppe:['initiated','en_route','on_site'],gut_bei:'niedrig',value:a=>count(a.statuses,'initiated','en_route','on_site')},
@@ -125,7 +127,7 @@ export async function reportingDashboard(
         metric_soon:Number(row.metric_soon??0),assignments:Number(row.assignments??0),
         staffed:Number(row.staffed??0),statuses:(row.statuses??{}) as Record<string,number>,
         flag_defekt:Number(row.flag_defekt??0),flag_ohne_halter:Number(row.flag_ohne_halter??0),
-        flag_vermisst:Number(row.flag_vermisst??0),
+        flag_vermisst:Number(row.flag_vermisst??0),flag_ungeklaert:Number(row.flag_ungeklaert??0),
       }] as const;
     }));
     return Object.fromEntries(entries) as Record<ReportingModuleSlug,Aggregat>;
