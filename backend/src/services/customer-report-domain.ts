@@ -167,11 +167,186 @@ export async function customerReportRows(tenantId:string,kind:CustomerReportKind
   return {rows,total:Number(count.rows[0]?.total??0),page,page_size:pageSize};
 }
 
-/** Deterministischer Fingerprint der freigegebenen Datenbasis. */
+/**
+ * Reihenfolge-unabhängige JSON-Kanonisierung. PostgreSQL jsonb speichert
+ * Objektschlüssel nicht in Einfügereihenfolge; ohne Kanonisierung wäre ein
+ * gespeicherter Snapshot nach dem Laden nicht mehr reproduzierbar.
+ */
+function canonicalJson(value:unknown):unknown{
+  if(value instanceof Date)return value.toISOString();
+  if(Array.isArray(value))return value.map(canonicalJson);
+  if(value&&typeof value==='object'){
+    return Object.keys(value as Record<string,unknown>).sort().reduce<Record<string,unknown>>((result,key)=>{
+      result[key]=canonicalJson((value as Record<string,unknown>)[key]);return result;
+    },{});
+  }
+  return value;
+}
+
+/** Fingerprint der ersten Generation; bestehende Snapshots bleiben lesbar. */
 export function customerReportFingerprint(kind:string,filters:CustomerReportFilters,rows:CustomerReportRow[]){
   const canonical={kind,from:filters.from??null,to:filters.to??null,site_id:filters.site_id??null,
     customer_id:filters.customer_id??null,q:filters.q??null,rows};
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+export const CUSTOMER_REPORT_SNAPSHOT_VERSION=2;
+export const CUSTOMER_REPORT_EXPORT_VERSION=2;
+
+export type CustomerReportSnapshotMeta={
+  snapshotAt?:string|null;
+  dataVersion?:string|null;
+  allowedSiteIds?:string[];
+  exportVersion?:number;
+  comparison?:Record<string,unknown>|null;
+};
+
+/** Aktuelle Datenversion: letzter Fachzeitpunkt des Snapshots oder null. */
+export function customerReportDataVersion(rows:CustomerReportRow[]):string|null{
+  return rows.reduce<string|null>((latest,row)=>{
+    const value=String(row.occurred_at??'');
+    return value&&(!latest||value>latest)?value:latest;
+  },null);
+}
+
+/**
+ * Fingerprint der zweiten Generation. Er umfasst zusätzlich Kunden- und
+ * Objektzuordnung, Zeitraum, Erstellungszeitpunkt, Datenversion,
+ * Exportversion und die vollständige, geordnete Zeilenbasis.
+ */
+export function customerReportSnapshotFingerprint(
+  kind:string,filters:CustomerReportFilters,rows:CustomerReportRow[],meta:CustomerReportSnapshotMeta={},
+){
+  const canonical={
+    version:CUSTOMER_REPORT_SNAPSHOT_VERSION,kind,
+    from:filters.from??null,to:filters.to??null,site_id:filters.site_id??null,
+    customer_id:filters.customer_id??null,q:filters.q??null,
+    allowed_site_ids:[...(meta.allowedSiteIds??[])].sort(),
+    snapshot_at:meta.snapshotAt??null,data_version:meta.dataVersion??null,
+    export_version:meta.exportVersion??CUSTOMER_REPORT_EXPORT_VERSION,
+    comparison:meta.comparison??null,rows,
+  };
+  return createHash('sha256').update(JSON.stringify(canonicalJson(canonical))).digest('hex');
+}
+
+export type CustomerReportIntegrity={
+  valid:boolean;
+  reason?:string;
+  version:number;
+  row_count:number;
+};
+type IntegrityInput={
+  kind:string;filters:CustomerReportFilters|string;rows:CustomerReportRow[]|string;
+  row_count:number;fingerprint:string;fingerprint_version?:number|null;
+  snapshot_at?:string|null;data_version?:string|null;allowed_site_ids?:string[]|string|null;
+  comparison?:Record<string,unknown>|string|null;
+};
+function asRows(value:IntegrityInput['rows']):CustomerReportRow[]|null{
+  if(Array.isArray(value))return value as CustomerReportRow[];
+  try{const parsed=JSON.parse(String(value));return Array.isArray(parsed)?parsed as CustomerReportRow[]:null;}catch{return null;}
+}
+function asFilters(value:IntegrityInput['filters']):CustomerReportFilters{
+  if(value&&typeof value==='object')return value;
+  try{return JSON.parse(String(value));}catch{return {};}
+}
+function asSites(value:IntegrityInput['allowed_site_ids']):string[]{
+  if(Array.isArray(value))return value.map(String);
+  if(typeof value==='string'){try{const parsed=JSON.parse(value);return Array.isArray(parsed)?parsed.map(String):[];}catch{return [];}}
+  return [];
+}
+function asComparison(value:IntegrityInput['comparison']):Record<string,unknown>|null{
+  if(value&&typeof value==='object')return value as Record<string,unknown>;
+  if(typeof value==='string'){try{const parsed=JSON.parse(value);return parsed&&typeof parsed==='object'?parsed as Record<string,unknown>:null;}catch{return null;}}
+  return null;
+}
+/** Integritätsprüfung vor jeder Freigabe und jedem Export. */
+export function checkCustomerReportIntegrity(release:IntegrityInput):CustomerReportIntegrity{
+  const rows=asRows(release.rows);
+  const version=Number(release.fingerprint_version??1);
+  const base={version,row_count:rows?.length??0};
+  if(!rows)return {...base,valid:false,reason:'Snapshot-Daten nicht lesbar'};
+  if(rows.length!==Number(release.row_count))return {...base,valid:false,reason:'Zeilenanzahl stimmt nicht mit dem Snapshot überein'};
+  if(!rows.every(row=>row&&typeof row.id==='string'&&typeof row.occurred_at==='string'
+    &&typeof row.category==='string'&&typeof row.label==='string'&&typeof row.status==='string'))
+    return {...base,valid:false,reason:'Snapshot enthält unvollständige Datensätze'};
+  const filters=asFilters(release.filters);
+  const expected=version===2
+    ?customerReportSnapshotFingerprint(release.kind,filters,rows,{
+      snapshotAt:release.snapshot_at??null,dataVersion:release.data_version??null,
+      allowedSiteIds:asSites(release.allowed_site_ids),comparison:asComparison(release.comparison),
+    })
+    :customerReportFingerprint(release.kind,filters,rows);
+  if(expected!==String(release.fingerprint??''))return {...base,valid:false,reason:'SHA-256-Fingerprint entspricht nicht dem Snapshot'};
+  return {...base,valid:true};
+}
+
+const CLOSED_STATUSES=new Set(['Regelgerecht','Geschlossen','Gelöst','Abgeschlossen']);
+const NOTABLE_STATUSES=new Set(['Verspätet','Ausgelassen','Reihenfolge abweichend','Offen','Eskaliert']);
+function tally(rows:CustomerReportRow[],key:(row:CustomerReportRow)=>string):Record<string,number>{
+  return rows.reduce<Record<string,number>>((result,row)=>{
+    const name=key(row)||'Nicht verfügbar';
+    result[name]=(result[name]??0)+1;
+    return result;
+  },{});
+}
+export type CustomerReportSummary={
+  total:number;
+  closed:number;
+  open:number;
+  notable:number;
+  by_status:Record<string,number>;
+  by_category:Record<string,number>;
+  by_site:Record<string,number>;
+  completeness_percent:number|null;
+  completeness_note:string|null;
+};
+/** Management-Kennzahlen ausschließlich aus der gespeicherten Zeilenbasis. */
+export function customerReportSummary(rows:CustomerReportRow[]):CustomerReportSummary{
+  const byStatus=tally(rows,row=>row.status);
+  const complete=rows.filter(row=>row.id&&row.occurred_at&&row.site_name&&row.category&&row.label&&row.status).length;
+  return {
+    total:rows.length,
+    closed:rows.filter(row=>CLOSED_STATUSES.has(row.status)).length,
+    open:rows.filter(row=>!CLOSED_STATUSES.has(row.status)).length,
+    notable:rows.filter(row=>NOTABLE_STATUSES.has(row.status)).length,
+    by_status:byStatus,
+    by_category:tally(rows,row=>row.category),
+    by_site:tally(rows,row=>row.site_name??'Ohne Objektzuordnung'),
+    completeness_percent:rows.length?Math.round((complete/rows.length)*1000)/10:null,
+    completeness_note:rows.length?null:'Keine Daten im Berichtszeitraum',
+  };
+}
+
+/** Vorheriger Zeitraum gleicher Länge, ausschließlich auf Kalendertagsbasis. */
+export function customerReportPreviousRange(filters:CustomerReportFilters){
+  const {fromDay,toDay}=customerReportDayRange(filters);
+  const from=Date.parse(`${fromDay}T00:00:00Z`);
+  const to=Date.parse(`${toDay}T00:00:00Z`);
+  const days=Math.max(1,Math.round((to-from)/86_400_000)+1);
+  const previousTo=new Date(from-86_400_000);
+  const previousFrom=new Date(previousTo.getTime()-(days-1)*86_400_000);
+  const day=(value:Date)=>value.toISOString().slice(0,10);
+  return {from:day(previousFrom),to:day(previousTo)};
+}
+export type CustomerReportComparison={
+  available:boolean;
+  current_total:number;
+  previous_total:number;
+  change_percent:number|null;
+  direction:'up'|'down'|'unchanged'|'unknown';
+  note:string|null;
+};
+export async function customerReportComparison(
+  tenantId:string,kind:CustomerReportKind,filters:CustomerReportFilters,currentTotal:number,allowedSiteIds?:string[],
+):Promise<CustomerReportComparison>{
+  const previous=customerReportPreviousRange(filters);
+  const result=await customerReportRows(tenantId,kind,
+    {...filters,from:previous.from,to:previous.to,sort:'occurred_at',order:'desc',page:1,page_size:1},allowedSiteIds);
+  if(result.total===0)return {available:false,current_total:currentTotal,previous_total:0,
+    change_percent:null,direction:'unknown',note:'Vergleichswerte für den Vorzeitraum nicht verfügbar'};
+  const change=Math.round(((currentTotal-result.total)/result.total)*1000)/10;
+  return {available:true,current_total:currentTotal,previous_total:result.total,change_percent:change,
+    direction:change>0?'up':change<0?'down':'unchanged',note:null};
 }
 
 export function customerReportFilterResponse(filters:CustomerReportFilters,range:{fromDay:string;toDay:string},page:number,pageSize:number,total:number){

@@ -41,6 +41,15 @@ describe('object management OpenAPI coverage', () => {
     ['/customers/{id}/profile', 'get', false],
     ['/customers/{id}/tasks', 'post', true],
     ['/customers/{id}/tasks/{taskId}', 'patch', true],
+    ['/customer-reports/kinds', 'get', false],
+    ['/customer-reports/preview/{kind}', 'get', false],
+    ['/customer-reports/management/overview', 'get', false],
+    ['/customer-reports/releases', 'post', true],
+    ['/customer-reports/releases/{id}/history', 'get', false],
+    ['/customer-reports/releases/{id}/export', 'get', false],
+    ['/customer-portal/releases', 'get', false],
+    ['/customer-portal/access', 'put', true],
+    ['/customer-portal/access/{userId}/{customerId}', 'patch', true],
   ];
 
   it.each(endpoints)('documents %s %s with session security', (path, method, requiresCsrf) => {
@@ -320,5 +329,15 @@ describe('DMS stage 2 OpenAPI coverage', () => {
     expect(reminders.parameters?.map(parameter=>parameter.name)).toEqual(expect.arrayContaining(['document_id','page','page_size']));
     expect(reminders.description).toContain('delivered');
     expect(reminders.responses!['200'].description).toContain('X-Total-Count');
+  });
+});
+
+describe('customer report enterprise OpenAPI coverage', () => {
+  it('documents server-side portal identity, immutable history and export headers', () => {
+    expect(paths['/customer-portal/releases'].get.description).toContain('customer_id');
+    expect(paths['/customer-reports/releases/{id}/history'].get.summary).toContain('Statushistorie');
+    expect(paths['/customer-reports/releases/{id}/export'].get.description).toContain('X-Report-Export-Version');
+    expect(paths['/customer-portal/access'].put.description).toContain('account_security:manage');
+    expect(paths['/customer-reports/management/overview'].get.description).toContain('ohne eigenen Reporting-Store');
   });
 });

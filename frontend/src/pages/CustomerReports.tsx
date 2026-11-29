@@ -1,5 +1,6 @@
 import {FormEvent,useCallback,useEffect,useState} from 'react';
 import {api,hasPermission} from '../lib/api';
+import '../styles/customer-reports.css';
 import {useSearchParams} from 'react-router-dom';
 import {berlinToday,formatDate,formatDateTime,formatNumber} from '../lib/format';
 import {commonText} from '../lib/text';
@@ -19,16 +20,39 @@ type Filter={
   from:string;to:string;site_id:string|null;customer_id:string|null;q:string|null;
   sort:string;order:string;page:number;page_size:number;total:number;page_count:number;timezone:string;
 };
-type Preview={kind:string;kind_label:string;metric_label:string;rows:Row[];filter:Filter};
+type Summary={
+  total:number;closed:number;open:number;notable:number;
+  by_status:Record<string,number>;by_category:Record<string,number>;by_site:Record<string,number>;
+  completeness_percent:number|null;completeness_note:string|null;
+};
+type Comparison={
+  available:boolean;current_total:number;previous_total:number;change_percent:number|null;
+  direction:'up'|'down'|'unchanged'|'unknown';note:string|null;
+};
+type Preview={kind:string;kind_label:string;metric_label:string;rows:Row[];filter:Filter;summary?:Summary;comparison?:Comparison};
 type Release={
   id:string;title:string;kind:string;kind_label:string;status:string;
   customer_id:string;customer_name:string|null;row_count:number;fingerprint:string;
   from:string;to:string;site_id:string|null;created_by:string;created_at:string;
   approved_by:string|null;approved_at:string|null;rejected_reason:string|null;
   revoked_reason:string|null;filters:Record<string,unknown>;
+  integrity_status?:string;export_version?:number;snapshot_at?:string|null;
+  submitted_at?:string|null;reviewed_at?:string|null;approval_note?:string|null;
 };
-type ReleaseDetail=Release&{rows:Row[];allowed_site_ids:string[];current_row_count:number;data_basis_current:boolean};
-type PortalDetail=Release&{rows:Row[];read_only:boolean;export_allowed:boolean};
+type ReleaseDetail=Release&{
+  rows:Row[];allowed_site_ids:string[];current_row_count:number;data_basis_current:boolean;
+  summary?:Summary;comparison?:Comparison;
+};
+type PortalDetail=Release&{rows:Row[];read_only:boolean;export_allowed:boolean;summary?:Summary};
+type Overview={
+  total:number;by_status:Record<string,number>;by_kind:Record<string,number>;row_total:number;
+  customer_count:number;pending_review:number;integrity_issues:number;outdated_snapshots:number;
+  recent:(Release&{integrity_valid:boolean;data_basis_current:boolean})[];
+};
+type HistoryEntry={
+  version:number;from_status:string|null;to_status:string;actor_id:string|null;
+  reason:string|null;note:string|null;fingerprint:string;created_at:string;
+};
 
 const STATUS_LABEL:Record<string,string>={
   draft:'Entwurf',in_review:'In Prüfung',approved:'Freigegeben',rejected:'Zurückgegeben',revoked:'Widerrufen',
@@ -44,6 +68,36 @@ async function required<T>(path:string,options:RequestInit={}):Promise<T>{
   if(value===undefined)throw new Error(commonText.requestFailed);
   return value;
 }
+function Metrics({items}:{items:{label:string;value:string|number;hint?:string}[]}){
+  return <div className="customer-report-metrics">
+    {items.map(item=><div className="customer-report-metric" key={item.label}>
+      <span>{item.label}</span><strong>{typeof item.value==='number'?formatNumber(item.value):item.value}</strong>
+      {item.hint&&<small>{item.hint}</small>}
+    </div>)}
+  </div>;
+}
+function StatusChart({summary,caption}:{summary:Summary;caption:string}){
+  const entries=Object.entries(summary.by_status??{}).sort((a,b)=>b[1]-a[1]);
+  const max=Math.max(1,...entries.map(([,value])=>value));
+  return <div className="customer-report-chart" role="img" aria-label={`${caption}: ${entries.map(([label,value])=>`${label} ${value}`).join(', ')}`}>
+    <strong>{caption}</strong>
+    {entries.length?entries.map(([label,value])=><div className="customer-report-chart-row" key={label}>
+      <span>{label}</span>
+      <div className="customer-report-chart-track"><span style={{width:`${(value/max)*100}%`}}/></div>
+      <b>{formatNumber(value)}</b>
+    </div>):<p className="muted">Keine Daten im Berichtszeitraum.</p>}
+  </div>;
+}
+function ComparisonNote({comparison}:{comparison?:Comparison|null}){
+  if(!comparison)return null;
+  if(!comparison.available)return <p className="muted">{comparison.note??'Kein Vergleichswert verfügbar.'}</p>;
+  const change=comparison.change_percent??0;
+  return <p className="customer-report-comparison">
+    Vorperiodenvergleich: <strong>{formatNumber(comparison.previous_total)}</strong> →{' '}
+    <strong>{formatNumber(comparison.current_total)}</strong> Nachweise
+    ({change>0?'+':''}{change} %; {comparison.direction==='up'?'mehr':comparison.direction==='down'?'weniger':'unverändert'}).
+  </p>;
+}
 
 export function CustomerReports(){
   const [searchParams]=useSearchParams();
@@ -55,7 +109,7 @@ export function CustomerReports(){
   const canExport=hasPermission('customer_reports:export');
   const canPortal=hasPermission('customer_portal:read');
 
-  const [tab,setTab]=useState<'create'|'releases'|'portal'>(canPortal&&!canRead?'portal':'create');
+  const [tab,setTab]=useState<'overview'|'create'|'releases'|'portal'>(canPortal&&!canRead?'portal':'create');
   const [kinds,setKinds]=useState<Kind[]>([]);
   const [customers,setCustomers]=useState<Customer[]>([]);
   const [sites,setSites]=useState<Site[]>([]);
@@ -73,7 +127,9 @@ export function CustomerReports(){
   const [releases,setReleases]=useState<Release[]>([]);
   const [portalReleases,setPortalReleases]=useState<Release[]>([]);
   const [detail,setDetail]=useState<ReleaseDetail|null>(null);
+  const [detailHistory,setDetailHistory]=useState<HistoryEntry[]>([]);
   const [portalDetail,setPortalDetail]=useState<PortalDetail|null>(null);
+  const [overview,setOverview]=useState<Overview|null>(null);
   const [reason,setReason]=useState('');
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
@@ -123,6 +179,13 @@ export function CustomerReports(){
     finally{setLoading(false);}
   },[customerId]);
 
+  const loadOverview=useCallback(async()=>{
+    setLoading(true);setError('');
+    try{setOverview(await required<Overview>('/customer-reports/management/overview'));}
+    catch(cause){setError((cause as Error).message);}
+    finally{setLoading(false);}
+  },[]);
+
   useEffect(()=>{
     if(!canRead)return;
     required<{kinds:Kind[]}>('/customer-reports/kinds').then(value=>setKinds(value.kinds??[])).catch(()=>{});
@@ -157,6 +220,7 @@ export function CustomerReports(){
 
   useEffect(()=>{if(tab==='releases'&&canRead)void loadReleases();},[tab,canRead,loadReleases]);
   useEffect(()=>{if(tab==='portal'&&canPortal)void loadPortal();},[tab,canPortal,loadPortal]);
+  useEffect(()=>{if(tab==='overview'&&canRead)void loadOverview();},[tab,canRead,loadOverview]);
 
   async function createRelease(event:FormEvent){
     event.preventDefault();setError('');setSuccess('');
@@ -192,7 +256,7 @@ export function CustomerReports(){
         :name==='reject'?'Der Bericht wurde zurückgegeben.':'Die Freigabe wurde widerrufen.');
       setReason('');
       await loadReleases();
-      if(detail?.id===id)setDetail(await required<ReleaseDetail>(`/customer-reports/releases/${encodeURIComponent(id)}`));
+      if(detail?.id===id)await openDetail(id);
       if(canPortal)void loadPortal();
     }catch(cause){setError((cause as Error).message);}
     finally{setLoading(false);}
@@ -200,8 +264,13 @@ export function CustomerReports(){
 
   async function openDetail(id:string){
     setError('');setLoading(true);
-    try{setDetail(await required<ReleaseDetail>(`/customer-reports/releases/${encodeURIComponent(id)}`));}
-    catch(cause){setError((cause as Error).message);}
+    try{
+      const [value,history]=await Promise.all([
+        required<ReleaseDetail>(`/customer-reports/releases/${encodeURIComponent(id)}`),
+        required<{history:HistoryEntry[]}>(`/customer-reports/releases/${encodeURIComponent(id)}/history`),
+      ]);
+      setDetail(value);setDetailHistory(history.history??[]);
+    }catch(cause){setError((cause as Error).message);}
     finally{setLoading(false);}
   }
   async function openPortalDetail(id:string){
@@ -226,16 +295,55 @@ export function CustomerReports(){
     <h2>Kundenberichte und Nachweise</h2>
     <p>Echte Nachweise aus den Fachmodulen werden mit gespeicherter Datenbasis geprüft, freigegeben und erst danach im Kundenportal bereitgestellt.</p>
     <nav className="employee-tabs" aria-label="Bereiche der Kundenberichte">
+      {canRead&&<button type="button" className={tab==='overview'?'active':''} onClick={()=>setTab('overview')}>Übersicht</button>}
       {canRead&&<button type="button" className={tab==='create'?'active':''} onClick={()=>setTab('create')}>Bericht erstellen</button>}
       {canRead&&<button type="button" className={tab==='releases'?'active':''} onClick={()=>setTab('releases')}>Entwürfe und Freigaben</button>}
       {canPortal&&<button type="button" className={tab==='portal'?'active':''} onClick={()=>setTab('portal')}>Kundenportal</button>}
     </nav>
-    {error&&<ErrorState message={error} onRetry={()=>{setError('');if(tab==='releases')void loadReleases();if(tab==='portal')void loadPortal();}}/>}
+    {error&&<ErrorState message={error} onRetry={()=>{setError('');if(tab==='releases')void loadReleases();if(tab==='portal')void loadPortal();if(tab==='overview')void loadOverview();}}/>}
     {success&&<p className="customer-report-success" role="status">{success}</p>}
     {loading&&<LoadingSkeleton rows={3}/>}
 
+    {tab==='overview'&&canRead&&<Section id="customer-report-overview" title="Managementübersicht"
+      description="Kennzahlen aus vorhandenen Freigaben; keine第二 Reporting-Datenbank und keine simulierten Werte.">
+      {overview&&<>
+        <Metrics items={[
+          {label:'Berichte gesamt',value:overview.total},
+          {label:'Nachweise',value:overview.row_total},
+          {label:'Kunden',value:overview.customer_count},
+          {label:'In Prüfung',value:overview.pending_review},
+          {label:'Integritätsabweichungen',value:overview.integrity_issues},
+          {label:'Veraltete Snapshots',value:overview.outdated_snapshots},
+        ]}/>
+        <div className="customer-report-overview-grid">
+          <StatusChart summary={{total:overview.total,closed:0,open:0,notable:0,
+            by_status:overview.by_status??{},by_category:overview.by_kind??{},by_site:{},
+            completeness_percent:null,completeness_note:null}} caption="Freigabestatus"/>
+          <div className="customer-report-chart">
+            <strong>Nachweisarten</strong>
+            {Object.entries(overview.by_kind??{}).map(([label,value])=><div className="customer-report-chart-row" key={label}>
+              <span>{label}</span><b>{formatNumber(value)}</b>
+            </div>)}
+          </div>
+        </div>
+        <ResponsiveTable<Release&{integrity_valid:boolean;data_basis_current:boolean}> columns={[
+          {key:'title',label:'Bericht',render:row=><strong>{row.title}</strong>},
+          {key:'status',label:'Status',render:row=><Badge tone={STATUS_TONE[row.status]??'neutral'}>{STATUS_LABEL[row.status]??row.status}</Badge>},
+          {key:'integrity',label:'Integrität',render:row=><Badge tone={row.integrity_valid?'good':'critical'}>{row.integrity_valid?'Gültig':'Abweichung'}</Badge>},
+          {key:'current',label:'Datenbasis',render:row=><Badge tone={row.data_basis_current?'good':'warning'}>{row.data_basis_current?'Aktuell':'Veraltet'}</Badge>},
+          {key:'rows',label:'Nachweise',render:row=>formatNumber(row.row_count)},
+        ]} rows={overview.recent??[]} rowKey={row=>row.id}
+          empty="Noch keine Freigaben vorhanden." caption="Letzte Kundenberichte"/>
+      </>}
+    </Section>}
+
     {tab==='create'&&canRead&&<>
       <Section id="customer-report-filter" title="Bericht vorbereiten" description="Filter, Sortierung und Zeitraum werden serverseitig auf echte Fachdaten angewendet.">
+        <ol className="customer-report-steps">
+          <li><span>1</span> Filter und Zeitraum festlegen</li>
+          <li><span>2</span> Vorschau mit Kennzahlen prüfen</li>
+          <li><span>3</span> Entwurf anlegen und durch eine zweite Person freigeben</li>
+        </ol>
         <form onSubmit={createRelease} className="customer-report-form">
           {canWrite&&<label>Titel
             <input value={title} onChange={event=>setTitle(event.target.value)} minLength={3} maxLength={160} required placeholder="Nachweisbericht November"/>
@@ -259,27 +367,36 @@ export function CustomerReports(){
               {sites.map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
             </select>
           </label>
-          <label>Von<input type="date" value={from} max={to||today} onChange={event=>setFrom(event.target.value)}/></label>
-          <label>Bis<input type="date" value={to} min={from||undefined} max={today} onChange={event=>setTo(event.target.value)}/></label>
-          <label>Suche<input value={q} onChange={event=>setQ(event.target.value)} placeholder="Objekt, Kategorie oder Bezeichnung"/></label>
+          <label>Von<input type="date" value={from} max={to||today} onChange={event=>{setFrom(event.target.value);setPreview(null);}}/></label>
+          <label>Bis<input type="date" value={to} min={from||undefined} max={today} onChange={event=>{setTo(event.target.value);setPreview(null);}}/></label>
+          <label>Suche<input value={q} onChange={event=>{setQ(event.target.value);setPreview(null);}} placeholder="Objekt, Kategorie oder Bezeichnung"/></label>
           <label>Sortierung
-            <select value={sort} onChange={event=>setSort(event.target.value)}>
+            <select value={sort} onChange={event=>{setSort(event.target.value);setPreview(null);}}>
               <option value="occurred_at">Zeitpunkt</option><option value="site_name">Objekt</option>
               <option value="category">Kategorie</option><option value="label">Bezeichnung</option>
               <option value="status">Status</option>
             </select>
           </label>
           <label>Richtung
-            <select value={order} onChange={event=>setOrder(event.target.value)}>
+            <select value={order} onChange={event=>{setOrder(event.target.value);setPreview(null);}}>
               <option value="desc">Absteigend</option><option value="asc">Aufsteigend</option>
             </select>
           </label>
           <button type="button" onClick={()=>void loadPreview()}>Vorschau laden</button>
-          {canWrite&&<button type="submit" disabled={loading}>Entwurf anlegen</button>}
+          {canWrite&&<button type="submit" disabled={loading||!preview}>Entwurf anlegen</button>}
         </form>
       </Section>
       {customerName&&<p>Berichtsbereich des Kunden <strong>{customerName}</strong>; die Auswertung berücksichtigt nur verknüpfte Objekte.</p>}
       {preview&&<Section id="customer-report-preview" title="Vorschau" description={`${formatNumber(preview.filter.total)} ${preview.metric_label} im gewählten Zeitraum. Ohne Freigabe keine Kundenweitergabe.`}>
+        {preview.summary&&<Metrics items={[
+          {label:'Nachweise',value:preview.summary.total},
+          {label:'Abgeschlossen',value:preview.summary.closed},
+          {label:'Offen',value:preview.summary.open},
+          {label:'Auffällig',value:preview.summary.notable},
+          {label:'Vollständigkeit',value:preview.summary.completeness_percent===null?'–':`${preview.summary.completeness_percent} %`},
+        ]}/>}
+        {preview.summary&&<StatusChart summary={preview.summary} caption="Statusverteilung der Vorschau"/>}
+        <ComparisonNote comparison={preview.comparison}/>
         <ResponsiveTable columns={rowColumns} rows={preview.rows} rowKey={row=>row.id}
           empty="Keine Nachweise im gewählten Zeitraum." caption="Vorschau der Nachweise aus den Fachtabellen"/>
         <Pagination page={preview.filter.page} pages={preview.filter.page_count} total={preview.filter.total}
@@ -301,6 +418,8 @@ export function CustomerReports(){
         {key:'status',label:'Status',render:row=><Badge tone={STATUS_TONE[row.status]??'neutral'}>{STATUS_LABEL[row.status]??row.status}</Badge>},
         {key:'period',label:'Zeitraum',render:row=>`${formatDate(row.from)} – ${formatDate(row.to)}`},
         {key:'rows',label:'Nachweise',render:row=>formatNumber(row.row_count)},
+        {key:'integrity',label:'Integrität',render:row=>row.integrity_status
+          ?<Badge tone={row.integrity_status==='gueltig'?'good':'critical'}>{row.integrity_status==='gueltig'?'Gültig':'Abweichung'}</Badge>:null},
         {key:'actions',label:'Aktion',render:row=><button type="button" onClick={()=>void openDetail(row.id)}>Details</button>},
       ]} rows={releases} rowKey={row=>row.id} empty="Noch keine Kundenberichte angelegt."
         caption="Gespeicherte Kundenberichte des Mandanten"/>
@@ -308,6 +427,7 @@ export function CustomerReports(){
 
     {tab==='portal'&&canPortal&&<Section id="customer-report-portal" title="Kundenportal"
       description="Schreibgeschützte Ansicht ausschließlich freigegebener eigener Berichte. Exporte sind hier bewusst nicht verfügbar.">
+      <p className="customer-report-readonly">Nur freigegebene Schnappschüsse. Die Kundenidentität wird serverseitig aus Ihrem Konto abgeleitet; ein übergebener Kunde ändert nichts an Ihrer Berechtigung.</p>
       <ResponsiveTable<Release> columns={[
         {key:'title',label:'Bericht',render:row=><strong>{row.title}</strong>},
         {key:'customer',label:'Kunde',render:row=>row.customer_name??row.customer_id},
@@ -328,10 +448,34 @@ export function CustomerReports(){
         <div className="ops-meta"><dt>Zeitraum</dt><dd>{formatDate(detail.from)} – {formatDate(detail.to)}</dd></div>
         <div className="ops-meta"><dt>Nachweise</dt><dd>{formatNumber(detail.row_count)}</dd></div>
         <div className="ops-meta"><dt>Datenbasis</dt><dd>{detail.data_basis_current?'Aktuell':'Seit dem Entwurf verändert'}</dd></div>
+        <div className="ops-meta"><dt>Integrität</dt><dd>{detail.integrity_status==='gueltig'?'SHA-256 gültig':detail.integrity_status??'Nicht geprüft'}</dd></div>
+        <div className="ops-meta"><dt>Snapshot</dt><dd>{detail.snapshot_at?formatDateTime(detail.snapshot_at):'Version 1'}</dd></div>
         <div className="ops-meta"><dt>Fingerprint</dt><dd><code>{detail.fingerprint.slice(0,16)}…</code></dd></div>
+        {detail.submitted_at&&<div className="ops-meta"><dt>Eingereicht</dt><dd>{formatDateTime(detail.submitted_at)}</dd></div>}
+        {detail.reviewed_at&&<div className="ops-meta"><dt>Geprüft</dt><dd>{formatDateTime(detail.reviewed_at)}</dd></div>}
+        {detail.approved_at&&<div className="ops-meta"><dt>Freigegeben</dt><dd>{formatDateTime(detail.approved_at)}</dd></div>}
+        {detail.approval_note&&<div className="ops-meta"><dt>Freigabenotiz</dt><dd>{detail.approval_note}</dd></div>}
         {detail.rejected_reason&&<div className="ops-meta"><dt>Grund der Rückgabe</dt><dd>{detail.rejected_reason}</dd></div>}
         {detail.revoked_reason&&<div className="ops-meta"><dt>Grund des Widerrufs</dt><dd>{detail.revoked_reason}</dd></div>}
       </dl>
+      {detail.summary&&<>
+        <Metrics items={[
+          {label:'Abgeschlossen',value:detail.summary.closed},
+          {label:'Offen',value:detail.summary.open},
+          {label:'Auffällig',value:detail.summary.notable},
+          {label:'Vollständigkeit',value:detail.summary.completeness_percent===null?'–':`${detail.summary.completeness_percent} %`},
+        ]}/>
+        <StatusChart summary={detail.summary} caption="Statusverteilung der Freigabe"/>
+      </>}
+      <ComparisonNote comparison={detail.comparison}/>
+      {detailHistory.length>0&&<div className="customer-report-history">
+        <strong>Statushistorie</strong>
+        <ol>{detailHistory.map(entry=><li key={entry.version}>
+          <span>{formatDateTime(entry.created_at)}</span>
+          <Badge tone={STATUS_TONE[entry.to_status]??'neutral'}>{STATUS_LABEL[entry.to_status]??entry.to_status}</Badge>
+          <small>Version {entry.version}{entry.reason?` · ${entry.reason}`:''}{entry.note?` · ${entry.note}`:''}</small>
+        </li>)}</ol>
+      </div>}
       <ResponsiveTable columns={rowColumns} rows={detail.rows} rowKey={row=>row.id}
         empty="Keine Nachweise in freigegebener Datenbasis." caption="Freigegebene Nachweise"/>
       {(canApprove||canWrite)&&<label>Begründung für Rückgabe oder Widerruf
@@ -357,6 +501,7 @@ export function CustomerReports(){
         <div className="ops-meta"><dt>Zeitraum</dt><dd>{formatDate(portalDetail.from)} – {formatDate(portalDetail.to)}</dd></div>
         <div className="ops-meta"><dt>Nachweise</dt><dd>{formatNumber(portalDetail.row_count)}</dd></div>
       </dl>
+      {portalDetail.summary&&<StatusChart summary={portalDetail.summary} caption="Statusverteilung"/>}
       <ResponsiveTable columns={rowColumns} rows={portalDetail.rows} rowKey={row=>row.id}
         empty="Keine Nachweise im freigegebenen Zeitraum." caption="Freigegebene Nachweise"/>
     </Modal>}
