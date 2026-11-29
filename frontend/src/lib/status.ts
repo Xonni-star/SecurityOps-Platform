@@ -364,6 +364,7 @@ const domainLabels: Record<StatusDomain, Record<string, string>> = {
     superadmin: 'Systemadministrator',
     operator: 'Disponent',
     viewer: 'Betrachter',
+    reporting_manager: 'Reporting-Verantwortlicher',
   },
   channel: {
     in_app: 'In-App',
