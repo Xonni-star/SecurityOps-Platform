@@ -1,4 +1,5 @@
 import type {Chart,ChartDatum,FilterState,DashboardKpi} from './types';
+import type {ReportingViewMode} from './intelligence-types';
 
 export const initialFilters:FilterState={
   from:'',to:'',view:'zeitraum',as_of:'',tag:'',woche:'',site_id:'',customer_id:'',employee_id:'',
@@ -67,6 +68,22 @@ export function readUrlState():{filters:FilterState;selected:string}{
   if(typeof window==='undefined')return {filters:initialFilters,selected:''};
   const params=new URLSearchParams(window.location.search);
   return {filters:readFilterState(params),selected:first(params,'modul','module')};
+}
+
+/** Die Intelligence-Ansicht ist ein In-Page-Deep-Link, keine neue Route.
+ *  Unbekannte Werte bleiben bewusst beim klassischen Reporting-Zentrum. */
+export function readReportingView(params:URLSearchParams):ReportingViewMode{
+  return params.get('ansicht')==='intelligence'?'intelligence':'center';
+}
+
+/** Baut die URL für den Ansichtswechsel, ohne Filter oder fremde Parameter
+ *  zu verlieren. Das eigentliche Schreiben bleibt im Seiten-Orchestrator. */
+export function reportingViewUrl(params:URLSearchParams,mode:ReportingViewMode):string{
+  const next=new URLSearchParams(params);
+  if(mode==='intelligence')next.set('ansicht','intelligence');
+  else next.delete('ansicht');
+  const query=next.toString();
+  return `${window.location.pathname}${query?`?${query}`:''}${window.location.hash}`;
 }
 
 /** KPI-Drilldowns überschreiben nur tatsächlich übermittelte Filter. */

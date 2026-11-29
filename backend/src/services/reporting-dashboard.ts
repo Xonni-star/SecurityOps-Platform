@@ -205,3 +205,6 @@ export async function reportingDashboard(
     kpis,
   };
 }
+
+/** Öffentlicher KPI-Vertrag für die Intelligence-Erweiterungen. */
+export type DashboardKpi=Awaited<ReturnType<typeof reportingDashboard>>['kpis'][number];

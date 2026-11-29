@@ -83,6 +83,7 @@ export function AccountSecurity(){
           <select value={role} onChange={event=>setRole(event.target.value)}>
             <option value="operator">Disponent</option>
             <option value="viewer">Betrachter</option>
+            <option value="reporting_manager">Reporting-Verantwortlicher</option>
             <option value="admin">Administrator</option>
             <option value="superadmin">Systemadministrator</option>
           </select>

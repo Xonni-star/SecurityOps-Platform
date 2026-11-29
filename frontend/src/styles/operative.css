@@ -98,6 +98,9 @@
 .ops-chart-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ops-chart-track{display:block;height:9px;background:var(--ops-panel);border-radius:999px;overflow:hidden}
 .ops-chart-bar{display:block;height:100%;background:var(--ops-accent);border-radius:999px}
+.ops-chart-row.ops-forecast .ops-chart-label{color:var(--ops-muted)}
+.ops-chart-row.ops-forecast .ops-chart-bar{background:var(--ops-warning)}
+.ops-history button{margin-left:8px}
 
 .ops-alerts{display:grid;gap:10px}
 .ops-alert{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;padding:12px;border:1px solid var(--ops-border);border-radius:10px;background:var(--ops-panel-strong)}
@@ -151,7 +154,8 @@
 .ops-form-grid .ops-span-2{grid-column:span 2}
 .ops-success{padding:9px 12px;border-radius:8px;border:1px solid var(--ops-good);color:var(--ops-good)!important;background:var(--ops-panel-strong)}
 
-.ops-tabs{display:flex;gap:6px;overflow-x:auto;border-bottom:1px solid var(--ops-border);padding-bottom:8px}
+.ops-page>section{min-width:0}
+.ops-tabs{display:flex;gap:6px;overflow-x:auto;max-width:100%;border-bottom:1px solid var(--ops-border);padding-bottom:8px}
 .ops-tabs button{white-space:nowrap;background:transparent;color:var(--ops-muted);border-color:transparent}
 .ops-tabs button.active{background:var(--ops-accent);color:#fff}
 .ops-tab-panel{display:grid;gap:14px;min-width:0}
