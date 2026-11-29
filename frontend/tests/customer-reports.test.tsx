@@ -18,7 +18,13 @@ const filter={
   from:'2026-11-01',to:'2026-11-28',site_id:siteId,customer_id:customerId,q:'Tor',
   sort:'occurred_at',order:'desc',page:1,page_size:25,total:1,page_count:1,timezone:'Europe/Berlin',
 };
-const preview={kind:'incidents',kind_label:'Einsätze',metric_label:'Einsätze',rows:[row],filter};
+const summary={
+  total:1,closed:1,open:0,notable:0,by_status:{Abgeschlossen:1},by_category:{Einsatz:1},
+  by_site:{Nordgebäude:1},completeness_percent:100,completeness_note:null,
+};
+const comparison={available:true,current_total:1,previous_total:2,change_percent:-50,
+  direction:'down' as const,note:null};
+const preview={kind:'incidents',kind_label:'Einsätze',metric_label:'Einsätze',rows:[row],filter,summary,comparison};
 const release={
   id:'release-1',title:'Nachweisbericht November',kind:'incidents',kind_label:'Einsätze',
   status:'in_review',customer_id:customerId,customer_name:'Nordlicht GmbH',row_count:1,
@@ -52,8 +58,16 @@ beforeEach(()=>{
     if(path.startsWith('/customer-reports/preview'))return preview;
     if(path==='/customer-reports/releases')return {releases:[release]};
     if(path==='/customer-reports/releases/release-1')return {
-      ...release,status:detailStatus,rows:[row],allowed_site_ids:[siteId],current_row_count:1,data_basis_current:true,
+      ...release,status:detailStatus,rows:[row],allowed_site_ids:[siteId],current_row_count:1,
+      data_basis_current:true,integrity_status:'gueltig',summary,comparison,
     };
+    if(path==='/customer-reports/releases/release-1/history')return {history:[{
+      version:1,from_status:null,to_status:'draft',actor_id:'author',reason:null,note:null,
+      fingerprint:'a'.repeat(64),created_at:'2026-11-28T09:00:00.000Z',
+    }]};
+    if(path==='/customer-reports/management/overview')return {total:1,by_status:{in_review:1},
+      by_kind:{incidents:1},row_total:1,customer_count:1,pending_review:1,integrity_issues:0,
+      outdated_snapshots:0,recent:[{...release,integrity_valid:true,data_basis_current:true}]};
     if(path.startsWith('/customer-portal/releases?'))return {releases:[{...release,status:'approved'}]};
     if(path==='/customer-portal/releases/release-1')return {
       ...release,status:'approved',rows:[row],read_only:true,export_allowed:false,
@@ -102,6 +116,24 @@ describe('Customer reports page',()=>{
     expect(await screen.findByText(/Exportfunktionen sind im Kundenportal nicht enthalten/)).toBeTruthy();
     expect(screen.queryByRole('button',{name:/exportieren/})).toBeNull();
     expect(apiMock.mock.calls.some(([path])=>String(path).includes('/customer-reports/releases/'))).toBe(false);
+  });
+
+  it('shows real management figures, comparison values and immutable history',async()=>{
+    renderPage('/customer-reports');
+    fireEvent.click(screen.getByRole('button',{name:'Übersicht'}));
+    expect(await screen.findByText('Integritätsabweichungen')).toBeTruthy();
+    expect(screen.getByText('Veraltete Snapshots')).toBeTruthy();
+    expect(screen.getAllByText('In Prüfung').length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole('button',{name:'Bericht erstellen'}));
+    fireEvent.click(await screen.findByRole('button',{name:'Vorschau laden'}));
+    expect(await screen.findByText(/Vorperiodenvergleich/)).toBeTruthy();
+    expect(document.body.textContent).toContain('2 → 1 Nachweise');
+
+    fireEvent.click(screen.getByRole('button',{name:'Entwürfe und Freigaben'}));
+    fireEvent.click(await screen.findByRole('button',{name:'Details'}));
+    expect(await screen.findByText('Statushistorie')).toBeTruthy();
+    expect(screen.getAllByText(/Version 1/).length).toBeGreaterThan(0);
   });
 
   it('runs the approval workflow from the release list',async()=>{
