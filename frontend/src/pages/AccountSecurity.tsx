@@ -12,20 +12,31 @@ type Account={
   locked_permanently:boolean;
   last_failed_login_at:string|null;
 };
+type Site={id:string;name:string};
 type User={id:string;email:string;role:string;mfa_enrolled_at:string|null;locked_permanently:boolean;created_at:string};
+type SiteAssignment={role:string;site_ids:string[]};
 
 export function AccountSecurity(){
   const [accounts,setAccounts]=useState<Account[]>([]);
   const [users,setUsers]=useState<User[]>([]);
+  const [sites,setSites]=useState<Site[]>([]);
+  const [assignments,setAssignments]=useState<Record<string,string[]>>({});
   const [error,setError]=useState('');
   const [email,setEmail]=useState('');
   const [password,setPassword]=useState('');
   const [role,setRole]=useState('operator');
+  const [siteIds,setSiteIds]=useState<string[]>([]);
 
   const load=async()=>{
     try{
       if(hasPermission('account_security:read'))setAccounts(await api<Account[]>('/auth/lockout/accounts')||[]);
-      if(hasPermission('account_security:manage'))setUsers(await api<User[]>('/auth/accounts')||[]);
+      if(hasPermission('account_security:manage')){
+        const [nextUsers,nextSites]=await Promise.all([api<User[]>('/auth/accounts'),api<Site[]>('/sites')]);
+        const list=nextUsers??[];setUsers(list);setSites(nextSites??[]);
+        const leads=list.filter(item=>item.role==='watchbook_object_lead');
+        const pairs=await Promise.all(leads.map(async item=>[item.id,(await api<SiteAssignment>(`/auth/accounts/${item.id}/sites`))?.site_ids??[]] as const));
+        setAssignments(Object.fromEntries(pairs));
+      }
     }catch(cause){setError((cause as Error).message);}
   };
 
@@ -35,11 +46,21 @@ export function AccountSecurity(){
     event.preventDefault();
     setError('');
     try{
-      await api('/auth/accounts',{method:'POST',body:JSON.stringify({email,password,role})});
+      const created=await api<User>('/auth/accounts',{method:'POST',body:JSON.stringify({email,password,role})});
+      if(role==='watchbook_object_lead'&&created?.id)await api(`/auth/accounts/${created.id}/sites`,{method:'PUT',body:JSON.stringify({site_ids:siteIds})});
       setEmail('');
       setPassword('');
       setRole('operator');
+      setSiteIds([]);
       await load();
+    }catch(cause){setError((cause as Error).message);}
+  }
+
+  async function saveSites(userId:string){
+    setError('');
+    try{
+      const next=await api<SiteAssignment>(`/auth/accounts/${userId}/sites`,{method:'PUT',body:JSON.stringify({site_ids:assignments[userId]??[]})});
+      setAssignments(current=>({...current,[userId]:next?.site_ids??[]}));
     }catch(cause){setError((cause as Error).message);}
   }
 
@@ -84,15 +105,29 @@ export function AccountSecurity(){
             <option value="operator">Disponent</option>
             <option value="viewer">Betrachter</option>
             <option value="reporting_manager">Reporting-Verantwortlicher</option>
+            <option value="watchbook_object_lead">Objektleitung (Wachbuch)</option>
             <option value="admin">Administrator</option>
             <option value="superadmin">Systemadministrator</option>
           </select>
         </label>
+        {role==='watchbook_object_lead'&&<label>Objektbereich
+          <select multiple value={siteIds} onChange={event=>setSiteIds(Array.from(event.target.selectedOptions,item=>item.value))}>
+            {sites.map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
+          </select>
+        </label>}
         <button type="submit">Konto anlegen</button>
       </form>
       <h3>Benutzerkonten</h3>
       <ul>{users.map(user=><li key={user.id}>
         <strong>{user.email}</strong> · {roleLabel(user.role)} · Zwei-Faktor-Authentifizierung: {user.mfa_enrolled_at?'eingerichtet':'nicht eingerichtet'} · {user.locked_permanently?'dauerhaft gesperrt':'aktiv'}
+        {user.role==='watchbook_object_lead'&&<div>
+          <label>Objektzuordnung
+            <select multiple value={assignments[user.id]??[]} onChange={event=>setAssignments(current=>({...current,[user.id]:Array.from(event.target.selectedOptions,item=>item.value)}))}>
+              {sites.map(site=><option key={site.id} value={site.id}>{site.name}</option>)}
+            </select>
+          </label>
+          <button type="button" onClick={()=>void saveSites(user.id)}>Objektzuordnung speichern</button>
+        </div>}
       </li>)}</ul>
     </>}
     <h3>Anmeldesicherheit</h3>

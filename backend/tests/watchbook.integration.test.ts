@@ -70,3 +70,35 @@ describePostgres('PostgreSQL watchbook guarantees',()=>{
     expect((await client.query('SELECT content FROM watchbook_revisions WHERE id=$1',[revisionA])).rows[0].content).toBe('Initial');
   });
 });
+
+describePostgres('Migration 078 watchbook professionalization',()=>{
+  let client:pg.Client;
+  const suffix=randomUUID().replaceAll('-','');
+
+  beforeAll(async()=>{
+    client=new pg.Client({connectionString:databaseUrl});
+    await client.connect();
+  });
+  afterAll(async()=>{await client?.end();});
+
+  it('adds nullable revision fields, forced RLS link tables and site-scoped role grants',async()=>{
+    const columns=(await client.query<{column_name:string}>("SELECT column_name FROM information_schema.columns WHERE table_name='watchbook_revisions'")).rows.map(row=>row.column_name);
+    expect(columns).toEqual(expect.arrayContaining(['subject','revision_reason','hash_algorithm_version','hmac_version']));
+    const tables=(await client.query<{relname:string;relrowsecurity:boolean;relforcerowsecurity:boolean}>("SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class WHERE relname IN ('watchbook_documents','watchbook_handover_links')")).rows;
+    expect(tables).toHaveLength(2);
+    expect(tables.every(row=>row.relrowsecurity&&row.relforcerowsecurity)).toBe(true);
+    const tenant=(await client.query<{id:string}>('INSERT INTO tenants(name) VALUES($1) RETURNING id',[`watchbook-078-${suffix}`])).rows[0].id;
+    try{
+      const user=(await client.query<{id:string}>("INSERT INTO users(tenant_id,email,password_hash,role) VALUES($1,$2,'unused','watchbook_object_lead') RETURNING id",[tenant,`watchbook-078-${suffix}@example.invalid`])).rows[0].id;
+      const grants=(await client.query<{key:string;scope:string}>(`SELECT p.key,rp.scope FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role='watchbook_object_lead'`)).rows;
+      expect(grants.map(row=>`${row.key}:${row.scope}`)).toEqual(expect.arrayContaining([
+        'watchbook:read:site','watchbook:write:site','watchbook:correct:site','watchbook:attach:write:site',
+        'watchbook:link:read:site','operations_measures:write:site','handover:read:site','sites:read:site',
+      ]));
+      expect(grants.every(row=>row.scope==='site')).toBe(true);
+      await client.query('DELETE FROM users WHERE id=$1',[user]);
+    }finally{
+      await client.query('DELETE FROM tenants WHERE id=$1',[tenant]);
+    }
+  });
+});
