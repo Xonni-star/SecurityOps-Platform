@@ -14,6 +14,7 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({
 const {app}=await import('../src/app.js');
 const {checkCustomerReportIntegrity,customerReportFingerprint,
   customerReportSnapshotFingerprint}=await import('../src/services/customer-report-domain.js');
+const {extractPdfText}=await import('./helpers/pdf-text.js');
 
 const tenant='00000000-0000-4000-8000-00000000000a';
 const customer='00000000-0000-4000-8000-0000000000bb';
@@ -456,16 +457,20 @@ describe('Kundenberichtswesen – API',()=>{
     const response=await request(app).get(`/api/v1/customer-reports/releases/${releaseId}/export?format=pdf`)
       .set('Cookie','securityops_session=opaque').responseType('blob');
     expect(response.status).toBe(200);
-    const content=Buffer.from(response.body).toString('latin1');
-    expect(content.startsWith('%PDF-1.4')).toBe(true);
-    expect(content).toContain('KUNDENBERICHT');
-    expect(content).toContain('Management-Zusammenfassung');
-    expect(content).toContain('Statusverteilung');
-    expect(content).toContain('Nachweisdetails');
-    expect(content).toContain(`SHA-256: ${fingerprint}`);
-    expect(content.match(/\/Type \/Page /g)?.length).toBeGreaterThanOrEqual(3);
-    const xrefOffset=Number(content.match(/startxref\s+(\d+)/)?.[1]);
-    expect(content.slice(xrefOffset,xrefOffset+4)).toBe('xref');
+    const bytes=Buffer.from(response.body);
+    expect(bytes.subarray(0,5).toString()).toBe('%PDF-');
+    const pdf=await extractPdfText(bytes);
+    expect(pdf.text).toContain('KUNDENBERICHT');
+    expect(pdf.text).toContain('Management-Zusammenfassung');
+    expect(pdf.text).toContain('Statusverteilung');
+    expect(pdf.text).toContain('Nachweisdetails');
+    expect(pdf.text).toContain(`SHA-256: ${fingerprint}`);
+    expect(pdf.text).toContain('Datenfeld-Vollständigkeit');
+    expect(pdf.text).toContain('Uhr');
+    expect(pdf.pageCount).toBeGreaterThanOrEqual(3);
+    expect(pdf.pages.every((page,index)=>page.includes(`Seite ${index+1} von ${pdf.pageCount}`))).toBe(true);
+    const xrefOffset=Number(bytes.toString('latin1').match(/startxref\s+(\d+)/)?.[1]);
+    expect(bytes.subarray(xrefOffset,xrefOffset+4).toString()).toBe('xref');
   });
 
   it('schreibt Management-Kennzahlen und Fingerprint in den XLSX-Export',async()=>{
@@ -477,6 +482,12 @@ describe('Kundenberichtswesen – API',()=>{
     expect(content).toContain('Kundenbericht');
     expect(content).toContain('Nachweise');
     expect(content).toContain(fingerprint);
+    expect(content).toContain('Datenfeld-Vollständigkeit');
+    expect(content).toContain('Abgeschlossene Nachweise');
+    expect(content).toContain('Nicht abgeschlossene Nachweise');
+    expect(content).toContain('05.11.2026, 11:00 Uhr');
+    expect(content).toContain('<pane ySplit="12" topLeftCell="A13"');
+    expect(content).toContain('<autoFilter ref="A12:G13"');
     expect(content).not.toContain('<f>');
   });
 
@@ -552,6 +563,7 @@ describe('Kundenberichtswesen – API',()=>{
   it('liest Portalzuordnungen nur mit Kontensicherheitsrecht',async()=>{
     queryMock.mockImplementation(async(sql:string,_values?:unknown[])=>{
       if(sql.includes('FROM sessions'))return result([activeUser]);
+      if(sql.includes('SELECT count(*)::int AS total'))return result([{total:1}]);
       if(sql.includes('FROM customer_portal_access pa'))return result([{
         id:releaseId,user_id:portalUser,customer_id:customer,status:'active',
         allowed_site_ids:[site],email:'portal@example.invalid',customer_name:'Nordlicht GmbH',
@@ -562,6 +574,7 @@ describe('Kundenberichtswesen – API',()=>{
     const allowed=await request(app).get('/api/v1/customer-portal/access')
       .set('Cookie','securityops_session=opaque');
     expect(allowed.status).toBe(200);
+    expect(allowed.body).toEqual(expect.objectContaining({total:1,page:1,limit:25,pages:1}));
     expect(allowed.body.access[0]).toEqual(expect.objectContaining({
       user_id:portalUser,customer_id:customer,allowed_site_ids:[site],
     }));
@@ -570,6 +583,48 @@ describe('Kundenberichtswesen – API',()=>{
     const denied=await request(app).get('/api/v1/customer-portal/access')
       .set('Cookie','securityops_session=opaque');
     expect(denied.status).toBe(403);
+  });
+
+  it('paginiert Portalzuordnungen serverseitig mit Suche, Status und Mandantengrenze',async()=>{
+    activeUser=user({permissions:['account_security:manage']});
+    const calls:{sql:string;values:unknown[]}[]=[];
+    queryMock.mockImplementation(async(sql:string,values:unknown[]=[])=>{
+      if(sql.includes('FROM sessions'))return result([activeUser]);
+      if(sql.includes('SELECT count(*)::int AS total')){
+        calls.push({sql,values});
+        return result([{total:42}]);
+      }
+      if(sql.includes('FROM customer_portal_access pa')){
+        calls.push({sql,values});
+        return result([{
+          id:releaseId,user_id:portalUser,customer_id:customer,status:'active',
+          allowed_site_ids:[site],email:'portal@example.invalid',customer_name:'Nordlicht GmbH',
+        }]);
+      }
+      return result([]);
+    });
+    const response=await request(app)
+      .get('/api/v1/customer-portal/access?page=2&limit=25&search=portal%25_%5C&status=active')
+      .set('Cookie','securityops_session=opaque');
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual(expect.objectContaining({
+      total:42,page:2,limit:25,pages:2,page_count:2,search:'portal%_\\',status:'active',
+    }));
+    const dataCall=calls.find(call=>call.sql.includes('ORDER BY pa.updated_at DESC'))!;
+    expect(dataCall.sql).toContain('ILIKE $2 ESCAPE');
+    expect(dataCall.sql).toContain('pa.customer_id::text=$3');
+    expect(dataCall.sql).toContain('pa.tenant_id=$1');
+    expect(dataCall.sql).toContain('LIMIT $5 OFFSET $6');
+    expect(dataCall.values[0]).toBe(tenant);
+    expect(dataCall.values[1]).toBe('%portal\\%\\_\\\\%');
+    expect(dataCall.values[2]).toBe('portal%_\\');
+    expect(dataCall.values[3]).toBe('active');
+    expect(dataCall.values.slice(4)).toEqual([25,25]);
+    expect(calls.every(call=>call.values[0]===tenant)).toBe(true);
+
+    const invalid=await request(app).get('/api/v1/customer-portal/access?status=deleted')
+      .set('Cookie','securityops_session=opaque');
+    expect(invalid.status).toBe(400);
   });
 
   it('lädt alle aktiven Portalkunden und behandelt customer_id nur als Filter',async()=>{
@@ -700,7 +755,10 @@ describe('Kundenberichtswesen – API',()=>{
       status:'running',checked:0,unchecked:1,complete:false,
       run_id:'00000000-0000-4000-8000-0000000000b3',
     }));
-    expect(overview.body.completeness_label).toContain('Objekt-ID');
+    expect(overview.body.completeness_label).toBe('Datenfeld-Vollständigkeit = Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.');
+    expect(overview.body.metric_definitions.offene_berichtsprozesse).toContain('Entwurf');
+    expect(overview.body.metric_definitions.nicht_abgeschlossene_nachweise).toContain('Status');
+    expect(overview.body.metric_definitions.abgeschlossene_nachweise).toContain('abgeschlossenen Statuswerten');
     expect(overview.body.metric_definitions.veraltet).toContain('SHA-256');
   });
 

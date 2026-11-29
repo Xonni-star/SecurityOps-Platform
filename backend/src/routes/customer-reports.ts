@@ -62,7 +62,7 @@ function csv(rows:Row[]){
   const headers=rows.length?Object.keys(rows[0]):['result'];
   return `\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
 }
-function pdf(kind:string,rows:Row[]){
+async function pdf(kind:string,rows:Row[]){
   return pdfReportLines([
     `SecurityOps Kunden-Nachweise – ${kind}`,
     'DIN-77200-Dokumentationsprofil; keine rechtliche oder Zertifizierungsaussage.',
@@ -146,7 +146,7 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
     const rows=released?released.rows:await rowsFor(req,kind,from,to,siteId,siteIds);
     await recordAudit(req.user!.tenantId,req.user!.id,portal?'customer.portal.viewed':'customer.report.exported',portal?'customer_portal':'customer_report',released?.id,{kind,release_id:released?.id??null,site_id:siteId??null,customer_id:customerId??null,from:from.toISOString(),to:to.toISOString(),count:rows.length,format:portal?'json':req.query.format==='pdf'?'pdf':'csv',documentation_profile:'DIN-77200'});
     if(portal)return res.json({kind,documentation_profile:'DIN-77200-Dokumentationsprofil; keine rechtliche oder Zertifizierungsaussage.',from,to,rows});
-    if(req.query.format==='pdf')return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-nachweise.pdf"`).send(pdf(kind,rows));
+    if(req.query.format==='pdf')return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-nachweise.pdf"`).send(await pdf(kind,rows));
     return res.type('text/csv').set('content-disposition',`attachment; filename="${kind}-nachweise.csv"`).send(csv(rows));
   }catch(error){next(error);}
 }

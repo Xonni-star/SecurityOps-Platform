@@ -362,19 +362,19 @@ export function customerReportFilterResponse(filters:CustomerReportFilters,range
   };
 }
 
-const berlinDateTime=new Intl.DateTimeFormat('de-DE',{
+const berlinDateTimeFormatter=new Intl.DateTimeFormat('de-DE',{
   timeZone:'Europe/Berlin',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,
 });
+/** Vollständiger Zeitstempel inklusive "Uhr", identisch mit PDF und XLSX. */
+export function customerReportBerlinDateTime(value:string|Date):string{
+  return berlinDateTimeFormatter.format(new Date(value)).replace(/[\u00a0\u202f]/g,' ')+' Uhr';
+}
 export function customerReportCsvLines(rows:CustomerReportRow[]):string[]{
   return [
     ['Referenz','Zeitpunkt (Europe/Berlin)','Objekt','Kategorie','Bezeichnung','Status','Kennzahl'].map(csvCell).join(';'),
-    ...rows.map(row=>[row.id,berlinDateTime.format(new Date(row.occurred_at)),row.site_name,
+    ...rows.map(row=>[row.id,customerReportBerlinDateTime(row.occurred_at),row.site_name,
       row.category,row.label,row.status,row.metric].map(csvCell).join(';')),
   ];
-}
-/** Tabellenfähiger Zeitstempel in der ausgewiesenen Berichtszone. */
-export function customerReportBerlinDateTime(value:string|Date):string{
-  return berlinDateTime.format(new Date(value));
 }
 export function customerReportTextLines(title:string,kind:string,filters:CustomerReportFilters,rows:CustomerReportRow[]):string[]{
   const range=customerReportDayRange(filters);
@@ -385,6 +385,6 @@ export function customerReportTextLines(title:string,kind:string,filters:Custome
     `Nachweise: ${rows.length}`,
     'Dokumentationsprofil DIN 77200; keine Zertifizierungs- oder Rechtsaussage.',
     '',
-    ...rows.map(row=>`${berlinDateTime.format(new Date(row.occurred_at))} | ${row.site_name} | ${row.category} | ${row.label} | ${row.status}`),
+    ...rows.map(row=>`${customerReportBerlinDateTime(row.occurred_at)} | ${row.site_name} | ${row.category} | ${row.label} | ${row.status}`),
   ];
 }

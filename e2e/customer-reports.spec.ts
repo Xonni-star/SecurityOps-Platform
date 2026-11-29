@@ -4,6 +4,7 @@ import {
   adminEmail,adminPassword,berlinDate,email,errorJson,fixture,hasPath,loginApi,loginUi,
   openApiPaths,password,permissionList,readJson,type Row,type Session,
 } from './helpers/operative-e2e';
+import {readPdfText} from './helpers/pdf-text';
 
 /**
  * Kundenberichte: echte Fachdaten, gespeicherte Datenbasis, Vier-Augen-Freigabe
@@ -86,6 +87,20 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       });
       expect(access.status()).toBe(200);
       expect((await readJson(access,'Portalzuordnung')).status).toBe('active');
+
+      const accessList=await approver!.context.get('/api/v1/customer-portal/access',{
+        headers:approver!.headers,params:{page:1,limit:5,search:customerId,status:'active'},
+      });
+      const accessBody=await readJson(accessList,'Portalzuordnungen seitweise');
+      expect(Number(accessBody.total)).toBeGreaterThan(0);
+      expect(Number(accessBody.page)).toBe(1);
+      expect(Number(accessBody.limit)).toBe(5);
+      expect(Number(accessBody.pages)).toBeGreaterThanOrEqual(1);
+      expect((accessBody.access as Row[]).some(row=>row.customer_id===customerId)).toBeTruthy();
+      const portalDenied=await portal!.context.get('/api/v1/customer-portal/access',{
+        headers:portal!.headers,params:{page:1,limit:5},
+      });
+      expect(portalDenied.status()).toBe(403);
 
       const createdIncident=await approver!.context.post('/api/v1/einsatz/incidents',{
         headers:approver!.headers,data:{
@@ -174,12 +189,15 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
         headers:approver!.headers,params:{format:'pdf'},
       });
       expect(pdf.status()).toBe(200);
-      const pdfText=(await pdf.body()).toString('latin1');
-      expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
+      const pdfBytes=await pdf.body();
+      expect(pdfBytes.subarray(0,5).toString()).toBe('%PDF-');
+      const pdfText=await readPdfText(pdfBytes);
       expect(pdfText).toContain('KUNDENBERICHT');
       expect(pdfText).toContain('Management-Zusammenfassung');
       expect(pdfText).toContain('Nachweisdetails');
       expect(pdfText).toContain(fingerprint);
+      expect(pdfText).toContain('Datenfeld-Vollständigkeit');
+      expect(pdfText).toContain(' Uhr');
       expect(Number(pdf.headers()['x-report-export-version'])).toBe(2);
     });
 

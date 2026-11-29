@@ -60,6 +60,14 @@ type HistoryEntry={
   version:number;from_status:string|null;to_status:string;actor_id:string|null;
   reason:string|null;note:string|null;fingerprint:string;created_at:string;
 };
+type PortalAccess={
+  id:string;user_id:string;customer_id:string;status:'active'|'disabled';allowed_site_ids:string[];
+  created_at:string;updated_at:string;email:string;customer_name:string;
+};
+type PortalAccessResponse={
+  access:PortalAccess[];total:number;page:number;limit:number;pages:number;page_count:number;
+  search:string;status:string|null;
+};
 
 const STATUS_LABEL:Record<string,string>={
   draft:'Entwurf',in_review:'In Prüfung',approved:'Freigegeben',rejected:'Zurückgegeben',revoked:'Widerrufen',
@@ -130,8 +138,10 @@ export function CustomerReports(){
   const canApprove=hasPermission('customer_reports:approve');
   const canExport=hasPermission('customer_reports:export');
   const canPortal=hasPermission('customer_portal:read');
+  const canManageAccess=hasPermission('account_security:manage');
 
-  const [tab,setTab]=useState<'overview'|'create'|'releases'|'portal'>(canPortal&&!canRead?'portal':'create');
+  const [tab,setTab]=useState<'overview'|'create'|'releases'|'portal'|'access'>(
+    canManageAccess&&!canRead&&!canPortal?'access':canPortal&&!canRead?'portal':'create');
   const [kinds,setKinds]=useState<Kind[]>([]);
   const [customers,setCustomers]=useState<Customer[]>([]);
   const [sites,setSites]=useState<Site[]>([]);
@@ -153,6 +163,13 @@ export function CustomerReports(){
   const portalCustomerIdRef=useRef('');
   const [portalInternal,setPortalInternal]=useState(false);
   const [portalCustomersLoaded,setPortalCustomersLoaded]=useState(false);
+  const [access,setAccess]=useState<PortalAccess[]>([]);
+  const [accessPage,setAccessPage]=useState(1);
+  const [accessSearch,setAccessSearch]=useState('');
+  const [accessStatus,setAccessStatus]=useState('');
+  const [accessTotal,setAccessTotal]=useState(0);
+  const [accessPages,setAccessPages]=useState(1);
+  const [accessLoading,setAccessLoading]=useState(false);
   const [detail,setDetail]=useState<ReleaseDetail|null>(null);
   const [detailHistory,setDetailHistory]=useState<HistoryEntry[]>([]);
   const [portalDetail,setPortalDetail]=useState<PortalDetail|null>(null);
@@ -231,6 +248,21 @@ export function CustomerReports(){
     finally{setLoading(false);}
   },[loadPortal]);
 
+  const loadAccess=useCallback(async()=>{
+    setAccessLoading(true);setError('');
+    try{
+      const params=new URLSearchParams({page:String(accessPage),limit:'25'});
+      if(accessSearch.trim())params.set('search',accessSearch.trim());
+      if(accessStatus)params.set('status',accessStatus);
+      const value=await required<PortalAccessResponse>(`/customer-portal/access?${params.toString()}`);
+      setAccess(value.access??[]);
+      setAccessTotal(Number(value.total??0));
+      setAccessPages(Number(value.pages??value.page_count??1));
+      if(value.page&&value.page!==accessPage)setAccessPage(value.page);
+    }catch(cause){setAccess([]);setError((cause as Error).message);}
+    finally{setAccessLoading(false);}
+  },[accessPage,accessSearch,accessStatus]);
+
   function selectPortalCustomer(id:string){
     portalCustomerIdRef.current=id;
     setPortalCustomerId(id);
@@ -292,6 +324,7 @@ export function CustomerReports(){
   useEffect(()=>{if(tab==='releases'&&canRead)void loadReleases();},[tab,canRead,loadReleases]);
   useEffect(()=>{if(tab==='portal'&&canPortal)void loadPortalCustomers();},[tab,canPortal,loadPortalCustomers]);
   useEffect(()=>{if(tab==='overview'&&canRead)void loadOverview();},[tab,canRead,loadOverview]);
+  useEffect(()=>{if(tab==='access'&&canManageAccess)void loadAccess();},[tab,canManageAccess,loadAccess]);
 
   async function createRelease(event:FormEvent){
     event.preventDefault();setError('');setSuccess('');
@@ -369,9 +402,10 @@ export function CustomerReports(){
     if(tab==='releases'&&canRead)void loadReleases();
     else if(tab==='portal'&&canPortal)void loadPortalCustomers();
     else if(tab==='overview'&&canRead)void loadOverview();
+    else if(tab==='access'&&canManageAccess)void loadAccess();
   }
 
-  if(!canRead&&!canPortal)return <section><h2>Kundenberichte</h2><p>{commonText.noPermission}</p></section>;
+  if(!canRead&&!canPortal&&!canManageAccess)return <section><h2>Kundenberichte</h2><p>{commonText.noPermission}</p></section>;
 
   const currentIntegrity=overview?.integrity??DEFAULT_INTEGRITY;
   const integrityTotal=Number(overview?.total??0);
@@ -400,6 +434,7 @@ export function CustomerReports(){
       {canRead&&<button type="button" className={tab==='create'?'active':''} onClick={()=>setTab('create')}>Bericht erstellen</button>}
       {canRead&&<button type="button" className={tab==='releases'?'active':''} onClick={()=>setTab('releases')}>Entwürfe und Freigaben</button>}
       {canPortal&&<button type="button" className={tab==='portal'?'active':''} onClick={()=>setTab('portal')}>Kundenportal</button>}
+      {canManageAccess&&<button type="button" className={tab==='access'?'active':''} onClick={()=>setTab('access')}>Portalzugriff</button>}
     </nav>
     {error&&<ErrorState message={error} onRetry={retry}/>}
     {success&&<p className="customer-report-success" role="status">{success}</p>}
@@ -413,7 +448,7 @@ export function CustomerReports(){
           {label:'Berichte gesamt',value:overview.total},
           {label:'Nachweise',value:overview.row_total},
           {label:'Kunden',value:overview.customer_count},
-          {label:'Offene Vorgänge',value:overview.open_cases??0,hint:overview.metric_definitions?.offen},
+          {label:'Offene Berichtsprozesse',value:overview.open_cases??0,hint:overview.metric_definitions?.offene_berichtsprozesse},
           {label:'Auffällige Snapshots',value:overview.notable_snapshots??0,hint:overview.metric_definitions?.auffällig},
           {label:'In Prüfung',value:overview.pending_review},
           {label:'Integritätsabweichungen',value:overview.integrity_issues??'–',
@@ -444,7 +479,7 @@ export function CustomerReports(){
             </div>)}
           </div>
         </div>
-        {overview.completeness_label&&<p className="muted">Vollständigkeit: {overview.completeness_label}</p>}
+        {overview.completeness_label&&<p className="muted">Datenfeld-Vollständigkeit: {overview.completeness_label}</p>}
         {overview.metric_definitions&&<dl className="customer-report-definitions">
           {Object.entries(overview.metric_definitions).map(([key,text])=><div key={key}>
             <dt>{key}</dt><dd>{text}</dd>
@@ -517,10 +552,10 @@ export function CustomerReports(){
       {preview&&<Section id="customer-report-preview" title="Vorschau" description={`${formatNumber(preview.filter.total)} ${preview.metric_label} im gewählten Zeitraum. Ohne Freigabe keine Kundenweitergabe.`}>
         {preview.summary&&<Metrics items={[
           {label:'Nachweise',value:preview.summary.total},
-          {label:'Abgeschlossen',value:preview.summary.closed},
-          {label:'Offen',value:preview.summary.open},
-          {label:'Auffällig',value:preview.summary.notable},
-          {label:'Vollständigkeit',value:preview.summary.completeness_percent===null?'–':`${preview.summary.completeness_percent} %`},
+          {label:'Abgeschlossene Nachweise',value:preview.summary.closed},
+          {label:'Nicht abgeschlossene Nachweise',value:preview.summary.open},
+          {label:'Auffällige Nachweise',value:preview.summary.notable},
+          {label:'Datenfeld-Vollständigkeit',value:preview.summary.completeness_percent===null?'–':`${preview.summary.completeness_percent} %`},
         ]}/>}
         {preview.summary&&<StatusChart summary={preview.summary} caption="Statusverteilung der Vorschau"/>}
         <ComparisonNote comparison={preview.comparison}/>
@@ -597,10 +632,10 @@ export function CustomerReports(){
       </dl>
       {detail.summary&&<>
         <Metrics items={[
-          {label:'Abgeschlossen',value:detail.summary.closed},
-          {label:'Offen',value:detail.summary.open},
-          {label:'Auffällig',value:detail.summary.notable},
-          {label:'Vollständigkeit',value:detail.summary.completeness_percent===null?'–':`${detail.summary.completeness_percent} %`},
+          {label:'Abgeschlossene Nachweise',value:detail.summary.closed},
+          {label:'Nicht abgeschlossene Nachweise',value:detail.summary.open},
+          {label:'Auffällige Nachweise',value:detail.summary.notable},
+          {label:'Datenfeld-Vollständigkeit',value:detail.summary.completeness_percent===null?'–':`${detail.summary.completeness_percent} %`},
         ]}/>
         <StatusChart summary={detail.summary} caption="Statusverteilung der Freigabe"/>
       </>}
@@ -645,6 +680,34 @@ export function CustomerReports(){
       <ResponsiveTable columns={rowColumns} rows={portalDetail.rows} rowKey={row=>row.id}
         empty="Keine Nachweise im freigegebenen Zeitraum." caption="Freigegebene Nachweise"/>
     </Modal>}
+    {tab==='access'&&canManageAccess&&<Section id="customer-report-access" title="Kundenportalzugriff"
+      description="Serverseitig seitweise Zuordnungen aus dem eigenen Mandanten; Suche und Statusfilter wirken in der Datenbank.">
+      <div className="customer-report-access-filters">
+        <label>Zugriffe durchsuchen
+          <input type="search" value={accessSearch} placeholder="E-Mail, Kunde oder ID"
+            onChange={event=>{setAccessSearch(event.target.value);setAccessPage(1);}}/>
+        </label>
+        <label>Statusfilter
+          <select value={accessStatus} onChange={event=>{setAccessStatus(event.target.value);setAccessPage(1);}}>
+            <option value="">Alle Status</option>
+            <option value="active">Aktiv</option>
+            <option value="disabled">Deaktiviert</option>
+          </select>
+        </label>
+      </div>
+      {accessLoading&&<LoadingSkeleton rows={3}/>}
+      {!accessLoading&&<ResponsiveTable<PortalAccess> columns={[
+        {key:'email',label:'Benutzer',render:row=><strong>{row.email}</strong>},
+        {key:'customer',label:'Kunde',render:row=>row.customer_name},
+        {key:'status',label:'Status',render:row=><Badge tone={row.status==='active'?'good':'critical'}>
+          {row.status==='active'?'Aktiv':'Deaktiviert'}</Badge>},
+        {key:'sites',label:'Objekte',render:row=>formatNumber(row.allowed_site_ids.length)},
+        {key:'updated',label:'Geändert',render:row=>formatDateTime(row.updated_at)},
+      ]} rows={access} rowKey={row=>row.id}
+        empty="Keine Zugriffszuordnungen für diese Suche." caption="Kundenportalzuordnungen"/>}
+      <Pagination page={accessPage} pages={accessPages} total={accessTotal}
+        onChange={setAccessPage} label="Zuordnungen"/>
+    </Section>}
     {!detail&&!portalDetail&&loading&&<p>{commonText.loading}</p>}
     {!releases.length&&tab==='releases'&&!loading&&<EmptyState>Noch keine Kundenberichte angelegt.</EmptyState>}
     {!portalReleases.length&&tab==='portal'&&!loading&&<EmptyState>Keine freigegebenen Berichte vorhanden.</EmptyState>}

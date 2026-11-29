@@ -12,7 +12,7 @@ import {z} from 'zod';
 import {query,withTransaction} from '../db/pool.js';
 import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
-import {pdfCustomerReport} from '../services/pdf.js';
+import {COMPLETENESS_LABEL,COMPLETENESS_NOTE,pdfCustomerReport} from '../services/pdf.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants,type PermissionScope} from '../types/authorization.js';
 import {
@@ -380,7 +380,7 @@ async function isCurrentDataBasis(req:Request,release:ReleaseRow){
   const current=await snapshot(req,release);
   return current.fingerprint===release.fingerprint&&current.total<=MAX_CUSTOMER_REPORT_ROWS;
 }
-function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
+async function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
   const filters=parseFilters(release.filters);
   const rows=parseRows(release.rows);
   const summary=customerReportSummary(rows);
@@ -390,18 +390,19 @@ function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
     ['Nachweisart',customerReportKindLabel(release.kind)],
     ['Zeitraum',`${filters.from??customerReportDayRange(filters).fromDay} bis ${filters.to??customerReportDayRange(filters).toDay}`],
     ['Nachweise',summary.total],
-    ['Abgeschlossen',summary.closed],
-    ['Offen',summary.open],
-    ['Auffällig',summary.notable],
-    ['Vollständigkeit',summary.completeness_percent===null?'–':`${summary.completeness_percent} %`],
+    ['Abgeschlossene Nachweise',summary.closed],
+    ['Nicht abgeschlossene Nachweise',summary.open],
+    ['Auffällige Nachweise',summary.notable],
+    [COMPLETENESS_LABEL,summary.completeness_percent===null?'–':`${summary.completeness_percent} %`],
+    [COMPLETENESS_LABEL+' – Erläuterung',COMPLETENESS_NOTE],
     ['Vergleich',comparison?.available?`${comparison.previous_total} → ${comparison.current_total} (${comparison.change_percent} %)`:comparison?.note??'–'],
     ['SHA-256-Fingerprint',release.fingerprint],
-    [],
     ['Referenz','Zeitpunkt (Europe/Berlin)','Objekt','Kategorie','Bezeichnung','Status','Kennzahl'],
     ...rows.map(row=>[row.id,customerReportBerlinDateTime(row.occurred_at),row.site_name,
       row.category,row.label,row.status,row.metric]),
-  ]),type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ext:'xlsx'};
-  if(format==='pdf')return {format,body:pdfCustomerReport({
+  ],{headerRow:12,columnWidths:[38,24,24,18,42,24,12],dateTimeColumns:[1]}),
+    type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ext:'xlsx'};
+  if(format==='pdf')return {format,body:await pdfCustomerReport({
     title:release.title,kind_label:customerReportKindLabel(release.kind),
     customer_name:release.customer_name??null,
     from:filters.from??customerReportDayRange(filters).fromDay,
@@ -742,7 +743,7 @@ customerReportCenterRouter.get('/customer-reports/releases/:id/export',
         auditDetails(found,{format,version,export_version:version,integrity:'gueltig'}),client);
       return {release:found,exportVersion:version};
     });
-    const {body,type,ext}=exportRows(release,format);
+    const {body,type,ext}=await exportRows(release,format);
     const stamp=customerReportDayRange({}).toDay;
     res.type(type)
       .set('content-disposition',`attachment; filename="kundenbericht-${stamp}.${ext}"`)
@@ -877,11 +878,12 @@ customerReportCenterRouter.get('/customer-reports/management/overview',
       notable_snapshots:Number(counts.notable??0),
       row_total:Number(counts.row_total??0),customer_count:Number(counts.customer_count??0),
       pending_review:by_status.in_review??Number(counts.in_review??0),
-      completeness_label:'Vollständigkeit = Anteil Snapshot-Zeilen mit Referenz, Zeitpunkt, Objekt-ID und -bezeichnung, Kategorie, Bezeichnung und Status (eine Dezimalstelle).',
+      completeness_label:`${COMPLETENESS_LABEL} = ${COMPLETENESS_NOTE}`,
       metric_definitions:{
-        offen:'Berichte im Status Entwurf, In Prüfung oder Zurückgegeben.',
+        'offene_berichtsprozesse':'Berichte im Status Entwurf, In Prüfung oder Zurückgegeben.',
+        'nicht_abgeschlossene_nachweise':'Nachweise, deren Status nicht zu den abgeschlossenen Statuswerten zählt.',
+        'abgeschlossene_nachweise':'Nachweise mit abgeschlossenen Statuswerten; unabhängig vom Freigabestatus des Berichts.',
         auffällig:'Berichte mit mindestens einem Nachweis mit auffälligem Status; ein Nachweis kann gleichzeitig abgeschlossen sein.',
-        abgeschlossen:'Nachweise mit abgeschlossenen Statuswerten; unabhängig vom Freigabestatus des Berichts.',
         veraltet:'Gespeicherter SHA-256 ist gültig, die heutige Datenbasis weicht jedoch vom Snapshot ab.',
         integritätsfehler:'Gespeicherter SHA-256 passt nicht zum Snapshot, Zeilen sind unvollständig oder die Prüfung ist fehlgeschlagen.',
       },
@@ -973,13 +975,38 @@ async function validatePortalAccess(req:Request,body:z.infer<typeof portalAccess
 customerReportCenterRouter.get('/customer-portal/access',
   requirePermission('account_security:manage',{allowedScopes:['tenant','system']}),async(req,res,next)=>{
   try{
-    const result=await query(
-      `SELECT pa.id,pa.user_id,pa.customer_id,pa.status,pa.allowed_site_ids,pa.created_at,pa.updated_at,
+    const page=boundedInt(req.query.page,1,1,100000);
+    const limit=boundedInt(req.query.limit,25,1,100);
+    const rawSearch=typeof req.query.search==='string'?req.query.search.trim().slice(0,160):'';
+    const statusParam=typeof req.query.status==='string'?req.query.status:'';
+    if(statusParam&&statusParam!=='active'&&statusParam!=='disabled')
+      throw fail('Ungültiger Statusfilter',400);
+    const status=statusParam||null;
+    const escaped=rawSearch.replaceAll('\\','\\\\').replaceAll('%','\\%').replaceAll('_','\\_');
+    const pattern=rawSearch?`%${escaped}%`:null;
+    const where=`pa.tenant_id=$1
+      AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\\' OR c.name ILIKE $2 ESCAPE '\\'
+        OR $3::text IS NULL OR pa.user_id::text=$3 OR pa.customer_id::text=$3)
+      AND ($4::text IS NULL OR pa.status=$4)`;
+    const values=[req.user!.tenantId,pattern,rawSearch||null,status];
+    const [rowsResult,countResult]=await Promise.all([
+      query(`SELECT pa.id,pa.user_id,pa.customer_id,pa.status,pa.allowed_site_ids,pa.created_at,pa.updated_at,
         u.email,c.name AS customer_name FROM customer_portal_access pa
        JOIN users u ON u.tenant_id=pa.tenant_id AND u.id=pa.user_id
        JOIN customers c ON c.tenant_id=pa.tenant_id AND c.id=pa.customer_id
-       WHERE pa.tenant_id=$1 ORDER BY pa.updated_at DESC LIMIT 500`,[req.user!.tenantId]);
-    res.json({access:result.rows.map(row=>({...row,allowed_site_ids:parseSites(row.allowed_site_ids as string[])}))});
+       WHERE ${where} ORDER BY pa.updated_at DESC,pa.id DESC LIMIT $5 OFFSET $6`,
+      [...values,limit,(page-1)*limit]),
+      query(`SELECT count(*)::int AS total FROM customer_portal_access pa
+       JOIN users u ON u.tenant_id=pa.tenant_id AND u.id=pa.user_id
+       JOIN customers c ON c.tenant_id=pa.tenant_id AND c.id=pa.customer_id
+       WHERE ${where}`,values),
+    ]);
+    const total=Number(countResult.rows[0]?.total??0);
+    const pages=Math.max(1,Math.ceil(total/limit));
+    res.json({
+      access:rowsResult.rows.map(row=>({...row,allowed_site_ids:parseSites(row.allowed_site_ids as string[])})),
+      total,page,limit,pages,page_count:pages,search:rawSearch,status,
+    });
   }catch(error){next(error);}
 });
 

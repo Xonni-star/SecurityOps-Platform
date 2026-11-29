@@ -919,7 +919,7 @@ export async function runSchedule(tenantId:string,runId:string):Promise<Row>{
       });
       const lines=reportLines({scheduleName:text(runRow.name),format:text(runRow.format),
         filters:reportingFilterResponse(filters),dashboards,charts,anomalies,measures,sources});
-      const content=pdfReportLines(lines);
+      const content=await pdfReportLines(lines);
       const filename=`reporting-intel-${text(runRow.id).slice(0,8)}.pdf`;
       const stored=await storeGeneratedPdf({tenantId,userId:user.id,
         sessionId:text(runRow.created_session_id),siteId:runRow.site_id?text(runRow.site_id):null,

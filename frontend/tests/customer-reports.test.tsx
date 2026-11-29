@@ -49,16 +49,26 @@ const baseOverview={
   pending_review:1,integrity_issues:0,outdated_snapshots:0,open_cases:2,notable_snapshots:3,
   integrity,
   metric_definitions:{
-    offen:'Entwurf, in Prüfung oder zurückgegeben.',auffällig:'Nachweise mit auffälligem Status.',
-    abgeschlossen:'Freigegebener Bericht mit unveränderlichem Snapshot.',
+    offene_berichtsprozesse:'Berichte im Status Entwurf, In Prüfung oder Zurückgegeben.',
+    nicht_abgeschlossene_nachweise:'Nachweise, deren Status nicht zu den abgeschlossenen Statuswerten zählt.',
+    abgeschlossene_nachweise:'Nachweise mit abgeschlossenen Statuswerten; unabhängig vom Freigabestatus des Berichts.',
+    auffällig:'Nachweise mit auffälligem Status.',
   },
-  completeness_label:'Datenfeld-Abdeckung (Anteil vollständig befüllter Snapshot-Felder)',
+  completeness_label:'Datenfeld-Vollständigkeit = Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.',
   recent:[{...release,status:'approved',integrity_valid:true,data_basis_current:true,data_version:'v3'}],
 };
 const allPermissions=[
   'customer_reports:read','customer_reports:write','customer_reports:approve',
-  'customer_reports:export','customer_portal:read',
+  'customer_reports:export','customer_portal:read','account_security:manage',
 ];
+const portalAccess={
+  access:[{
+    id:'access-1',user_id:'user-1',customer_id:customerId,status:'active',
+    allowed_site_ids:[siteId],created_at:'2026-11-01T10:00:00.000Z',
+    updated_at:'2026-11-28T10:00:00.000Z',email:'portal@example.invalid',customer_name:'Nordlicht GmbH',
+  }],
+  total:1,page:1,limit:25,pages:1,page_count:1,search:'',status:null,
+};
 
 function renderPage(path='/customer-reports'){
   return render(<MemoryRouter initialEntries={[path]}>
@@ -115,6 +125,7 @@ beforeEach(()=>{
       if(integrityFails)throw new Error('Prüfung konnte nicht gestartet werden');
       return {run:{id:'run-2',status:'running'}};
     }
+    if(path.startsWith('/customer-portal/access'))return portalAccess;
     if(path==='/customer-portal/customers')return {internal:portalInternal,customers:portalCustomers};
     if(path==='/customer-portal/releases'||path.startsWith('/customer-portal/releases?'))
       return {releases:[{...release,status:'approved'}],read_only:true,export_allowed:false};
@@ -173,9 +184,9 @@ describe('Customer reports page',()=>{
     fireEvent.click(screen.getByRole('button',{name:'Übersicht'}));
     expect(await screen.findByText('Integritätsabweichungen')).toBeTruthy();
     expect(screen.getByText('Veraltete Snapshots')).toBeTruthy();
-    expect(screen.getByText('Offene Vorgänge')).toBeTruthy();
+    expect(screen.getByText('Offene Berichtsprozesse')).toBeTruthy();
     expect(screen.getByText('Auffällige Snapshots')).toBeTruthy();
-    expect(screen.getByText(/Datenfeld-Abdeckung/)).toBeTruthy();
+    expect(screen.getByText(/Datenfeld-Vollständigkeit/)).toBeTruthy();
     expect(screen.getAllByText('In Prüfung').length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button',{name:'Bericht erstellen'}));
@@ -312,5 +323,40 @@ describe('Customer reports page',()=>{
     fireEvent.click(await screen.findByRole('button',{name:'Details'}));
     expect(await screen.findByText(/Export nicht verfügbar/)).toBeTruthy();
     expect(screen.queryByRole('button',{name:/exportieren/})).toBeNull();
+  });
+
+  it('lists portal access server-side with search, status filter and pagination',async()=>{
+    renderPage('/customer-reports');
+    fireEvent.click(screen.getByRole('button',{name:'Portalzugriff'}));
+    expect(await screen.findByText('portal@example.invalid')).toBeTruthy();
+    expect(screen.getByText('1 Zuordnungen · Seite 1 von 1')).toBeTruthy();
+    expect(apiMock.mock.calls.some(([path])=>
+      String(path)==='/customer-portal/access?page=1&limit=25')).toBe(true);
+    fireEvent.change(screen.getByLabelText('Zugriffe durchsuchen'),{target:{value:'portal'}});
+    fireEvent.change(screen.getByLabelText('Statusfilter'),{target:{value:'active'}});
+    await waitFor(()=>expect(apiMock.mock.calls.some(([path])=>
+      String(path)==='/customer-portal/access?page=1&limit=25&search=portal&status=active')).toBe(true));
+  });
+
+  it('shows portal access for manage permission only and renders empty and error states',async()=>{
+    hasPermissionMock.mockImplementation((code:string)=>code==='account_security:manage');
+    renderPage('/customer-reports');
+    expect(await screen.findByText('portal@example.invalid')).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'Bericht erstellen'})).toBeNull();
+
+    apiMock.mockImplementation(async(path:string)=>{
+      if(path.startsWith('/customer-portal/access'))return {...portalAccess,access:[],total:0,pages:1};
+      return {};
+    });
+    fireEvent.change(screen.getByLabelText('Zugriffe durchsuchen'),{target:{value:'none'}});
+    expect(await screen.findByText('Keine Zugriffszuordnungen für diese Suche.')).toBeTruthy();
+
+    apiMock.mockImplementation(async(path:string)=>{
+      if(path.startsWith('/customer-portal/access'))throw new Error('Zugriffe nicht verfügbar');
+      return {};
+    });
+    fireEvent.change(screen.getByLabelText('Zugriffe durchsuchen'),{target:{value:'error'}});
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText('Zugriffe nicht verfügbar')).toBeTruthy();
   });
 });

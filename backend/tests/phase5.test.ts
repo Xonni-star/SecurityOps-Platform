@@ -1,6 +1,7 @@
 import request from 'supertest';
 import type {QueryResult} from 'pg';
 import {beforeEach,describe,expect,it,jest} from '@jest/globals';
+import {extractPdfText} from './helpers/pdf-text.js';
 
 const queryMock=jest.fn();
 const listWorkTimes=jest.fn(async()=>[{externalId:'shift-1',employeeEmail:'worker@example.com',startedAt:'2026-11-19T08:00:00Z',endedAt:'2026-11-19T16:00:00Z',minutes:480}]);
@@ -58,7 +59,7 @@ describe('phase 5 reporting',()=>{
     expect(response.status).toBe(400);expect(response.body.error).toBe('Ungültiger Berichtsfilter');
   });
 
-  it('emits a PDF with a resolvable cross-reference table',async()=>{
+  it('emits a loadable PDF with extractable text',async()=>{
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([session]);
       if(sql.includes('FROM alarms'))return result([{id:'alarm-1',status:'open',description:'Test (alarm)'}]);
@@ -71,14 +72,14 @@ describe('phase 5 reporting',()=>{
       .parse((res,callback)=>{
         const chunks:Buffer[]=[];
         res.on('data',chunk=>chunks.push(Buffer.from(chunk)));
-        res.on('end',()=>callback(null,Buffer.concat(chunks).toString('utf8')));
+        res.on('end',()=>callback(null,Buffer.concat(chunks)));
       });
     expect(response.status).toBe(200);
-    const pdf=String(response.body);
-    const xrefOffset=Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
-    expect(xrefOffset).toBeGreaterThan(0);
-    expect(pdf.slice(xrefOffset,xrefOffset+4)).toBe('xref');
-    expect(pdf).toMatch(/\d{10} 00000 n/);
+    const bytes=Buffer.isBuffer(response.body)?response.body:Buffer.from(response.body);
+    expect(bytes.subarray(0,5).toString()).toBe('%PDF-');
+    const extracted=await extractPdfText(bytes);
+    expect(extracted.pageCount).toBeGreaterThan(0);
+    expect(extracted.text).toContain('Test (alarm)');
   });
 
   it('liefert Statistik-Sektionen nur mit dem jeweiligen Fachrecht',async()=>{
@@ -202,7 +203,9 @@ describe('reporting center',()=>{
         expect(body.startsWith('\uFEFF')).toBe(true);
         expect(body).toContain('Prüfungsdokument');
       }else if(format==='pdf'){
-        expect(body.startsWith('%PDF-1.4')).toBe(true);
+        const bytes=Buffer.isBuffer(response.body)?response.body:Buffer.from(response.body);
+        expect(bytes.subarray(0,5).toString()).toBe('%PDF-');
+        expect((await extractPdfText(bytes)).text).toContain('Prüfungsdokument');
       }else{
         expect(response.headers['content-type']).toContain('spreadsheetml.sheet');
         expect(body.startsWith('PK')).toBe(true);
