@@ -194,8 +194,10 @@ Die vorstehend als offen markierten Punkte sind nicht unter „erfolgreich“ zu
 
 ## Commit-ID
 
-`TODO:_commit_id_after_commit`
+Implementierungs-Commit: `09984054057db73612e04a0d595bd46d3f9dfc97`
+
+CI-Commit (GitHub-Web-UI, wegen fehlendem lokalen `workflow`-OAuth-Scope): `9bb9d6d1af807f88616af22bc2b7bfcafc0d43f5`
 
 ## PR-Nummer
 
-`TODO:pr_number_after_open`
+`#77` (`feature/reporting-center-final-audit` → `master`)
