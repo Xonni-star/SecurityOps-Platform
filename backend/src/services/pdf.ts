@@ -1,28 +1,29 @@
 /**
- * Abhängigkeitsfreier PDF-Berichtsgenerator.
+ * PDF-Berichtsgenerator mit eingebetteter Unicode-Schrift.
  *
- * Es werden echte Seitenschreibarten und xref-Offsets aus den finalen Bytes
- * berechnet. Texte werden in WinAnsi codiert, damit Umlaute und deutsche
- * Sonderzeichen in Tabellenprogrammen und PDF-Readern korrekt erscheinen.
- * Darüber hinaus enthält dieses Modul ein gestaltetes Kundenbericht-Layout
- * mit Deckblatt, Management-Kennzahlen, Balkendiagramm und Tabellen.
+ * Die layouts werden mit pdf-lib und DejaVu Sans 2.37 erzeugt. Die Fonts
+ * liegen als geprüfte Lokaldateien unter backend/assets/fonts (Lizenz und
+ * SHA-256 dort dokumentiert) und werden in jedes Dokument eingebettet.
+ * Dadurch bleiben Umlaute, Eurozeichen, typografische Zeichen und weitere
+ * Unicode-Codepoints verlustfrei und ohne Base-14-Ersatzzeichen erhalten.
  */
+import {readFileSync} from 'node:fs';
+import fontkit, {type Font as FontkitFont} from '@pdf-lib/fontkit';
+import {PDFDocument,type PDFPage,type PDFFont,rgb,type Color} from 'pdf-lib';
+
 const PAGE_WIDTH=595;
 const PAGE_HEIGHT=842;
 const MARGIN=44;
+const CONTENT_WIDTH=PAGE_WIDTH-MARGIN*2;
+const HEADER_HEIGHT=58;
+const BODY_TOP=PAGE_HEIGHT-HEADER_HEIGHT-14;
+const BODY_BOTTOM=52;
 const LEADING=11;
-const BODY_TOP=PAGE_HEIGHT-92;
-const BODY_BOTTOM=54;
-const LINES_PER_PAGE=Math.floor((BODY_TOP-BODY_BOTTOM)/LEADING)+1;
 
-const SPECIAL_CHARS:Record<string,string>={
-  '\u20ac':'\u0080','\u201a':'\u0082','\u0192':'\u0083','\u201e':'\u0084','\u2026':'\u0085',
-  '\u2020':'\u0086','\u2021':'\u0087','\u02c6':'\u0088','\u2030':'\u0089','\u0160':'\u008a',
-  '\u2039':'\u008b','\u0152':'\u008c','\u017d':'\u008e','\u2018':'\u0091','\u2019':'\u0092',
-  '\u201c':'\u0093','\u201d':'\u0094','\u2022':'\u0095','\u2013':'\u0096','\u2014':'\u0097',
-  '\u02dc':'\u0098','\u2122':'\u0099','\u0161':'\u009a','\u203a':'\u009b','\u0153':'\u009c',
-  '\u017e':'\u009e','\u0178':'\u009f',
-};
+const FONT_REGULAR=readFileSync(new URL('../../assets/fonts/DejaVuSans.ttf',import.meta.url));
+const FONT_BOLD=readFileSync(new URL('../../assets/fonts/DejaVuSans-Bold.ttf',import.meta.url));
+const KIT_REGULAR=fontkit.create(FONT_REGULAR);
+const KIT_BOLD=fontkit.create(FONT_BOLD);
 
 type Rgb=[number,number,number];
 const COLORS:{
@@ -32,57 +33,202 @@ const COLORS:{
   light:[0.94,0.96,0.98],line:[0.80,0.85,0.90],muted:[0.42,0.48,0.55],
   white:[1,1,1],dark:[0.11,0.15,0.20],amber:[0.68,0.43,0.10],
 };
+const color=(value:Rgb):Color=>rgb(value[0],value[1],value[2]);
 
-function winAnsi(value:string){
+const DATE_TIME=new Intl.DateTimeFormat('de-DE',{
+  timeZone:'Europe/Berlin',day:'2-digit',month:'2-digit',year:'numeric',
+  hour:'2-digit',minute:'2-digit',hour12:false,
+});
+/** Vollständiger Zeitstempel in der ausgewiesenen Berichtszone. */
+export function berlinDateTime(value:string|Date|null|undefined):string{
+  if(value===null||value===undefined)return '–';
+  const date=new Date(value);
+  if(Number.isNaN(date.valueOf()))return '–';
+  return DATE_TIME.format(date).replace(/[\u00a0\u202f]/g,' ')+' Uhr';
+}
+/** Ersetzt nur nicht darstellbare Zeichen sichtbar; nie durch '?' oder Auslassung. */
+function sanitize(value:unknown,kit:FontkitFont):string{
   let result='';
   for(const character of String(value??'')){
-    if(SPECIAL_CHARS[character])result+=SPECIAL_CHARS[character];
-    else{
-      const code=character.codePointAt(0)??63;
-      result+=code>=0x20&&code<=0x7e||code>=0xa0&&code<=0xff?character:'?';
-    }
+    const code=character.codePointAt(0)??0;
+    if(character==='\n'||character==='\r'||character==='\t'){result+=character;continue;}
+    if(code<0x20||code===0x7f){result+=' ';continue;}
+    result+=kit.hasGlyphForCodePoint(code)
+      ?character
+      :`[U+${code.toString(16).toUpperCase().padStart(4,'0')}]`;
   }
   return result;
 }
 
-function escapeText(value:string){
-  return winAnsi(value).replaceAll('\\','\\\\').replaceAll('(','\\(').replaceAll(')','\\)');
+function wrapParagraph(value:string,font:PDFFont,kit:FontkitFont,size:number,maxWidth:number):string[]{
+  const text=sanitize(value,kit).replace(/\s+/g,' ').trim();
+  if(!text)return [''];
+  const width=(candidate:string)=>font.widthOfTextAtSize(candidate,size);
+  if(width(text)<=maxWidth)return [text];
+  const lines:string[]=[];
+  let current='';
+  const push=()=>{if(current){lines.push(current);current='';}};
+  for(const word of text.split(' ')){
+    if(!word)continue;
+    const candidate=current?`${current} ${word}`:word;
+    if(width(candidate)<=maxWidth){current=candidate;continue;}
+    push();
+    if(width(word)<=maxWidth){current=word;continue;}
+    let chunk='';
+    for(const character of Array.from(word)){
+      if(chunk&&width(chunk+character)>maxWidth){lines.push(chunk);chunk='';}
+      chunk+=character;
+    }
+    current=chunk;
+  }
+  push();
+  return lines.length?lines:[''];
+}
+/** Vollständiger, zeichenerhaltender Umbruch ohne maxLines oder Ellipsen. */
+function wrapText(value:string,font:PDFFont,kit:FontkitFont,size:number,maxWidth:number):string[]{
+  return String(value??'').split(/\r\n|\r|\n/).flatMap(part=>
+    wrapParagraph(part,font,kit,size,maxWidth));
 }
 
-function wrapLine(value:string,maxCharacters=104){
-  // Kein winAnsi() hier: escapeText() führt die Kodierung genau einmal aus.
-  // Eine zweite Konvertierung würde 0x80–0x9F-Zeichen zu '?' zerstören.
-  const text=String(value??'').replaceAll('\r',' ').replaceAll('\n',' ').replaceAll('\t',' ');
-  if(text.length<=maxCharacters)return [text];
-  const wrapped:string[]=[];
-  let current='';
-  const push=(line:string)=>{if(line)wrapped.push(line);};
-  for(const word of text.split(/\s+/)){
-    if(!word)continue;
-    // Ein einzelnes zu langes Wort darf nicht in die nächste Spalte laufen.
-    if(word.length>maxCharacters){
-      if(current){push(current);current='';}
-      for(let index=0;index<word.length;index+=maxCharacters)
-        push(word.slice(index,index+maxCharacters));
-      continue;
-    }
-    if(current&&`${current} ${word}`.length>maxCharacters){
-      push(current);
-      current=word;
-    }else current=current?`${current} ${word}`:word;
+type TextOptions={
+  font?:PDFFont;size?:number;leading?:number;color?:Rgb;x?:number;maxWidth?:number;
+};
+
+class PdfLayout{
+  readonly doc:PDFDocument;
+  readonly pages:PDFPage[]=[];
+  readonly titles:string[]=[];
+  readonly regular:PDFFont;
+  readonly bold:PDFFont;
+  page!:PDFPage;
+  y=BODY_TOP;
+  currentTitle='Reporting-Zentrum';
+
+  constructor(doc:PDFDocument,regular:PDFFont,bold:PDFFont){
+    this.doc=doc;this.regular=regular;this.bold=bold;
   }
-  push(current);
-  return wrapped.length?wrapped:[''];
+  newPage(title:string){
+    this.currentTitle=title;
+    this.page=this.doc.addPage([PAGE_WIDTH,PAGE_HEIGHT]);
+    this.pages.push(this.page);
+    this.titles.push(title);
+    this.y=BODY_TOP;
+  }
+  need(height:number){
+    if(this.y-height<BODY_BOTTOM)this.newPage(this.currentTitle);
+  }
+  rect(x:number,bottom:number,width:number,height:number,fill:Rgb,page=this.page){
+    page.drawRectangle({x,y:bottom,width,height,color:color(fill)});
+  }
+  line(x1:number,y1:number,x2:number,y2:number,fill:Rgb=COLORS.line,thickness=0.6){
+    this.page.drawLine({start:{x:x1,y:y1},end:{x:x2,y:y2},color:color(fill),thickness});
+  }
+  text(value:string,options:TextOptions={}){
+    const font=options.font??this.regular;
+    const kit=font===this.bold?KIT_BOLD:KIT_REGULAR;
+    const size=options.size??9;
+    const leading=options.leading??Math.max(size+2,11);
+    const x=options.x??MARGIN;
+    const maxWidth=options.maxWidth??PAGE_WIDTH-MARGIN-x;
+    const lines=wrapText(value,font,kit,size,maxWidth);
+    for(const line of lines){
+      this.need(leading);
+      this.page.drawText(line,{x,y:this.y- size,size,font,color:color(options.color??COLORS.dark)});
+      this.y-=leading;
+    }
+    return lines;
+  }
+  space(height:number){
+    this.need(height);
+    this.y-=height;
+  }
+  finalize(runningTitle:string){
+    const total=this.pages.length;
+    const generated=berlinDateTime(new Date());
+    this.pages.forEach((page,index)=>{
+      const title=this.titles[index]??runningTitle;
+      this.rect(0,PAGE_HEIGHT-HEADER_HEIGHT,PAGE_WIDTH,HEADER_HEIGHT,COLORS.navy,page);
+      const titleLines=wrapText(title,this.bold,KIT_BOLD,9,CONTENT_WIDTH-150);
+      titleLines.forEach((line,lineIndex)=>page.drawText(line,{
+        x:MARGIN,y:PAGE_HEIGHT-20-lineIndex*11,size:9,font:this.bold,color:color(COLORS.light),
+      }));
+      page.drawText(`Seite ${index+1} von ${total}`,{
+        x:PAGE_WIDTH-MARGIN-76,y:PAGE_HEIGHT-25,size:8,font:this.regular,color:color(COLORS.white),
+      });
+      page.drawLine({
+        start:{x:MARGIN,y:48},end:{x:PAGE_WIDTH-MARGIN,y:48},
+        color:color(COLORS.line),thickness:0.6,
+      });
+      page.drawText(`Vertraulich · Nur für den benannten Kunden · Erstellt am ${generated} (Europe/Berlin)`,{
+        x:MARGIN,y:32,size:7,font:this.regular,color:color(COLORS.muted),
+      });
+    });
+  }
 }
-/** Zelltext mit harter Höchstzahl an Zeilen; Überlauf wird sichtbar markiert. */
-function wrapCell(value:string,maxCharacters:number,maxLines=3):string[]{
-  const lines=wrapLine(String(value??''),Math.max(4,maxCharacters));
-  if(lines.length<=maxLines)return lines.length?lines:[''];
-  const visible=lines.slice(0,maxLines);
-  const last=visible[maxLines-1];
-  visible[maxLines-1]=`${last.slice(0,Math.max(1,maxCharacters-1))}…`;
-  return visible;
+
+async function createLayout(){
+  const doc=await PDFDocument.create();
+  doc.registerFontkit(fontkit);
+  const regular=await doc.embedFont(FONT_REGULAR,{subset:true});
+  const bold=await doc.embedFont(FONT_BOLD,{subset:true});
+  return {doc,layout:new PdfLayout(doc,regular,bold),regular,bold};
 }
+
+type TableColumn={label:string;width:number};
+function drawTable(layout:PdfLayout,title:string,columns:TableColumn[],rows:(string|number)[][]){
+  layout.newPage(title);
+  const headerLines=columns.map(column=>wrapText(column.label,layout.bold,KIT_BOLD,8,
+    Math.max(8,column.width-12)));
+  const headerHeight=Math.max(22,Math.max(...headerLines.map(lines=>lines.length))*10+8);
+  const drawHeader=()=>{
+    layout.need(headerHeight);
+    layout.rect(MARGIN,layout.y-headerHeight,CONTENT_WIDTH,headerHeight,COLORS.blue);
+    let x=MARGIN;
+    columns.forEach((column,columnIndex)=>{
+      headerLines[columnIndex].forEach((line,lineIndex)=>layout.page.drawText(line,{
+        x:x+6,y:layout.y-13-lineIndex*10,size:8,font:layout.bold,color:color(COLORS.white),
+      }));
+      x+=column.width;
+    });
+    layout.y-=headerHeight;
+  };
+  const textSize=7.6;
+  const textLeading=10;
+  drawHeader();
+  rows.forEach((row,rowIndex)=>{
+    const cells=row.map((value,columnIndex)=>wrapText(String(value??''),layout.regular,KIT_REGULAR,
+      textSize,Math.max(8,columns[columnIndex].width-12)));
+    const lines=Math.max(1,...cells.map(cell=>cell.length));
+    // Eine einzelne sehr lange Zelle wird über mehrere Seiten fortgesetzt;
+    // dabei geht keine Zeile verloren und die Überschrift wird wiederholt.
+    for(let from=0;from<lines;){
+      const capacity=Math.max(1,Math.floor((layout.y-BODY_BOTTOM-8-8)/textLeading));
+      const count=Math.min(capacity,lines-from);
+      const height=Math.max(22,count*textLeading+8);
+      if(layout.y-height<BODY_BOTTOM&&from===0){
+        layout.newPage(title);
+        drawHeader();
+        continue;
+      }
+      if(rowIndex%2===0)layout.rect(MARGIN,layout.y-height+4,CONTENT_WIDTH,height,COLORS.light);
+      let x=MARGIN;
+      columns.forEach((column,columnIndex)=>{
+        cells[columnIndex].slice(from,from+count).forEach((line,lineIndex)=>layout.page.drawText(line,{
+          x:x+6,y:layout.y-textSize-lineIndex*textLeading,size:textSize,
+          font:layout.regular,color:color(COLORS.dark),
+        }));
+        x+=column.width;
+      });
+      layout.y-=height;
+      from+=count;
+      if(from<lines){
+        layout.newPage(title);
+        drawHeader();
+      }
+    }
+  });
+}
+
 function reportStatusLabel(status:string):string{
   const labels:Record<string,string>={
     draft:'Entwurf',in_review:'In Prüfung',approved:'Freigegeben',
@@ -91,97 +237,14 @@ function reportStatusLabel(status:string):string{
   return labels[status]??status??'Unbekannt';
 }
 
-function berlinDay(value:Date){
-  const parts=new Intl.DateTimeFormat('en-CA',{
-    timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit',
-  }).formatToParts(value);
-  const part=(type:string)=>parts.find(entry=>entry.type===type)?.value??'';
-  return `${part('year')}-${part('month')}-${part('day')}`;
-}
-
-function rgb(color:Rgb):string{
-  return `${color[0].toFixed(3)} ${color[1].toFixed(3)} ${color[2].toFixed(3)}`;
-}
-function pdfText(value:string,x:number,y:number,size=9,font:'F1'|'F2'='F1',color:Rgb=COLORS.dark){
-  return `BT ${rgb(color)} /${font} ${size} Tf ${x} ${y} Td (${escapeText(value)}) Tj ET`;
-}
-function pdfRect(x:number,y:number,width:number,height:number,color:Rgb){
-  return `${rgb(color)} ${x} ${y} ${width} ${height} re f`;
-}
-function pdfLine(x1:number,y1:number,x2:number,y2:number,color:Rgb=COLORS.line,width=0.6){
-  return `${rgb(color)} ${width} w ${x1} ${y1} m ${x2} ${y2} l S`;
-}
-
-/** Gemeinsamer, strukturell gültiger PDF-Container für alle Layouts. */
-function pdfDocument(pages:Buffer[],fonts:{id:number;resource:string;baseFont:string;encoding?:string}[]):Buffer{
-  const fontId=3;
-  const firstPageId=fontId+fonts.length;
-  const objectCount=fonts.length+pages.length*2+2;
-  const pageIds=pages.map((_,index)=>firstPageId+index*2);
-  const objects:string[]=[];
-  objects[1]='<< /Type /Catalog /Pages 2 0 R>>';
-  objects[2]=`<< /Type /Pages /Kids [${pageIds.map(id=>`${id} 0 R`).join(' ')}] /Count ${pages.length}>>`;
-  for(let index=0;index<fonts.length;index++){
-    const font=fonts[index];
-    objects[font.id]=`<< /Type /Font /Subtype /Type1 /BaseFont /${font.baseFont}${font.encoding?` /Encoding /${font.encoding}`:''}>>`;
-  }
-  const resources=`<< /Font<< ${fonts.map(font=>`/${font.resource} ${font.id} 0 R`).join(' ')} >>>>`;
-  pages.forEach((content,index)=>{
-    const pageId=firstPageId+index*2;
-    const contentId=pageId+1;
-    objects[pageId]=`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Contents ${contentId} 0 R /Resources${resources}>>`;
-    objects[contentId]=`<< /Length ${content.length}>>\nstream\n`;
-  });
-
-  const chunks:Buffer[]=[];
-  const offsets:number[]=[0];
-  let offset=0;
-  const append=(value:string|Buffer)=>{
-    const buffer=typeof value==='string'?Buffer.from(value,'latin1'):value;
-    chunks.push(buffer);
-    offset+=buffer.length;
-  };
-  append('%PDF-1.4\n');
-  for(let id=1;id<objectCount+1;id++){
-    offsets[id]=offset;
-    append(`${id} 0 obj\n`);
-    // Die Inhaltsobjekte folgen im Schema Seite/Inhalt auf die Fontobjekte.
-    // Bei zwei Fonts sind das gerade IDs – die alte Odd-ID-Annahme erzeugte
-    // einen unvollständigen /Contents-Stream und damit ein ungültiges PDF.
-    if(id>=firstPageId&&(id-firstPageId)%2===1){
-      const pageIndex=Math.floor((id-firstPageId)/2);
-      append(objects[id]);
-      append(pages[pageIndex]);
-      append(`\nendstream\nendobj\n`);
-    }else append(`${objects[id]}\nendobj\n`);
-  }
-  const xrefOffset=offset;
-  append(`xref\n0 ${objectCount+1}\n0000000000 65535 f \n`);
-  for(let id=1;id<objectCount+1;id++)append(`${String(offsets[id]).padStart(10,'0')} 00000 n \n`);
-  append(`trailer\n<< /Size ${objectCount+1} /Root 1 0 R /Producer (SecurityOps) >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
-  return Buffer.concat(chunks);
-}
-
-function pageContent(lines:string[],pageNumber:number,pageCount:number,runningTitle:string){
-  const parts=[`BT /F1 13 Tf ${MARGIN} ${PAGE_HEIGHT-MARGIN} Td (${escapeText(runningTitle)}) Tj ET`];
-  parts.push(`BT /F1 8 Tf ${MARGIN} ${PAGE_HEIGHT-MARGIN-15} Td (Bericht erstellt am ${escapeText(berlinDay(new Date()))} · Europe/Berlin) Tj ET`);
-  const body=lines.map((line,index)=>
-    `${index===0?`${MARGIN} ${BODY_TOP} Td`:'0 -11 Td'} (${escapeText(line)}) Tj`,
-  ).join('\n');
-  parts.push(`BT /F1 9 Tf 11 TL\n${body}\nET`);
-  parts.push(`BT /F1 8 Tf ${MARGIN} 30 Td (Seite ${pageNumber} von ${pageCount}) Tj ET`);
-  return Buffer.from(parts.join('\n'),'latin1');
-}
-
 /** Vollständiger, mehrseitiger PDF-Bericht im klassischen Textlayout. */
-export function pdfReportLines(lines:string[]){
-  const wrapped=lines.flatMap(line=>String(line).split(/\r?\n/).flatMap(part=>wrapLine(part)));
-  const pageCount=Math.max(1,Math.ceil(wrapped.length/LINES_PER_PAGE));
-  const runningTitle=wrapped[0]??'Reporting-Zentrum';
-  const pages=Array.from({length:pageCount},(_,index)=>
-    pageContent(wrapped.slice(index*LINES_PER_PAGE,(index+1)*LINES_PER_PAGE),index+1,pageCount,runningTitle),
-  );
-  return pdfDocument(pages,[{id:3,resource:'F1',baseFont:'Helvetica',encoding:'WinAnsiEncoding'}]);
+export async function pdfReportLines(lines:string[]):Promise<Buffer>{
+  const {doc,layout,regular}=await createLayout();
+  const runningTitle=lines[0]??'Reporting-Zentrum';
+  layout.newPage(runningTitle);
+  for(const line of lines)layout.text(line,{font:regular,size:9,leading:LEADING,color:COLORS.dark});
+  layout.finalize(runningTitle);
+  return Buffer.from(await doc.save({useObjectStreams:false}));
 }
 
 export type CustomerReportPdfRow={
@@ -204,199 +267,146 @@ export type CustomerReportPdfInput={
   snapshot_at?:string|Date|null;export_version?:number;documentation_profile?:string|null;
 };
 
-function reportHeader(title:string,pageNumber:number,pageCount:number):string[]{
-  return [
-    pdfRect(0,PAGE_HEIGHT-58,PAGE_WIDTH,58,COLORS.navy),
-    pdfText('SECURITYOPS',MARGIN,PAGE_HEIGHT-25,13,'F2',COLORS.white),
-    pdfText(title,MARGIN,PAGE_HEIGHT-43,9,'F1',COLORS.light),
-    pdfText(`Seite ${pageNumber} von ${pageCount}`,PAGE_WIDTH-MARGIN-72,PAGE_HEIGHT-27,8,'F1',COLORS.light),
-    pdfLine(MARGIN,48,PAGE_WIDTH-MARGIN,48),
-    pdfText(`Vertraulich · Nur für den benannten Kunden · Erstellt am ${berlinDay(new Date())} (Europe/Berlin)`,
-      MARGIN,32,7.5,'F1',COLORS.muted),
-  ];
+export const COMPLETENESS_LABEL='Datenfeld-Vollständigkeit';
+export const COMPLETENESS_NOTE='Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.';
+
+function kpiCard(layout:PdfLayout,label:string,value:string,x:number,width:number,tone:Rgb){
+  layout.need(82);
+  const top=layout.y;
+  layout.rect(x,top-74,width,74,COLORS.white);
+  layout.rect(x,top-74,width,4,tone);
+  wrapText(label,layout.bold,KIT_BOLD,8.5,width-20).slice(0,2).forEach((line,index)=>
+    layout.page.drawText(line,{
+      x:x+10,y:top-20-index*10,size:8.5,font:layout.bold,color:color(COLORS.muted),
+    }));
+  const valueLines=wrapText(value,layout.bold,KIT_BOLD,18,width-20);
+  valueLines.slice(0,2).forEach((line,index)=>layout.page.drawText(line,{
+    x:x+10,y:top-48-index*18,size:18,font:layout.bold,color:color(tone),
+  }));
+  layout.line(x+10,top-64,x+width-10,top-64,COLORS.line,0.4);
+  layout.y=top-82;
 }
 
-function coverPage(input:CustomerReportPdfInput):Buffer{
-  const generated=berlinDay(new Date());
-  // node-postgres liefert timestamptz als Date-Objekt; der PDF-Generator
-  // akzeptiert bewusst beide Formen, damit Exporte unabhängig vom Treiber
-  // denselben Datenstand ausweisen.
-  const snapshotDay=input.snapshot_at?berlinDay(new Date(input.snapshot_at)):null;
-  const parts=[
-    pdfRect(0,0,PAGE_WIDTH,PAGE_HEIGHT,COLORS.light),
-    pdfRect(0,PAGE_HEIGHT-260,PAGE_WIDTH,260,COLORS.navy),
-    pdfRect(MARGIN,PAGE_HEIGHT-318,60,5,COLORS.teal),
-    pdfText('KUNDENBERICHT',MARGIN,PAGE_HEIGHT-100,11,'F2',COLORS.teal),
-    ...wrapCell(input.title,34,3).map((line,index)=>
-      pdfText(line,MARGIN,PAGE_HEIGHT-145-index*28,25,'F2',COLORS.white)),
-    pdfText(`${input.kind_label} · Zeitraum ${input.from} bis ${input.to}`,MARGIN,PAGE_HEIGHT-238,10,'F1',COLORS.light),
-    pdfText('Auftraggeber',MARGIN,PAGE_HEIGHT-365,9,'F2',COLORS.muted),
-    ...wrapCell(input.customer_name??'Ohne Kundenbezeichnung',62,2).map((line,index)=>
-      pdfText(line,MARGIN,PAGE_HEIGHT-388-index*18,15,'F2',COLORS.dark)),
-    pdfText(`Berichtsnummer: ${input.report_number??'–'}`,MARGIN,PAGE_HEIGHT-424,9,'F1',COLORS.muted),
-    pdfText(`Snapshot-Version: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
-      MARGIN+250,PAGE_HEIGHT-424,9,'F1',COLORS.muted),
-    pdfRect(MARGIN,PAGE_HEIGHT-448,PAGE_WIDTH-MARGIN*2,1,COLORS.line),
-    pdfText(' Nachweise',MARGIN,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
-    pdfText(String(input.summary.total),MARGIN,PAGE_HEIGHT-513,28,'F2',COLORS.dark),
-    pdfText(' Vollständigkeit',MARGIN+180,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
-    pdfText(input.summary.completeness_percent===null?'–':`${input.summary.completeness_percent} %`,
-      MARGIN+180,PAGE_HEIGHT-513,28,'F2',COLORS.dark),
-    pdfText(' Freigabestatus',MARGIN+360,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
-    pdfText(reportStatusLabel(input.release_status??'approved'),MARGIN+360,PAGE_HEIGHT-513,16,'F2',COLORS.teal),
-    pdfRect(MARGIN,120,PAGE_WIDTH-MARGIN*2,112,COLORS.white),
-    pdfText('Integritätsnachweis',MARGIN+14,212,10,'F2',COLORS.blue),
-    pdfText(`SHA-256: ${input.fingerprint}`,MARGIN+14,188,8,'F1',COLORS.dark),
-    pdfText(`Snapshotschutz: Exportversion ${input.export_version??2}`+
-      `${snapshotDay?` · Datenstand ${snapshotDay}`:''}`,MARGIN+14,168,8,'F1',COLORS.muted),
-    ...wrapCell(input.documentation_profile??'DIN 77200 – Dokumentationsprofil, keine Zertifizierung',76,2)
-      .map((line,index)=>pdfText(line,MARGIN+14,146-index*11,7.5,'F1',COLORS.muted)),
-    pdfText(`Erstellt am ${generated} · Europe/Berlin`,MARGIN,80,8,'F1',COLORS.muted),
-    pdfText('Alle Werte stammen aus freigegebenen, unveränderlichen Snapshots.',MARGIN,62,8,'F1',COLORS.muted),
-  ];
-  return Buffer.from(parts.join('\n'),'latin1');
+function cover(input:CustomerReportPdfInput,layout:PdfLayout){
+  layout.newPage(input.title);
+  layout.text('KUNDENBERICHT',{font:layout.bold,size:11,color:COLORS.teal});
+  layout.space(6);
+  layout.text(input.title,{font:layout.bold,size:24,leading:29,color:COLORS.navy});
+  layout.space(8);
+  layout.text(`${input.kind_label} · Zeitraum ${input.from} bis ${input.to}`,
+    {size:10,color:COLORS.muted});
+  layout.space(18);
+  layout.text('Auftraggeber',{font:layout.bold,size:9,color:COLORS.muted});
+  layout.text(input.customer_name??'Ohne Kundenbezeichnung',
+    {font:layout.bold,size:15,leading:19,color:COLORS.dark});
+  layout.space(8);
+  layout.text(`Berichtsnummer: ${input.report_number??'–'}`,{size:9,color:COLORS.muted});
+  layout.text(`Snapshot-Version: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
+    {size:9,color:COLORS.muted});
+  layout.space(14);
+  kpiCard(layout,'Nachweise',String(input.summary.total),MARGIN,120,COLORS.blue);
+  kpiCard(layout,COMPLETENESS_LABEL,
+    input.summary.completeness_percent===null?'–':`${input.summary.completeness_percent} %`,
+    MARGIN+130,120,COLORS.teal);
+  kpiCard(layout,'Freigabestatus',reportStatusLabel(input.release_status??'approved'),
+    MARGIN+260,CONTENT_WIDTH-260,COLORS.navy);
+  layout.space(8);
+  layout.text('Integritätsnachweis',{font:layout.bold,size:10,color:COLORS.blue});
+  layout.text(`SHA-256: ${input.fingerprint}`,{size:8,leading:11});
+  layout.text(`Snapshotschutz: Exportversion ${input.export_version??2} · Datenstand ${berlinDateTime(input.snapshot_at)}`,
+    {size:8,leading:11,color:COLORS.muted});
+  layout.text(input.documentation_profile??'DIN 77200 – Dokumentationsprofil, keine Zertifizierung',
+    {size:7.5,leading:10,color:COLORS.muted});
+  layout.space(8);
+  layout.text(`Erstellt am ${berlinDateTime(new Date())} · Europe/Berlin`,
+    {size:8,color:COLORS.muted});
+  layout.text('Alle Werte stammen aus freigegebenen, unveränderlichen Snapshots.',
+    {size:8,color:COLORS.muted});
 }
 
-function kpiCard(label:string,value:string,x:number,y:number,width:number,color:Rgb):string[]{
-  return [
-    pdfRect(x,y,width,74,COLORS.white),
-    pdfRect(x,y,width,4,color),
-    pdfText(label,x+12,y+54,8.5,'F2',COLORS.muted),
-    pdfText(value,x+12,y+24,21,'F2',color),
-    pdfLine(x+12,y+12,x+width-12,y+12,COLORS.line,0.4),
-  ];
-}
-
-function summaryPage(input:CustomerReportPdfInput):Buffer{
-  const parts:string[]=[
-    pdfText('Management-Zusammenfassung',MARGIN,PAGE_HEIGHT-92,17,'F2',COLORS.dark),
-    pdfText('Kennzahlen und Vergleichswerte basieren ausschließlich auf dem gespeicherten Snapshot.',
-      MARGIN,PAGE_HEIGHT-112,8.5,'F1',COLORS.muted),
-    ...kpiCard('Nachweise gesamt',String(input.summary.total),MARGIN,PAGE_HEIGHT-208,118,COLORS.blue),
-    ...kpiCard('Abgeschlossen',String(input.summary.closed),MARGIN+128,PAGE_HEIGHT-208,118,COLORS.teal),
-    ...kpiCard('Offen',String(input.summary.open),MARGIN+256,PAGE_HEIGHT-208,118,COLORS.amber),
-    ...kpiCard('Auffällig',String(input.summary.notable),MARGIN+384,PAGE_HEIGHT-208,118,COLORS.navy),
-  ];
+function summary(input:CustomerReportPdfInput,layout:PdfLayout){
+  layout.newPage('Management-Zusammenfassung');
+  layout.text('Management-Zusammenfassung',{font:layout.bold,size:17,leading:21,color:COLORS.dark});
+  layout.text('Kennzahlen und Vergleichswerte basieren ausschließlich auf dem gespeicherten Snapshot.',
+    {size:8.5,color:COLORS.muted});
+  layout.space(10);
+  const cardWidth=(CONTENT_WIDTH-3*10)/4;
+  kpiCard(layout,'Nachweise gesamt',String(input.summary.total),MARGIN,cardWidth,COLORS.blue);
+  layout.y+=82;
+  kpiCard(layout,'Abgeschlossene Nachweise',String(input.summary.closed),MARGIN+cardWidth+10,cardWidth,COLORS.teal);
+  layout.y+=82;
+  kpiCard(layout,'Nicht abgeschlossene Nachweise',String(input.summary.open),MARGIN+(cardWidth+10)*2,cardWidth,COLORS.amber);
+  layout.y+=82;
+  kpiCard(layout,'Auffällige Nachweise',String(input.summary.notable),MARGIN+(cardWidth+10)*3,cardWidth,COLORS.navy);
+  layout.space(12);
   const comparison=input.comparison;
   if(comparison?.available){
     const change=comparison.change_percent===null?'–':`${comparison.change_percent>0?'+':''}${comparison.change_percent} %`;
-    parts.push(pdfRect(MARGIN,PAGE_HEIGHT-252,PAGE_WIDTH-MARGIN*2,32,COLORS.light));
-    parts.push(pdfText(`Vorperiodenvergleich: ${comparison.previous_total} → ${comparison.current_total} Nachweise (${change})`,
-      MARGIN+12,PAGE_HEIGHT-233,10,'F2',COLORS.blue));
-  }else{
-    parts.push(pdfRect(MARGIN,PAGE_HEIGHT-252,PAGE_WIDTH-MARGIN*2,32,COLORS.light));
-    parts.push(pdfText(comparison?.note??'Kein Vergleichswert im gespeicherten Snapshot vorhanden.',
-      MARGIN+12,PAGE_HEIGHT-233,9,'F1',COLORS.muted));
-  }
-
-  parts.push(pdfText('Statusverteilung',MARGIN,PAGE_HEIGHT-292,12,'F2',COLORS.dark));
+    layout.text(`Vorperiodenvergleich: ${comparison.previous_total} → ${comparison.current_total} Nachweise (${change})`,
+      {size:10,color:COLORS.blue});
+  }else layout.text(comparison?.note??'Kein Vergleichswert im gespeicherten Snapshot vorhanden.',
+    {size:9,color:COLORS.muted});
+  layout.space(8);
+  layout.text(`${COMPLETENESS_LABEL}: ${input.summary.completeness_percent===null
+    ?'–':`${input.summary.completeness_percent} %`}`,{font:layout.bold,size:10,color:COLORS.blue});
+  layout.text(input.summary.completeness_note??COMPLETENESS_NOTE,
+    {size:8.5,color:COLORS.muted});
+  layout.space(12);
+  layout.text('Statusverteilung',{font:layout.bold,size:12,leading:16,color:COLORS.dark});
   const statuses=Object.entries(input.summary.by_status).sort((a,b)=>b[1]-a[1]).slice(0,6);
   const max=Math.max(1,...statuses.map(([,value])=>value));
-  let y=PAGE_HEIGHT-322;
-  if(!statuses.length)parts.push(pdfText('Keine Daten im Berichtszeitraum.',MARGIN,y,9,'F1',COLORS.muted));
+  if(!statuses.length)layout.text('Keine Daten im Berichtszeitraum.',{size:9,color:COLORS.muted});
   for(const [label,value] of statuses){
-    parts.push(pdfText(label,MARGIN,y,9,'F1',COLORS.dark));
-    parts.push(pdfRect(155,y-7,300,10,COLORS.light));
-    parts.push(pdfRect(155,y-7,Math.max(2,(value/max)*300),10,COLORS.blue));
-    parts.push(pdfText(String(value),465,y,9,'F2',COLORS.dark));
-    y-=25;
+    layout.need(24);
+    layout.text(label,{size:9,x:MARGIN,maxWidth:100});
+    layout.rect(155,layout.y-27,300,10,COLORS.light);
+    layout.rect(155,layout.y-27,Math.max(2,(value/max)*300),10,COLORS.blue);
+    layout.page.drawText(String(value),{x:465,y:layout.y-9,size:9,font:layout.bold,color:color(COLORS.dark)});
+    layout.y-=24;
   }
-
-  const tableY=Math.min(y-16,430);
-  parts.push(pdfText('Verteilung nach Bezeichnung',MARGIN,tableY,12,'F2',COLORS.dark));
-  const categories=Object.entries(input.summary.by_category).sort((a,b)=>b[1]-a[1]).slice(0,6);
-  parts.push(pdfRect(MARGIN,tableY-24,PAGE_WIDTH-MARGIN*2,20,COLORS.blue));
-  parts.push(pdfText('Bezeichnung',MARGIN+10,tableY-17,8.5,'F2',COLORS.white));
-  parts.push(pdfText('Anteil',PAGE_WIDTH-MARGIN-70,tableY-17,8.5,'F2',COLORS.white));
-  let rowY=tableY-48;
-  categories.forEach(([label,value],index)=>{
-    if(index%2===0)parts.push(pdfRect(MARGIN,rowY-7,PAGE_WIDTH-MARGIN*2,22,COLORS.light));
-    parts.push(pdfText(wrapCell(label,52,1)[0],MARGIN+10,rowY,8.5,'F1',COLORS.dark));
-    parts.push(pdfText(`${value} / ${input.summary.total}`,PAGE_WIDTH-MARGIN-70,rowY,8.5,'F1',COLORS.dark));
-    rowY-=22;
-  });
-  return Buffer.from(parts.join('\n'),'latin1');
+  layout.space(10);
+  const categories=Object.entries(input.summary.by_category)
+    .sort((a,b)=>b[1]-a[1])
+    .map(([label,value])=>[label,`${value} / ${input.summary.total}`]);
+  drawTable(layout,'Verteilung nach Bezeichnung',
+    [{label:'Bezeichnung',width:CONTENT_WIDTH-90},{label:'Anteil',width:90}],categories);
 }
 
-function detailPages(input:CustomerReportPdfInput):Buffer[]{
-  const columns=[
-    {label:'Zeitpunkt',width:80},
-    {label:'Objekt',width:105},
-    {label:'Kategorie',width:70},
-    {label:'Bezeichnung',width:135},
-    {label:'Status',width:75},
-    {label:'Kennzahl',width:40},
+function details(input:CustomerReportPdfInput,layout:PdfLayout){
+  const columns:TableColumn[]=[
+    {label:'Zeitpunkt (Europe/Berlin)',width:110},
+    {label:'Objekt',width:84},
+    {label:'Kategorie',width:62},
+    {label:'Bezeichnung',width:120},
+    {label:'Status',width:66},
+    {label:'Kennzahl',width:CONTENT_WIDTH-442},
   ];
-  const pages:Buffer[]=[];
-  let parts:string[]=[];
-  let y=PAGE_HEIGHT-166;
-  const startPage=()=>{
-    parts=[
-      pdfText('Nachweisdetails',MARGIN,PAGE_HEIGHT-92,16,'F2',COLORS.dark),
-      pdfText(`${input.rows.length} Nachweise · Zeitraum ${input.from} bis ${input.to} (Europe/Berlin)`,
-        MARGIN,PAGE_HEIGHT-111,8.5,'F1',COLORS.muted),
-      pdfRect(MARGIN,PAGE_HEIGHT-140,PAGE_WIDTH-MARGIN*2,22,COLORS.blue),
-    ];
-    let x=MARGIN;
-    for(const column of columns){
-      parts.push(pdfText(column.label,x+6,PAGE_HEIGHT-133,8,'F2',COLORS.white));
-      x+=column.width;
-    }
-    y=PAGE_HEIGHT-166;
-  };
-  startPage();
-  input.rows.forEach((row,index)=>{
-    // Der Bericht behauptet Europe/Berlin; alle Datumswerte werden deshalb
-    // über dieselbe Zeitzone formatiert wie CSV und XLSX.
-    const values=[
-      berlinDay(new Date(row.occurred_at)),
-      row.site_name??'Ohne Objektzuordnung',row.category,row.label,row.status,String(row.metric),
-    ];
-    const cells=values.map((value,columnIndex)=>
-      wrapCell(value,Math.max(8,Math.floor(columns[columnIndex].width/5.2)),3));
-    const rowHeight=Math.max(29,Math.max(...cells.map(cell=>cell.length))*11+8);
-    if(y-rowHeight<BODY_BOTTOM){
-      pages.push(Buffer.from(parts.join('\n'),'latin1'));
-      startPage();
-    }
-    if(index%2===0)parts.push(pdfRect(MARGIN,y-rowHeight+4,PAGE_WIDTH-MARGIN*2,rowHeight,COLORS.light));
-    let x=MARGIN;
-    columns.forEach((column,columnIndex)=>{
-      cells[columnIndex].forEach((line,lineIndex)=>
-        parts.push(pdfText(line,x+6,y-lineIndex*11,7.6,'F1',COLORS.dark)));
-      x+=column.width;
-    });
-    parts.push(pdfLine(MARGIN,y-rowHeight+2,PAGE_WIDTH-MARGIN,y-rowHeight+2,COLORS.line,0.3));
-    y-=rowHeight;
-  });
-  if(!input.rows.length)parts.push(pdfText('Keine Nachweise im gewählten Zeitraum.',MARGIN,y,9,'F1',COLORS.muted));
-  pages.push(Buffer.from(parts.join('\n'),'latin1'));
-  return pages;
+  const rows=input.rows.map(row=>[
+    berlinDateTime(row.occurred_at),row.site_name??'Ohne Objektzuordnung',
+    row.category,row.label,row.status,String(row.metric),
+  ]);
+  if(!rows.length){
+    layout.newPage('Nachweisdetails');
+    layout.text('Keine Nachweise im gewählten Zeitraum.',{size:9,color:COLORS.muted});
+    return;
+  }
+  drawTable(layout,'Nachweisdetails',columns,rows);
 }
 
 /**
  * Gestalteter Kundenbericht: Deckblatt, Management-Kennzahlen,
- * Vorperiodenvergleich, Balkendiagramm und vollständige Nachweistabelle.
+ * Vorperiodenvergleich, Verteilungen und vollständige Nachweistabelle.
  */
-export function pdfCustomerReport(input:CustomerReportPdfInput){
-  // Die Seitenzahl steht erst nach Erzeugung der Detailseiten fest; deshalb
-  // werden Deckblatt, Zusammenfassung und Details vor dem Kopfzeilendruck
-  // gesammelt und anschließend mit der endgültigen Gesamtzahl versehen.
-  const bases=[coverPage(input),summaryPage(input),...detailPages(input)];
-  const titles=[input.title,'Management-Zusammenfassung',...bases.slice(2).map(()=> 'Nachweisdetails')];
-  const total=bases.length;
-  // Deckblatt-Hintergründe werden zuerst gezeichnet; Kopf- und Fußzeile
-  // müssen danach kommen, sonst werden sie vom Hintergrund überdeckt.
-  const withHeaders=bases.map((page,index)=>Buffer.from([
-    page.toString('latin1'),...reportHeader(titles[index],index+1,total),
-  ].join('\n'),'latin1'));
-  return pdfDocument(withHeaders,[
-    {id:3,resource:'F1',baseFont:'Helvetica',encoding:'WinAnsiEncoding'},
-    {id:4,resource:'F2',baseFont:'Helvetica-Bold',encoding:'WinAnsiEncoding'},
-  ]);
+export async function pdfCustomerReport(input:CustomerReportPdfInput):Promise<Buffer>{
+  const {doc,layout}=await createLayout();
+  cover(input,layout);
+  summary(input,layout);
+  details(input,layout);
+  layout.finalize(input.title);
+  return Buffer.from(await doc.save({useObjectStreams:false}));
 }
 
 /** Rückwärtskompatibler Einstieg für ältere Berichtsrouten. */
-export function pdfReport(text:string){
+export async function pdfReport(text:string):Promise<Buffer>{
   return pdfReportLines(String(text??'').split('\n'));
 }

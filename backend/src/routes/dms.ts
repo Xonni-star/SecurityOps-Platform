@@ -774,7 +774,7 @@ dmsRouter.get('/dms/documents/export',dmsExportRateLimit,requirePermission('dms:
       res.setHeader('content-type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     }else{
       const previewLimit=25;
-      body=pdfReportLines([
+      body=await pdfReportLines([
         title,`Aktive Filter: ${filterText}`,`Datensätze: ${rows.length} von ${result.total}${truncated?' (gekürzt)':''}`,'',
         ...rows.slice(0,previewLimit).flatMap((row,index)=>[
           `${index+1}. ${row.label} — ${row.status}`,

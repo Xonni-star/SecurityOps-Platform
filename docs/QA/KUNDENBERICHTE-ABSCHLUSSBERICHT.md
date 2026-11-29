@@ -1,59 +1,75 @@
-# Abschlussbericht – Kundenberichtswesen (Phasen 1–15)
+# Abschlussbericht – Kundenbericht-Center: Export-, Kennzahlen- und Portalprofessionalisierung
 
-Datum: 2026-11-28 · Branch: `feature/kundenberichte-professionalisierung` · Basis: `origin/master` / `daa3456`
+Datum: 2026-11-29 · Branch: `feature/customer-report-center-professionalization` · Basis: `dc0f770` · PR: [#82](https://github.com/Xonni-star/SecurityOps-Platform/pull/82) (PR #81 bleibt offen; kein direkter Merge auf `master`)
 
-## 1. Auftrag und Ergebnis
+Dieser Bericht ersetzt die frühere P23-Dokumentation in dieser Datei. Deren Stand ist über den Merge `dc0f770` und PR #81 im Git-Verlauf erhalten.
 
-Das Kundenberichtswesen wurde auf einem eigenen Branch vollständig professionalisiert. Freigegebene Berichte sind unveränderliche Schnappschüsse mit gespeicherter Zeilenbasis und SHA-256-Fingerprint; das Kundenportal liest ausschließlich freigegebene eigene Daten und bietet keine Exportaktion. Freigaben erfolgen nach Vier-Augen-Prinzip aus dem Status `in_review` durch eine andere Person, Widerruf und Ablehnung benötigen eine Begründung. Alle sichtbaren Texte sind deutsch. Es wurden keine parallelen Datenstrukturen, keine zweite Datenbank, keine doppelte Fachlogik und keine Beispieldaten in produktiven Auswertungen eingeführt. `iptv-android/` blieb unangetastet.
+## 1. Auftrag und Abgrenzung
 
-- Commit: `feat(kundenberichte): snapshots, four-eyes approval and read-only portal` (finaler Commit auf dem Branch, siehe Pull Request)
-- Pull Request: https://github.com/Xonni-star/SecurityOps-Platform/pull/71 (Zielbranch `master`, kein direkter Merge)
-- QA-Befund: [`screenshots/customer-reports-browser-acceptance.json`](screenshots/customer-reports-browser-acceptance.json)
+Der Auftrag umfasste die verlustfreie PDF-/XLSX-Ausgabe, eindeutige Kennzahlen, eine serverseitig paginierte Portalzugriffsliste, Tests, Dokumentation und einen PR. Bestehende Datenmodelle, Migrationen, RBAC-, Mandanten-, Kunden-, Objekt-, Vier-Augen-, Widerrufs-, Audit- und SHA-256-Mechanismen blieben unverändert. Es wurde keine zweite Reporting-Architektur, keine Demo-Kennzahl, keine stille Kürzung und keine Produktivmigration eingeführt. `iptv-android/` wurde nicht verändert.
 
-## 2. Phasen 1–15
+## 2. Geänderte Dateien und neue Assets
 
-| Phase | Gegenstand | Ergebnis / Nachweis |
-|---|---|---|
-| 1 | Bestandsaufnahme und Abgrenzung zum Reporting-Zentrum | Bestehende Legacy-Route, RBAC-Keys, Audit, Migrationen und OpenAPI geprüft; `reporting-domain.ts` des Reporting-Zentrums bleibt nicht Teil dieser Branch-Basis, neuer zentraler SQL-Vertrag `customer-report-domain.ts` |
-| 2 | Anforderungs- und Rechteklärung | `customer_reports:read/write/approve/export` und `customer_portal:read` als getrennte Rechte; `customer_portal:read` impliziert niemals Exportberechtigung |
-| 3 | Datenmodell und Migration | `070_customer_reports_professionalisierung.sql` mit `customer_report_releases`, RLS, Indizes und Permission-Grants; nur Snapshot-Metadaten und Zeilenbasis, keine Freitexte oder Mitarbeiterdaten |
-| 4 | Domain-Service und Zeitvertrag | `backend/src/services/customer-report-domain.ts`: Berliner Tagesgrenzen, Filter, Sortierung, Projektion, Fingerprint, CSV-/Text-/PDF-Zeilen; keine Mock-Kennzahlen |
-| 5 | Vorschau echter Fachdaten | `GET /customer-reports/preview/:kind` mit Mandanten-, Objekt- und Kundenfilter; Audit und 403 bei fehlendem Objektzugriff |
-| 6 | Entwurf mit Datenbasis | `POST /customer-reports/releases` speichert Filter, Zeilen, `row_count` und Fingerprint atomar in derselben Transaktion wie das Audit |
-| 7 | Einreichung und Vier-Augen-Freigabe | `submit` nur aus `draft`, `approve` nur aus `in_review` und nur durch eine andere Person; geprüfter Fingerprint, ausgeführte Preview, gespeicherte Zeilen |
-| 8 | Ablehnung und Widerruf | `reject`/`revoke` mit Pflichtbegründung; Widerruf entzieht dem Portal sofort den Zugriff (Detail HTTP 404) |
-| 9 | Export und Export-Audit | CSV, PDF und XLSX nur für `approved` mit `customer_reports:export`; `x-report-row-count`, Audit `customer_report.exported`; PDF-Mehrzeilen mit korrektem XREF und maskierten Sonderzeichen |
-| 10 | Kundenportal | `/customer-portal/releases` und `/:id` liefern `read_only:true`, `export_allowed:false` und nur freigegebene Snapshots; Legacy-Portal ohne Snapshot HTTP 404 statt Live-Daten |
-| 11 | Legacy-Route und OpenAPI | `backend/src/routes/customer-reports.ts` additiv auf freigegebene Snapshots und kanonisches PDF umgestellt; neue Endpunkte in `backend/src/openapi.ts` dokumentiert, router vor Legacy-Route registriert |
-| 12 | Frontend-Arbeitsbereich | `frontend/src/pages/CustomerReports.tsx` mit drei Bereichen: Bericht erstellen, Entwürfe und Freigaben, Kundenportal; Rollen-/rechteabhängige Aktionen, Vorschau, Details, Freigabe, Widerruf und Exporte |
-| 13 | Einbettung in bestehende Oberfläche | Navigation, Kunden-, Objekt- und Detailseiten verlinkt; keine zweite Sidebar, keine parallele Navigation |
-| 14 | Automatisierte Tests | Backend 61 Suites / 597 Tests grün, Frontend 17 Dateien / 187 Tests grün, E2E 1/1 grün, Typecheck/Lint/Build grün |
-| 15 | Browserabnahme und Dokumentation | Admin/Operator/Viewer auf Desktop und Tablet geprüft; Screenshots und QA-JSON unter `docs/QA/screenshots/`; Abschlussbericht, Commit, Push und PR |
+- Export: `backend/src/services/pdf.ts`, `backend/src/services/xlsx.ts`.
+- Fachlogik/API: `backend/src/services/customer-report-domain.ts`, `backend/src/services/reporting-intelligence.ts`, `backend/src/routes/customer-report-center.ts`, `backend/src/routes/customer-reports.ts`, `backend/src/routes/dms.ts`, `backend/src/routes/dms-stage2.ts`, `backend/src/routes/phase4.ts`, `backend/src/routes/phase5.ts`, `backend/src/openapi.ts`.
+- Frontend: `frontend/src/pages/CustomerReports.tsx`, `frontend/src/styles/customer-reports.css`.
+- Abhängigkeiten/Container: `backend/package.json`, `package-lock.json`, `backend/Dockerfile`.
+- Neue, geprüfte Font-Assets: `backend/assets/fonts/DejaVuSans.ttf`, `DejaVuSans-Bold.ttf`, `LICENSE-DejaVu.txt` und `README.md` mit SHA-256 und Lizenznachweis.
+- Tests: `backend/tests/reporting-services.test.ts`, `backend/tests/customer-report-center.test.ts`, `backend/tests/customer-report-domain.test.ts`, `backend/tests/phase5.test.ts`, `backend/tests/helpers/pdf-text.ts`, `frontend/tests/customer-reports.test.tsx`, `e2e/customer-reports.spec.ts`, `e2e/helpers/pdf-text.ts`.
+- Keine neue Datenbankmigration; bestehende Migrationen blieben unangetastet.
 
-## 3. Verifikation
+## 3. PDF-Funktionsumfang
+
+`pdf.ts` nutzt jetzt `pdf-lib@1.17.1` mit `@pdf-lib/fontkit@1.1.1` und lokal vendorierten, subgesetzten DejaVu-Sans-/Bold-Schriften. Die erzeugten Dokumente enthalten ToUnicode-CMaps; Umlaute, Eurozeichen und typografische Zeichen bleiben kopier- und durchsuchbar. Deckblatt, Management-Kennzahlen, Vorperiodenvergleich, Verteilungen, Detailtabelle, Kopf-/Fußzeilen und dynamische Seitenzahlen sind vorhanden. Alle Zeitangaben nutzen `DD.MM.YYYY, HH:mm Uhr` in `Europe/Berlin`; Beispiel aus der echten Dateiprüfung: `29.11.2026, 21:45 Uhr`.
+
+## 4. PDF-Kürzung und Umbruch behoben
+
+Es gibt keinen `maxLines`-Parameter und keine Ellipsen mehr. `wrapText()` umbrochen zeichenerhaltend mit Font-Messung; Tabellenköpfe werden gewrappt und auf jeder Folgeseite wiederholt. Eine einzelne sehr lange Zelle wird über mehrere Seiten fortgesetzt, ohne Zeilen zu verlieren. Die echte Dateiprüfung erzeugte einen 187.687-Byte-PDF mit 42 Seiten: Der 72.674 Zeichen lange Testtext war vollständig enthalten (2.600/2.600 Wiederholungen, Anfang und `ENDE` vorhanden), der Tabellenkopf erschien 39-mal, Seitenzahlen und der vollständige Zeitstempel waren vorhanden, keine Auslassungspunkte. Die undotierte Fontlizenz erlaubt ausdrücklich Einbettung und Weitergabe; die Checksummen stehen in `backend/assets/fonts/README.md`.
+
+## 5. XLSX-Langtexte und Zellgrenze
+
+`xlsx.ts` begrenzt Zellen weiterhin auf 32.767 UTF-16-Zeichen, lagert längere Texte aber verlustfrei in das Blatt `Langtexte` aus. Die Ursprungszelle verweist mit `[Volltext im Blatt „Langtexte“: Bericht!A2, 2 Teile]` auf Referenz, Feld und Teilezahl.Überschriften, Spaltenbreiten, eingefrorene Kopfzeilen, AutoFilter, Zeitstil und `wrapText` bleiben erhalten; XML wird für `& < > " '` escaped und Zeilenumbrüche bleiben erhalten. Die echte Dateiprüfung ergab 83.715 Bytes, 72.930 Zeichen, 3 Teile, alle ≤ 32.767 Zeichen; nach XML-Dekodierung war der Langtext einschließlich `<Tag>`, `&`, Anführungszeichen, Eurozeichen und Zeilenumbruch vollständig rekonstruierbar.
+
+## 6. Eindeutige Kennzahlen
+
+Die Managementübersicht und die UI verwenden jetzt `Offene Berichtsprozesse`, `Nicht abgeschlossene Nachweise`, `Abgeschlossene Nachweise` und `Auffällige Nachweise`. `metric_definitions` wurden auf die neuen Keys `offene_berichtsprozesse`, `nicht_abgeschlossene_nachweise`, `abgeschlossene_nachweise` und `auffällig` umgestellt. `completeness_percent` heißt `Datenfeld-Vollständigkeit` und wird exakt erklärt mit „Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.“ Diese Bezeichnung und Erläuterung erscheinen auch in PDF und XLSX.
+
+## 7. Serverseitige Portal-Pagination
+
+`GET /customer-portal/access` akzeptiert `page` (ab 1), `limit` (1–100, Standard 25), `search` und `status` (`active|disabled`). Suche und Filter laufen in der Datenbank mit `ILIKE ... ESCAPE`, Mandantenfilter und stabiler Sortierung `pa.updated_at DESC, pa.id DESC`; `count(*)` liefert `total`, `pages` und `page_count`. Die Antwort enthält zusätzlich `page`, `limit`, `search` und `status`. Das Frontend zeigt den Tab nur mit `account_security:manage` und bietet Suche, Statusfilter, Lade-, Leer- und Fehlerzustände sowie `ResponsiveTable`/`Pagination` in responsiver Darstellung. OpenAPI beschreibt Parameter und Response.
+
+## 8. Sicherheitsprüfungen
+
+Die Portalzugriffsliste benötigt weiterhin `account_security:manage` mit Tenant-/Systemscope; ein Portalbenutzer erhält 403. Alle Abfragen sind auf `pa.tenant_id` des angemeldeten Mandanten begrenzt. Der Suchausdruck maskiert `\`, `%` und `_`; ein ungültiger Statusfilter liefert 400. Der E2E-Lauf prüfte echte Rollen,CSRF, Mandantentrennung, Vier-Augen-Freigabe, Widerruf und die 403 für das Portal. Freigabe, Widerruf, Snapshot-Integrität, Export-Audit und schreibgeschütztes Portal blieben unverändert. Keine Tokens oder Zugangsdaten wurden in den Commit aufgenommen.
+
+## 9. Tatsächlich ausgeführte Prüfungen
 
 | Prüfung | Ergebnis |
 |---|---|
-| `npm test -w backend -- --runInBand` | 61 Suites / 597 Tests grün (10 Suites / 62 Tests übersprungen) |
-| `npm test -w frontend` | 17 Dateien / 187 Tests grün |
-| `E2E_FIXTURE=isolated npx playwright test e2e/customer-reports.spec.ts` | 1/1 grün (Echtdaten aus Isolations-Tenant, Vier-Augen, Portal, Export, Widerruf, Tablet und Desktop) |
-| `npm run typecheck -w frontend` | Grün |
+| `npm test -w backend -- --runInBand` | 78/93 Suites grün, 858 Tests grün, 105 übersprungen, 0 fehlgeschlagen |
+| `npm test -w frontend -- --run` | 23/23 Dateien, 268/268 Tests grün, 0 fehlgeschlagen |
+| `npm run typecheck` | Backend und Frontend grün |
 | `npm run lint` | Grün |
-| `npm run build` | Grün (Backend `tsc`, Frontend `tsc -b` + Vite) |
-| PR-CI | 10/10 Checks grün (`verify`, `postgres-integration`, `production-compose`, `restore-drill`, `browser-e2e` für push und pull_request) |
-| Browserabnahme | Siehe QA-JSON; acht Schritte bestanden, keine Exportaktion im Portal, keine vertraulichen Freitexte in Berichten |
+| `npm run build` | Backend `tsc` und Frontend `tsc -b` + Vite grün; nur Vite-Hinweis auf Chunk > 500 kB |
+| `E2E_FIXTURE=isolated npx playwright test e2e/customer-reports.spec.ts` | 1/1 grün gegen den neu gebauten lokalen Stack |
+| Echte PDF-Dateiprüfung | 42 Seiten, 187.687 Bytes, vollständiger Langtext, 39 wiederholte Tabellenköpfe, vollständiger Zeitstempel, Seitenzahlen, keine Ellipsen |
+| Echte XLSX-Dateiprüfung | 3 Chunks ≤ 32.767 Zeichen, vollständiger Text, XML-Escaping, Zeilenumbruch, Frost/Filter, Referenzzelle |
+| Font-Checksummen | Regular `7da195a7…848954`, Bold `e6476c1b…f27724`, Lizenz `7a083b13…8a93`; geprüft gegen das npm-Tarball |
 
-## 4. Sicherheits- und Datenschutzgrenzen
+## 10. Fehlgeschlagene Prüfungen und Ursachen
 
-- Freigabe nur aus `in_review`, durch eine andere Person, mit unverändertem Fingerprint und gespeicherter Zeilenbasis; Selbstfreigabe HTTP 403.
-- Neue Version entzieht die Freigabe in derselben Transaktion; Widerruf benötigt Begründung und wirkt sofort.
-- Download und Vorschau nur für `available` + `approved` bzw. freigegebene Snapshots; das Portal kennt keine Exportberechtigung.
-- Berichtszeilen enthalten nur `id`, `occurred_at`, `site_id`, `site_name`, `category`, `label`, `status`, `metric`; keine Freitexte, Mitarbeiterdaten, internen Notizen oder Bewertungen.
-- Mandanten-, RLS- und Scope-Prüfungen bleiben über bestehende `authorization.ts`/`requirePermission` Regelquellen; keine Umgehung über die Legacy-Route.
+- Der erste vollständige Backend-Lauf hatte zwei `phase5.test.ts`-Fehler: alte Tests prüften rohe `%PDF-1.4`-Bytes/`xref` statt echter PDF-Inhalte, und eine OpenAPI-Einschübung hatte eine überzählige Klammer. Die Tests wurden auf ToUnicode-basierte Textextraktion umgestellt und die Klammer korrigiert; anschließend grün.
+- Der erste E2E-Lauf lief gegen einen 2 Stunden alten Backend-Container ohne die neue Pagination; nach `docker compose up --build -d backend frontend` war der Endpunkt aktuell.
+- Der zweite E2E-Lauf deckte einen echten Filterfehler auf: Suche auf E-Mail/Kundenname und Suche auf Benutzer-/Kunden-ID standen in zwei `AND`-Gruppen, sodass eine UUID-Suche 0 Treffer lieferte. Die Bedingungen wurden in eine `OR`-Gruppe zusammengefasst;_backend-Tests und E2E sind danach grün.
+- Ein paralleler Frontend-Lauf zusammen mit Backend-Tests/Build meldete drei 5-Sekunden-Timeouts durch Ressourcenkonkurrenz. Der isolierte Wiederholungslauf war 268/268 grün; die Timeouts waren nicht fachlich. JSdom-Navigationsmeldungen im Frontend-Log sind bekannte Testumgebungs-Warnungen, keine Fehlschläge.
 
-## 5. Risiken und offene Punkte
+## 11. Offene Punkte und Risiken
 
-- `npm run migrate -w backend` scheitert lokal an einer in der lokalen Migrationstabelle bereits fehlenden DMS-Migration (`069_dms_professionalisierung.sql`). Die Tabelle `customer_report_releases` wurde für die Isolations-DB manuell mit dem exakten DDL aus Migration 069 angelegt. Die Migration selbst ist unverändert und nicht gegen Produktion ausgeführt worden.
-- Kein Produktionszugriff, keine Produktionsmigration und kein Produktionsdatenabgleich ohne ausdrückliche Freigabe.
-- Externe Benachrichtigungs- und Notrufkanäle sind nicht konfiguriert; ein erfolgreicher Versand wird nicht vortäuscht.
-- DMS-PR `#69` und Reporting-PR `#70` bleiben offen; dieser Branch basiert bewusst auf `origin/master` und übernimmt `pdf.ts`/`xlsx.ts` in identischer Fassung aus dem Reporting-Zentrum, damit ein späterer Merge konfliktarm bleibt.
+- Der Vite-Build meldet einen Chunk über 500 kB. Das betrifft die bestehende Bundle-Struktur und ist kein Funktionsfehler.
+- Die lokale Migrationstabelle enthält weiterhin die bereits aus P23 bekannte Lücke bei `069_dms_professionalisierung.sql`; diese Arbeit benötigt keine neue Migration und hat keine Migration erneut ausgeführt.
+- Externe Benachrichtigungs-/Notrufkanäle sind nicht konfiguriert; ein Versand wird nicht vortäuscht.
+- Es erfolgte kein Produktionszugriff und kein Produktionsdatenabgleich. Push und PR #82 sind erfolgt; beim Erstellen des PRs liefen 5 von 10 CI-Checks bereits erfolgreich, die übrigen standen noch aus. PR #81 bleibt getrennt offen.
+
+## 12. Produktionsbereitschaft
+
+Die fachlichen und technischen Prüfungen sind grün; PDF und XLSX wurden anhand echter erzeugter Dateien verifiziert, nicht nur anhand von Mocks. Die Änderungen sind additiv bzw. ersetzen ausschließlich die verlustbehafteten Export- und Paginationsteile. Nach PR-Review und vollständig grüner CI ist der Stand für die Integration in den Regelbetrieb geeignet. Ein Produktions-Rollout sollte wie bisher über den bestehenden Compose-/Migrationsprozess und mit bestätigter CI erfolgen; ohne diese Freigabe bleibt der Stand eine geprüfte, noch nicht ausgerollte Änderung.

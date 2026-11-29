@@ -495,7 +495,7 @@ dmsStage2Router.get('/dms/reports/:kind/export',requirePermission('dms:read',{al
       body=xlsxWorkbook([[title],[`Aktive Filter: ${filterText}`],[`Datensätze: ${rows.length}${truncated?' (gekürzt)':''}`],[],...table]);
       res.setHeader('content-type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     }else{
-      body=pdfReportLines([
+      body=await pdfReportLines([
         title,`Aktive Filter: ${filterText}`,`Datensätze: ${rows.length} von ${reportTotal}${truncated?' (gekürzt)':''}`,'',
         ...rows.slice(0,25).flatMap((row,index)=>[
           `${index+1}. ${row.label} — ${row.status}`,

@@ -390,7 +390,7 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
       return res.type('application/pdf').set({
         'content-disposition':`attachment; filename="${filename}"`,
         'x-report-row-count':String(rows.length),'x-report-truncated':String(truncated),
-      }).send(pdfReportLines([...reportPdfLines(module.title,exportFilters,rows),...(hinweis?[hinweis]:[])]));
+      }).send(await pdfReportLines([...reportPdfLines(module.title,exportFilters,rows),...(hinweis?[hinweis]:[])]));
     }
     const table=[reportHeaders(rows),...rows.map(row=>[
       row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',
@@ -424,7 +424,7 @@ phase5Router.get('/reports/:kind',reportingPermission,async(req,res,next)=>{
     const output=csv(rows);
     if(format==='csv')return res.type('text/csv').set('content-disposition',`attachment; filename="${kind}-bericht.csv"`).send(output);
     const lines=[`${kind}-Bericht`,'',...rows.map(row=>Object.entries(row).map(([key,value])=>`${key}: ${String(value??'')}`).join(' | '))];
-    return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-bericht.pdf"`).send(pdfReportLines(lines));
+    return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-bericht.pdf"`).send(await pdfReportLines(lines));
   }catch(error){next(error);}
 });
 

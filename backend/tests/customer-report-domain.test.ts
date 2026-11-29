@@ -86,7 +86,7 @@ describe('customer-report-domain',()=>{
   });
 
   it('formatiert Tabellenzeitpunkte in Europe/Berlin',()=>{
-    expect(customerReportBerlinDateTime('2026-11-05T23:30:00.000Z')).toBe('06.11.2026, 00:30');
+    expect(customerReportBerlinDateTime('2026-11-05T23:30:00.000Z')).toBe('06.11.2026, 00:30 Uhr');
   });
 
   it('zählt nur vollständig zugeordnete Nachweise zur Vollständigkeit',()=>{

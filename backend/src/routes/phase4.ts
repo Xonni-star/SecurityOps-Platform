@@ -106,7 +106,7 @@ phase4Router.get('/reports/alarms',requirePermission('reports:read'),async(req,r
     if(format==='csv'){res.type('text/csv').set('content-disposition','attachment; filename="alarmbericht.csv"').send(csv);return;}
     const lines=['SecurityOps Alarmbericht','',...rows.map(row=>headers.map(key=>`${key}: ${String(row[key]??'')}`).join(' | '))];
     const content=lines.join('\n').replace(/[()\\]/g,'\\$&').replace(/\n/g,') Tj 0 -14 Td (');
-    res.type('application/pdf').set('content-disposition','attachment; filename="alarmbericht.pdf"').send(pdfReport(content));
+    res.type('application/pdf').set('content-disposition','attachment; filename="alarmbericht.pdf"').send(await pdfReport(content));
   }catch(error){next(error);}
 });
 

@@ -3,6 +3,7 @@ import {csvCell,parseReportingFilters,reportCsv,reportingDayRange,reportingQuery
 import {reportingDashboard} from '../src/services/reporting-dashboard.js';
 import {pdfCustomerReport,pdfReportLines} from '../src/services/pdf.js';
 import {xlsxWorkbook} from '../src/services/xlsx.js';
+import {extractPdfText} from './helpers/pdf-text.js';
 
 describe('reporting services',()=>{
   it('uses Berlin calendar bounds including daylight saving time',()=>{
@@ -58,45 +59,50 @@ describe('reporting services',()=>{
     expect(csvCell('\u200D-2+3')).toBe('"\' -2+3"');
   });
 
-  it('kodiert WinAnsi-Sonderzeichen genau einmal',()=>{
-    const pdf=pdfReportLines(['Euro €, Apostroph ’, Gedankenstrich –, Anführungszeichen „ “']).toString('latin1');
-    expect(pdf).toContain('\u0080');
-    expect(pdf).toContain('\u0092');
-    expect(pdf).toContain('\u0096');
-    expect(pdf).toContain('\u0084');
-    expect(pdf).not.toContain('Euro ?');
+  it('betett Unicode-Zeichen verlustfrei und mit ToUnicode ein',async()=>{
+    const source='Euro €, Apostroph ’, Gedankenstrich –, Anführungszeichen „ “, Ü Ö Ä ß';
+    const pdf=await extractPdfText(await pdfReportLines([source]));
+    for(const character of Array.from(source))expect(pdf.text).toContain(character);
+    expect(pdf.text).not.toContain('Euro ?');
+    expect(pdf.text).not.toContain('[U+');
   });
 
-  it('erzeugt einen mehrseitigen, technisch gültigen PDF-Bericht mit Umlauten',()=>{
+  it('erzeugt einen mehrseitigen, technisch gültigen PDF-Bericht mit wiederholter Überschrift',async()=>{
     const lines=Array.from({length:400},(_,index)=>`Zeile ${index+1} – Prüfung mit Ümlauten`);
-    const buffer=pdfReportLines(lines);
-    const pdf=buffer.toString('latin1');
-    expect(pdf.match(/\/Type\s*\/Page\b/g)?.length).toBe(7);
-    expect(pdf).toContain('/Count 7');
-    expect(pdf).toContain('Seite 1 von 7');
-    expect(buffer.includes(Buffer.from('Ümlauten','latin1'))).toBe(true);
-    const offset=Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
+    const buffer=await pdfReportLines(lines);
+    const pdf=await extractPdfText(buffer);
+    expect(pdf.pageCount).toBeGreaterThanOrEqual(6);
+    expect(pdf.pages.every(page=>page.includes(lines[0]))).toBe(true);
+    expect(pdf.pages[0]).toContain(`Seite 1 von ${pdf.pageCount}`);
+    expect(pdf.pages.at(-1)).toContain('Zeile 400 – Prüfung mit Ümlauten');
+    expect(pdf.text).toContain(`Seite ${pdf.pageCount} von ${pdf.pageCount}`);
+    const offset=Number(buffer.toString('latin1').match(/startxref\s+(\d+)/)?.[1]);
     expect(buffer.subarray(offset,offset+4).toString()).toBe('xref');
   });
 
-  it('setzt Kundenbericht-Metadaten und begrenzt lange Tabellenzellen sichtbar',()=>{
-    const longLabel='A'.repeat(160);
-    const pdf=pdfCustomerReport({
+  it('schreibt Kundenbericht-Metadaten, vollständige Zeiten und lange Zellen ohne Kürzung in die PDF',async()=>{
+    const longLabel=`Sehr lange Bezeichnung ${'A'.repeat(400)} Ümlaut-Ende`;
+    const pdf=await extractPdfText(await pdfCustomerReport({
       title:'Nachweisbericht November',kind_label:'Einsätze und Vorfälle',
       customer_name:'Nordlicht GmbH',from:'2026-11-01',to:'2026-11-28',
       rows:[{occurred_at:'2026-11-05T10:00:00Z',site_name:'Nordgebäude',
         category:'Einsatz',label:longLabel,status:'Abgeschlossen',metric:1}],
       summary:{total:1,closed:1,open:0,notable:0,by_status:{Abgeschlossen:1},
-        by_category:{Einsatz:1},by_site:{'Nordgebäude':1},completeness_percent:100,completeness_note:null},
+        by_category:{Einsatz:1},by_site:{'Nordgebäude':1},completeness_percent:100,
+        completeness_note:'Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.'},
       fingerprint:'a'.repeat(64),report_number:'BER-2026-001',release_status:'approved',
       report_version:2,snapshot_at:'2026-11-28T09:00:00.000Z',export_version:2,
-    }).toString('latin1');
-    expect(pdf).toContain('Berichtsnummer: BER-2026-001');
-    expect(pdf).toContain('Snapshot-Version: 2');
-    expect(pdf).toContain('Freigegeben');
-    expect(pdf).toContain('Datenstand 2026-11-28');
-    expect(pdf).toContain('\u0085');
-    expect(pdf).not.toContain(longLabel);
+    }));
+    expect(pdf.text).toContain('Berichtsnummer: BER-2026-001');
+    expect(pdf.text).toContain('Snapshot-Version: 2');
+    expect(pdf.text).toContain('Freigegeben');
+    expect(pdf.text).toContain('Datenstand 28.11.2026, 10:00 Uhr');
+    expect(pdf.text).toContain('05.11.2026, 11:00 Uhr');
+    expect(pdf.text).toContain('Datenfeld-Vollständigkeit: 100 %');
+    expect(pdf.text).toContain('Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.');
+    expect(pdf.text).toContain('A'.repeat(400));
+    expect(pdf.text).toContain('Ümlaut-Ende');
+    expect(pdf.text).not.toContain('…');
   });
 
   it('liefert die Gesamtzahl auch für eine leere Seite',()=>{
@@ -126,11 +132,22 @@ describe('reporting services',()=>{
     expect(sheet).toContain('Sauber SB');
   });
 
-  it('begrenzt XLSX-Zellen auf die Excel-Höchstlänge und markiert den Verlust',()=>{
+  it('lagert XLSX-Langtexte verlustfrei in ein referenziertes Blatt aus',()=>{
     const longLabel='X'.repeat(33000);
     const container=xlsxWorkbook([['Bezeichnung'],[longLabel]]).toString('utf8');
-    expect(container).toContain(`${'X'.repeat(32766)}…`);
-    expect(container).not.toContain('X'.repeat(32768));
+    expect(container).toContain('Bericht!A2');
+    expect(container).toContain('[Volltext im Blatt „Langtexte“: Bericht!A2, 2 Teile]');
+    expect(container).toContain('<sheet name="Langtexte"');
+    expect(container).toContain('<autoFilter ref="A1:F3"');
+    expect(container).not.toContain('…');
+    const longSheet=[...container.matchAll(/<worksheet[\s\S]*?<\/worksheet>/g)]
+      .map(match=>match[0])
+      .find(sheet=>sheet.includes('<t xml:space="preserve">Referenz</t>'))??'';
+    const chunks=[...longSheet.matchAll(/<t xml:space="preserve">(.*?)<\/t>/gs)].map(match=>match[1]);
+    expect(chunks.every(chunk=>chunk.length<=32767)).toBe(true);
+    const parts=chunks.filter(chunk=>/^X+$/.test(chunk));
+    expect(parts).toHaveLength(2);
+    expect(parts.join('')).toBe(longLabel);
   });
 
   it('liefert definierte Dashboard-KPIs mit Vorperiode und Drilldowns',async()=>{
