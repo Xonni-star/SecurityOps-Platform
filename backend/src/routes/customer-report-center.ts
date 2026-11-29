@@ -19,7 +19,7 @@ import {
   CUSTOMER_REPORT_EXPORT_VERSION,CUSTOMER_REPORT_SNAPSHOT_VERSION,
   CUSTOMER_REPORT_KINDS,MAX_CUSTOMER_REPORT_ROWS,checkCustomerReportIntegrity,
   customerReportComparison,customerReportCsvLines,customerReportDataVersion,
-  customerReportDayRange,customerReportFilterResponse,customerReportFingerprint,
+  customerReportBerlinDateTime,customerReportDayRange,customerReportFilterResponse,customerReportFingerprint,
   customerReportKindLabel,customerReportMetricLabel,customerReportRows,
   customerReportSnapshotFingerprint,customerReportSummary,
   isCustomerReportKind,
@@ -93,25 +93,45 @@ function parseComparison(value:ReleaseRow['comparison']):CustomerReportCompariso
   if(typeof value==='string'){try{return JSON.parse(value) as CustomerReportComparison;}catch{return null;}}
   return null;
 }
+function boundedInt(value:unknown,fallback:number,min:number,max:number){
+  const parsed=Number(value);
+  return Number.isFinite(parsed)?Math.max(min,Math.min(max,Math.floor(parsed))):fallback;
+}
 /**
  * Externe Kundenidentität ausschließlich aus der Datenbank. Ein übergebener
  * customer_id-Parameter ist niemals ein Berechtigungsnachweis.
  */
-export async function portalIdentity(req:Request,expectedCustomerId?:string|null):Promise<PortalIdentity>{
-  if(isInternalStaff(req))return {internal:true,customerId:null,siteIds:[]};
-  // Ein Benutzer kann mehrere aktive Zuordnungen haben. Der gewünschte Kunde
-  // wird nur als Filter auf bereits erteilte Zugriffe verwendet, niemals als
-  // Berechtigungsnachweis. Ohne Filter gilt die zuletzt erteilte Zuordnung.
+export async function portalIdentities(req:Request,expectedCustomerId?:string|null):Promise<PortalIdentity[]>{
+  if(isInternalStaff(req))return [{internal:true,customerId:null,siteIds:[]}];
+  // Der Parameter filtert ausschließlich bereits erteilte aktive Zuordnungen.
+  // Alle Zuordnungen werden geladen, damit ein Portalbenutzer mit mehreren
+  // Kunden nicht auf eine einzelne Zuordnung reduziert wird.
+  const today=customerReportDayRange({}).toDay;
   const result=await query(
     `SELECT pa.customer_id,pa.allowed_site_ids FROM customer_portal_access pa
      JOIN customers c ON c.tenant_id=pa.tenant_id AND c.id=pa.customer_id
      WHERE pa.tenant_id=$1 AND pa.user_id=$2 AND pa.status='active' AND c.customer_status='active'
+       AND (c.started_on IS NULL OR c.started_on <= $4::date)
+       AND (c.ended_on IS NULL OR c.ended_on >= $4::date)
        AND ($3::uuid IS NULL OR pa.customer_id=$3)
-     ORDER BY pa.created_at DESC,pa.id DESC LIMIT 1`,
-    [req.user!.tenantId,req.user!.id,expectedCustomerId??null]);
-  const access=result.rows[0] as {customer_id:string;allowed_site_ids:string[]|string}|undefined;
-  if(!access)throw fail('Kein aktiver Kundenportalzugang vorhanden',403);
-  return {internal:false,customerId:access.customer_id,siteIds:parseSites(access.allowed_site_ids)};
+     ORDER BY pa.created_at DESC,pa.id DESC`,
+    [req.user!.tenantId,req.user!.id,expectedCustomerId??null,today]);
+  if(!result.rows.length)throw fail('Kein aktiver Kundenportalzugang vorhanden',403);
+  return result.rows.map(access=>({
+    internal:false,customerId:String(access.customer_id),
+    siteIds:parseSites(access.allowed_site_ids as string[]),
+  }));
+}
+/** Sicht auf genau einen Kunden; für Detailaufrufe und bestehende Routen. */
+export async function portalIdentity(req:Request,expectedCustomerId?:string|null):Promise<PortalIdentity>{
+  const identities=await portalIdentities(req,expectedCustomerId);
+  if(identities[0]?.internal)return identities[0];
+  if(expectedCustomerId){
+    const match=identities.find(identity=>identity.customerId===expectedCustomerId);
+    if(!match)throw fail('Kein Zugriff auf diesen Kunden',403);
+    return match;
+  }
+  return identities[0];
 }
 function requestedCustomer(req:Request):string|null{
   const value=req.query.customer_id;
@@ -167,17 +187,72 @@ function assertReleaseScope(req:Request,release:ReleaseRow,scope:PermissionScope
   }else if(scope==='own'&&release.created_by!==req.user!.id)
     throw fail('Kein Zugriff auf diesen Kundenbericht',403);
 }
-async function assertPortalLinks(req:Request,release:ReleaseRow){
-  const asOfDay=customerReportDayRange(parseFilters(release.filters)).toDay;
+/**
+ * Freigegebene Berichte bleiben nur zugänglich, wenn heute noch jedes
+ * enthaltene Objekt aktiv mit dem Kunden des Berichts verknüpft ist und der
+ * Portalbenutzer für genau dieses Objekt eine aktive Zuordnung besitzt.
+ * Eine teilweise Entkopplung führt nicht zu einer Teilausgabe, sondern zur
+ * sicheren Verweigerung des gesamten Berichts.
+ */
+async function assertPortalLinks(req:Request,release:ReleaseRow,identity?:PortalIdentity){
+  const today=customerReportDayRange({}).toDay;
+  // Auch interne Portalaufrufe dürfen keine freigegebenen Berichte eines in
+  //zwischen inaktiven Kunden oder einer beendeten Kundenbeziehung ausliefern.
   const links=(await query(
     `SELECT cs.site_id FROM customer_sites cs
+       JOIN customers c ON c.tenant_id=cs.tenant_id AND c.id=cs.customer_id
        WHERE cs.tenant_id=$1 AND cs.customer_id=$2 AND cs.relationship_status='active'
+         AND c.customer_status='active'
+         AND (c.started_on IS NULL OR c.started_on <= $3::date)
+         AND (c.ended_on IS NULL OR c.ended_on >= $3::date)
          AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
          AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,
-    [req.user!.tenantId,release.customer_id,asOfDay])).rows as {site_id:string}[];
-  const allowed=new Set(links.map(link=>link.site_id));
-  if(!parseSites(release.allowed_site_ids).some(site=>allowed.has(site)))
-    throw fail('Kein Zugriff auf diesen Kundenbericht',403);
+    [req.user!.tenantId,release.customer_id,today])).rows as {site_id:string}[];
+  const linked=new Set(links.map(link=>String(link.site_id)));
+  const sites=parseSites(release.allowed_site_ids);
+  if(!sites.length||!sites.every(site=>linked.has(site)))
+    throw fail('Mindestens ein Objekt ist nicht mehr mit diesem Kunden verknüpft',403);
+  if(identity&&!identity.internal){
+    if(release.customer_id!==identity.customerId)
+      throw fail('Kein Zugriff auf diesen Kundenbericht',403);
+    if(!sites.every(site=>identity.siteIds.includes(site)))
+      throw fail('Kein Zugriff auf diesen Kundenbericht',403);
+  }
+  const rows=parseRows(release.rows);
+  if(rows.some(row=>!row.site_id||!sites.includes(row.site_id)||!linked.has(row.site_id)))
+    throw fail('Mindestens ein Nachweis ist keinem autorisierten Objekt zugeordnet',403);
+}
+/** Massenhaft geprüfte aktuelle Kunden-/Objektverknüpfungen für die Portalliste. */
+async function activePortalLinks(req:Request,customerIds:string[]):Promise<Map<string,Set<string>>>{
+  const map=new Map<string,Set<string>>();
+  if(!customerIds.length)return map;
+  const today=customerReportDayRange({}).toDay;
+  const result=await query(
+    `SELECT cs.customer_id,cs.site_id FROM customer_sites cs
+       JOIN customers c ON c.tenant_id=cs.tenant_id AND c.id=cs.customer_id
+       WHERE cs.tenant_id=$1 AND cs.customer_id=ANY($2::uuid[])
+         AND cs.relationship_status='active' AND c.customer_status='active'
+         AND (c.started_on IS NULL OR c.started_on <= $3::date)
+         AND (c.ended_on IS NULL OR c.ended_on >= $3::date)
+         AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
+         AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,
+    [req.user!.tenantId,customerIds,today]);
+  for(const row of result.rows){
+    const customerId=String(row.customer_id);
+    if(!map.has(customerId))map.set(customerId,new Set());
+    map.get(customerId)!.add(String(row.site_id));
+  }
+  return map;
+}
+/** Liste und Detailansicht verwenden dieselbe vollständige Linkprüfung. */
+function hasValidPortalLinks(release:ReleaseRow,linked:Set<string>,identity?:PortalIdentity){
+  const sites=parseSites(release.allowed_site_ids);
+  if(!sites.length||!sites.every(site=>linked.has(site)))return false;
+  if(identity&&!identity.internal){
+    if(release.customer_id!==identity.customerId)return false;
+    if(!sites.every(site=>identity.siteIds.includes(site)))return false;
+  }
+  return parseRows(release.rows).every(row=>row.site_id&&sites.includes(row.site_id)&&linked.has(row.site_id));
 }
 async function releaseFor(req:Request,id:string,permission:string,portal=false,identity?:PortalIdentity){
   const scope=userScope(req,permission);
@@ -189,14 +264,16 @@ async function releaseFor(req:Request,id:string,permission:string,portal=false,i
   if(!release)throw fail('Kundenbericht nicht gefunden',404);
   if(portal){
     if(release.status!=='approved')throw fail('Freigegebener Kundenbericht nicht gefunden',404);
-    // Die Kundenidentität wird aus dem authentifizierten Benutzer und der
-    // Datenbankzuordnung ermittelt. Die Zuordnung wird anhand des bereits
-    // geladenen Berichts ausgewählt, nicht anhand eines Client-Parameters.
-    const resolved=identity??(isInternalStaff(req)
-      ?undefined
-      :await portalIdentity(req,release.customer_id));
+    // Die Kundenidentität wird aus dem authentifizierten Benutzer und allen
+    // aktiven Datenbankzuordnungen ermittelt. Die Zuordnung zum Bericht
+    // stammt aus dem bereits geladenen Datensatz, nie aus einem Client-Parameter.
+    const identities=identity
+      ?[identity]
+      :(isInternalStaff(req)?undefined:await portalIdentities(req,release.customer_id));
+    const resolved=identity??identities?.find(item=>item.customerId===release.customer_id)
+      ??identities?.[0];
     assertReleaseScope(req,release,scope,true,resolved);
-    await assertPortalLinks(req,release);
+    await assertPortalLinks(req,release,resolved);
   }else assertReleaseScope(req,release,scope,false,identity);
   return release;
 }
@@ -235,11 +312,15 @@ function publicRelease(release:ReleaseRow){
 /** Kundenportal: ausschließlich freigegebene, kundenfähige Felder. */
 function portalRelease(release:ReleaseRow){
   const base=publicRelease(release);
+  const summary=customerReportSummary(parseRows(release.rows));
   return {
     id:base.id,title:base.title,kind:base.kind,kind_label:base.kind_label,
     status:base.status,customer_id:base.customer_id,customer_name:base.customer_name,
     from:base.from,to:base.to,row_count:base.row_count,fingerprint:base.fingerprint,
     version:base.fingerprint_version,approved_at:base.approved_at,revoked_at:base.revoked_at,
+    snapshot_at:base.snapshot_at,data_version:base.data_version,
+    integrity_status:base.integrity_status,
+    completeness_percent:summary.completeness_percent,completeness_note:summary.completeness_note,
     documentation_profile:base.documentation_profile,
     read_only:true,export_allowed:false,
   };
@@ -267,6 +348,11 @@ async function writeHistory(client:Client,req:Request,release:ReleaseRow,fromSta
     [req.user!.tenantId,release.id,version,fromStatus,toStatus,req.user!.id,
       reason??null,note??null,release.fingerprint,release.snapshot_at??null]);
 }
+/** Verhindert stillschweigend unvollständige Snapshots an der 5.000er-Grenze. */
+function assertSnapshotWithinLimit(total:number){
+  if(total>MAX_CUSTOMER_REPORT_ROWS)
+    throw fail(`Der Bericht umfasst ${total} Datensätze und überschreitet die Snapshot-Grenze von ${MAX_CUSTOMER_REPORT_ROWS} Datensätzen. Bitte Zeitraum, Objekte oder Suche einschränken.`,409);
+}
 async function snapshot(req:Request,release:ReleaseRow){
   const filters=parseFilters(release.filters);
   const kind=release.kind as CustomerReportKind;
@@ -289,6 +375,11 @@ async function assertCurrentDataBasis(req:Request,release:ReleaseRow){
     throw fail('Die Datenbasis hat sich seit dem Entwurf geändert. Bitte einen neuen Entwurf erstellen.',409);
   return current;
 }
+/** Für Prüfungsfortschritt und Managementübersicht: keine stillschweigende Kürzung. */
+async function isCurrentDataBasis(req:Request,release:ReleaseRow){
+  const current=await snapshot(req,release);
+  return current.fingerprint===release.fingerprint&&current.total<=MAX_CUSTOMER_REPORT_ROWS;
+}
 function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
   const filters=parseFilters(release.filters);
   const rows=parseRows(release.rows);
@@ -307,7 +398,8 @@ function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
     ['SHA-256-Fingerprint',release.fingerprint],
     [],
     ['Referenz','Zeitpunkt (Europe/Berlin)','Objekt','Kategorie','Bezeichnung','Status','Kennzahl'],
-    ...rows.map(row=>[row.id,row.occurred_at,row.site_name,row.category,row.label,row.status,row.metric]),
+    ...rows.map(row=>[row.id,customerReportBerlinDateTime(row.occurred_at),row.site_name,
+      row.category,row.label,row.status,row.metric]),
   ]),type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ext:'xlsx'};
   if(format==='pdf')return {format,body:pdfCustomerReport({
     title:release.title,kind_label:customerReportKindLabel(release.kind),
@@ -315,6 +407,8 @@ function exportRows(release:ReleaseRow,format:'csv'|'pdf'|'xlsx'){
     from:filters.from??customerReportDayRange(filters).fromDay,
     to:filters.to??customerReportDayRange(filters).toDay,
     rows,summary,comparison,fingerprint:release.fingerprint,
+    report_number:release.id,release_status:release.status,
+    report_version:Number(release.fingerprint_version??1),
     snapshot_at:release.snapshot_at??null,
     export_version:Number(release.export_version??CUSTOMER_REPORT_EXPORT_VERSION),
     documentation_profile:release.documentation_profile??null,
@@ -363,6 +457,113 @@ async function transition(req:Request,id:string,permission:string,options:{
   });
 }
 
+const REPORT_SCOPE_SQL=`r.tenant_id=$1 AND ($2::uuid[] IS NULL OR COALESCE(r.allowed_site_ids,'{}'::uuid[]) && $2::uuid[])
+  AND ($3::uuid IS NULL OR r.created_by=$3)`;
+function reportScope(req:Request){
+  const scope=userScope(req,'customer_reports:read');
+  return [req.user!.tenantId,scope==='site'?(req.user!.siteIds??[]):null,
+    scope==='own'?req.user!.id:null] as [string,string[]|null,string|null];
+}
+/** Eingeschränkte Rollen sehen nur selbst ausgelöste Prüfläufe. */
+function integrityRunScope(req:Request):[string,string|null]{
+  const scope=userScope(req,'customer_reports:read');
+  return [req.user!.tenantId,scope==='tenant'||scope==='system'?null:req.user!.id];
+}
+async function processIntegrityRun(req:Request,runId:string){
+  const pending=(await query(
+    `SELECT c.id AS check_id,r.* FROM customer_report_integrity_checks c
+      JOIN customer_report_releases r ON r.tenant_id=c.tenant_id AND r.id=c.release_id
+      WHERE c.tenant_id=$1 AND c.run_id=$2 AND c.status IN ('pending','running')
+      ORDER BY c.created_at,c.id`,[req.user!.tenantId,runId])).rows as (ReleaseRow&{check_id:string})[];
+  let checked=0;let failed=0;let outdated=0;
+  for(const item of pending){
+    await query(
+      `UPDATE customer_report_integrity_checks SET status='running',started_at=now(),updated_at=now()
+       WHERE tenant_id=$1 AND id=$2`,[req.user!.tenantId,item.check_id]);
+    let valid=true;let reason:string|null=null;let current=true;
+    try{
+      const integrity=checkCustomerReportIntegrity(item);
+      valid=integrity.valid;reason=integrity.reason??null;
+      current=await isCurrentDataBasis(req,item);
+    }catch(cause){valid=false;reason=(cause as Error).message;current=false;}
+    if(!current&&!reason)reason='Veraltete oder nicht mehr reproduzierbare Datenbasis';
+    await query(
+      `UPDATE customer_report_integrity_checks SET status=$3::text,valid=$4::boolean,reason=$5::text,
+        data_basis_current=$6::boolean,row_count=$7::integer,checked_at=now(),updated_at=now()
+       WHERE tenant_id=$1 AND id=$2`,
+      [req.user!.tenantId,item.check_id,valid?'done':'failed',valid,reason,current,Number(item.row_count??0)]);
+    checked++;if(!valid||!current)failed++;if(!current)outdated++;
+    await query(
+      `UPDATE customer_report_integrity_runs SET checked=$3,unchecked=GREATEST(total-$3,0),
+        failed=$4,outdated=$5 WHERE tenant_id=$1 AND id=$2`,
+      [req.user!.tenantId,runId,checked,failed,outdated]);
+    if(!valid||!current)await recordAudit(req.user!.tenantId,req.user!.id,
+      'customer_report.integrity_failed','customer_report',item.id,
+      {reason,valid,data_basis_current:current,run_id:runId});
+  }
+  await query(
+    `UPDATE customer_report_integrity_runs SET status='completed',finished_at=now(),
+       last_success_at=CASE WHEN $3=0 THEN now() ELSE last_success_at END
+     WHERE tenant_id=$1 AND id=$2`,[req.user!.tenantId,runId,failed]);
+  await recordAudit(req.user!.tenantId,req.user!.id,'customer_report.integrity_completed',
+    'customer_report',runId,{checked,failed,outdated});
+  return {status:'completed',checked,failed,outdated};
+}
+async function startIntegrityRun(req:Request,wait:boolean){
+  const scope=userScope(req,'customer_reports:read');
+  const values=[req.user!.tenantId,scope==='site'?(req.user!.siteIds??[]):null,
+    scope==='own'?req.user!.id:null] as [string,string[]|null,string|null];
+  const ownerId=scope==='tenant'||scope==='system'?null:req.user!.id;
+  const totalResult=await query(
+    `SELECT count(*)::int AS total FROM customer_report_releases r WHERE ${REPORT_SCOPE_SQL}`,values);
+  const total=Number(totalResult.rows[0]?.total??0);
+  // Ein abgebrochener Prozess darf keine dauerhafte Blockade erzeugen.
+  const stale=(await query(
+    `UPDATE customer_report_integrity_runs SET status='failed',finished_at=now()
+      WHERE tenant_id=$1 AND status='running' AND ($2::uuid IS NULL OR created_by=$2)
+        AND started_at < now() - interval '10 minutes'
+      RETURNING id`,[req.user!.tenantId,ownerId])).rows;
+  for(const item of stale)await recordAudit(req.user!.tenantId,req.user!.id,
+    'customer_report.integrity_stale','customer_report',String(item.id),{reason:'Prüflauf abgebrochen'});
+  const run=(await withTransaction(async client=>{
+    // Die Sperre und die Sichtbarkeit des laufenden Laufs liegen in einer
+    // Transaktion, damit parallele Anfragen keinen zweiten Lauf erzeugen.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':customer-report-integrity:' || COALESCE($2::text,'all'),0))`,
+      [req.user!.tenantId,ownerId]);
+    const running=(await client.query(
+      `SELECT id FROM customer_report_integrity_runs
+        WHERE tenant_id=$1 AND status='running' AND ($2::uuid IS NULL OR created_by=$2)`,
+      [req.user!.tenantId,ownerId])).rows[0];
+    if(running)throw fail('Eine Integritätsprüfung läuft bereits',409);
+    const inserted=(await client.query(
+      `INSERT INTO customer_report_integrity_runs(tenant_id,created_by,status,total,unchecked)
+       VALUES($1,$2,'running',$3,$3) RETURNING id,status,total,unchecked,started_at`,
+      [req.user!.tenantId,ownerId,total])).rows[0] as Row;
+    await client.query(
+      `INSERT INTO customer_report_integrity_checks(tenant_id,run_id,release_id,status)
+       SELECT $1,$4,r.id,'pending' FROM customer_report_releases r WHERE ${REPORT_SCOPE_SQL}`,
+      [...values,String(inserted.id)]);
+    await recordAudit(req.user!.tenantId,req.user!.id,'customer_report.integrity_started',
+      'customer_report',String(inserted.id),{total},client);
+    return inserted;
+  })) as Row;
+  if(wait){
+    const processed=await processIntegrityRun(req,String(run.id));
+    return {...run,...processed,unchecked:Math.max(0,Number(run.total??0)-Number(processed.checked??0))};
+  }
+  setImmediate(()=>{
+    void processIntegrityRun(req,String(run.id)).catch(async cause=>{
+      await query(
+        `UPDATE customer_report_integrity_runs SET status='failed',finished_at=now()
+         WHERE tenant_id=$1 AND id=$2`,[req.user!.tenantId,String(run.id)]);
+      await recordAudit(req.user!.tenantId,req.user!.id,'customer_report.integrity_failed',
+        'customer_report',String(run.id),{reason:(cause as Error).message});
+    });
+  });
+  return run;
+}
+
 export const customerReportCenterRouter=Router();
 customerReportCenterRouter.use((req,res,next)=>/^\/(customer-reports|customer-portal)/.test(req.path)
   ?requireAuth(req,res,()=>['POST','PATCH','PUT','DELETE'].includes(req.method)?requireCsrf(req,res,next):next())
@@ -402,6 +603,7 @@ customerReportCenterRouter.post('/customer-reports/releases',
     const filters={...body.filters,customer_id:body.customer_id};
     const result=await customerReportRows(req.user!.tenantId,kind,
       {...filters,sort:'occurred_at',order:'desc',page:1,page_size:MAX_CUSTOMER_REPORT_ROWS},siteIds);
+    assertSnapshotWithinLimit(result.total);
     const snapshotAt=new Date().toISOString();
     const dataVersion=customerReportDataVersion(result.rows);
     const comparison=await customerReportComparison(req.user!.tenantId,kind,filters,result.total,siteIds);
@@ -541,7 +743,7 @@ customerReportCenterRouter.get('/customer-reports/releases/:id/export',
       return {release:found,exportVersion:version};
     });
     const {body,type,ext}=exportRows(release,format);
-    const stamp=new Date().toISOString().slice(0,10);
+    const stamp=customerReportDayRange({}).toDay;
     res.type(type)
       .set('content-disposition',`attachment; filename="kundenbericht-${stamp}.${ext}"`)
       .set('x-report-row-count',String(parseRows(release.rows).length))
@@ -551,29 +753,55 @@ customerReportCenterRouter.get('/customer-reports/releases/:id/export',
   }catch(error){next(error);}
 });
 
+/** Kundenauswahl für Portalbenutzer mit mehreren aktiven Zuordnungen. */
+customerReportCenterRouter.get('/customer-portal/customers',
+  requirePermission('customer_portal:read',{allowedScopes:scopes}),async(req,res,next)=>{
+  try{
+    const identities=await portalIdentities(req);
+    if(identities.some(identity=>identity.internal)){
+      res.json({customers:[],internal:true});return;
+    }
+    const ids=identities.map(identity=>identity.customerId!);
+    const result=await query(
+      `SELECT id,name FROM customers WHERE tenant_id=$1 AND id=ANY($2::uuid[]) ORDER BY name`,
+      [req.user!.tenantId,ids]);
+    res.json({internal:false,customers:result.rows.map(row=>({
+      id:String(row.id),name:String(row.name??row.id),
+      site_ids:identities.find(identity=>identity.customerId===row.id)?.siteIds??[],
+    }))});
+  }catch(error){next(error);}
+});
+
 customerReportCenterRouter.get('/customer-portal/releases',
   requirePermission('customer_portal:read',{allowedScopes:scopes}),async(req,res,next)=>{
   try{
     const scope=userScope(req,'customer_portal:read');
     const requested=requestedCustomer(req);
-    const identity=await portalIdentity(req,requested);
-    if(!identity.internal){
-      if(requested&&requested!==identity.customerId)throw fail('Kein Zugriff auf diesen Kunden',403);
-    }
-    const customerId=identity.internal?requested:identity.customerId;
+    const identities=await portalIdentities(req,requested);
+    const internal=identities.some(identity=>identity.internal);
+    if(!internal&&requested&&!identities.some(identity=>identity.customerId===requested))
+      throw fail('Kein Zugriff auf diesen Kunden',403);
+    const customerIds=internal
+      ?(requested?[requested]:null)
+      :identities.map(identity=>identity.customerId!);
     const result=await query(
       `SELECT r.*,c.name AS customer_name FROM customer_report_releases r
        JOIN customers c ON c.tenant_id=r.tenant_id AND c.id=r.customer_id
-       WHERE r.tenant_id=$1 AND r.status='approved' AND ($2::uuid IS NULL OR r.customer_id=$2)
-       ORDER BY r.approved_at DESC LIMIT 500`,[req.user!.tenantId,customerId]);
-    const rows=(result.rows as ReleaseRow[]).filter(release=>{
-      const sites=parseSites(release.allowed_site_ids);
-      if(identity.internal){
-        return scope!=='site'||sites.some(site=>(req.user!.siteIds??[]).includes(site));
-      }
-      return sites.length>0&&sites.every(site=>identity.siteIds.includes(site));
+       WHERE r.tenant_id=$1 AND r.status='approved' AND ($2::uuid[] IS NULL OR r.customer_id=ANY($2))
+       ORDER BY r.approved_at DESC`,[req.user!.tenantId,customerIds]);
+    const releases=result.rows as ReleaseRow[];
+    // Auch interne Portalaufrufe und die Liste verwenden dieselbe vollständige
+    // Prüfung wie die Detailansicht; sonst zeigt die Liste Berichte, deren
+    // Detailaufruf anschließend mit 403 abgelehnt wird.
+    const links=await activePortalLinks(req,Array.from(new Set(releases.map(release=>String(release.customer_id)))));
+    const rows=releases.filter(release=>{
+      const identity=internal?undefined:identities.find(item=>item.customerId===release.customer_id);
+      if(!hasValidPortalLinks(release,links.get(release.customer_id)??new Set<string>(),identity))return false;
+      return internal||scope!=='site'
+        ||parseSites(release.allowed_site_ids).some(site=>(req.user!.siteIds??[]).includes(site));
     });
     res.json({releases:rows.map(portalRelease),read_only:true,export_allowed:false,
+      customers:internal?[]:identities.map(identity=>identity.customerId),
       note:'Schreibgeschützte Ansicht freigegebener eigener Daten. Exporte sind hier nicht verfügbar.'});
   }catch(error){next(error);}
 });
@@ -589,39 +817,125 @@ customerReportCenterRouter.get('/customer-portal/releases/:id',
   }catch(error){next(error);}
 });
 
-/** Management-Übersicht aus den vorhandenen Freigaben, ohne eigenen Store. */
+/** Management-Übersicht: vollständige SQL-Aggregation statt 500er-Ausschnitt. */
 customerReportCenterRouter.get('/customer-reports/management/overview',
   requirePermission('customer_reports:read',{allowedScopes:scopes}),async(req,res,next)=>{
   try{
-    const scope=userScope(req,'customer_reports:read');
-    const result=await query(
+    const values=reportScope(req);
+    const countsResult=await query(
+      `SELECT count(*)::int AS total,
+        count(*) FILTER (WHERE r.status='draft')::int AS draft,
+        count(*) FILTER (WHERE r.status='in_review')::int AS in_review,
+        count(*) FILTER (WHERE r.status='approved')::int AS approved,
+        count(*) FILTER (WHERE r.status='rejected')::int AS rejected,
+        count(*) FILTER (WHERE r.status='revoked')::int AS revoked,
+        count(*) FILTER (WHERE r.status IN ('draft','in_review','rejected'))::int AS open_cases,
+        count(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM jsonb_array_elements(r.rows) AS evidence
+          WHERE evidence->>'status' IN ('Verspätet','Ausgelassen','Reihenfolge abweichend','Offen','Eskaliert')
+        ))::int AS notable,
+        COALESCE(sum(jsonb_array_length(r.rows)),0)::int AS row_total,
+        count(DISTINCT r.customer_id)::int AS customer_count
+       FROM customer_report_releases r WHERE ${REPORT_SCOPE_SQL}`,values);
+    const counts=(countsResult.rows[0]??{}) as Record<string,number>;
+    const statusResult=await query(
+      `SELECT r.status AS key,count(*)::int AS value FROM customer_report_releases r
+       WHERE ${REPORT_SCOPE_SQL} GROUP BY r.status ORDER BY r.status`,values);
+    const kindResult=await query(
+      `SELECT r.kind AS key,count(*)::int AS value FROM customer_report_releases r
+       WHERE ${REPORT_SCOPE_SQL} GROUP BY r.kind ORDER BY r.kind`,values);
+    const tally=(rows:Row[])=>rows.reduce<Record<string,number>>((result,row)=>{
+      result[String(row.key)]=Number(row.value??0);return result;
+    },{});
+    const by_status=tally(statusResult.rows);
+    const by_kind=tally(kindResult.rows);
+    const [tenantId,ownerId]=integrityRunScope(req);
+    const runResult=await query(
+      `SELECT * FROM customer_report_integrity_runs
+       WHERE tenant_id=$1 AND ($2::uuid IS NULL OR created_by=$2)
+       ORDER BY started_at DESC,id DESC LIMIT 1`,[tenantId,ownerId]);
+    const run=runResult.rows[0] as Row|undefined;
+    const integrityStatus=run?String(run.status):'not_started';
+    const checked=Number(run?.checked??0);
+    const total=Number(counts.total??0);
+    const recentResult=await query(
       `SELECT r.*,c.name AS customer_name FROM customer_report_releases r
        JOIN customers c ON c.tenant_id=r.tenant_id AND c.id=r.customer_id
-       WHERE r.tenant_id=$1 ORDER BY r.updated_at DESC LIMIT 500`,[req.user!.tenantId]);
-    const releases=(result.rows as ReleaseRow[]).filter(release=>scope!=='site'||
-      parseSites(release.allowed_site_ids).some(site=>(req.user!.siteIds??[]).includes(site)));
-    const by_status=releases.reduce<Record<string,number>>((result,release)=>{
-      result[release.status]=(result[release.status]??0)+1;return result;
-    },{});
-    const by_kind=releases.reduce<Record<string,number>>((result,release)=>{
-      result[release.kind]=(result[release.kind]??0)+1;return result;
-    },{});
-    const checked=await Promise.all(releases.slice(0,100).map(async release=>{
+       WHERE ${REPORT_SCOPE_SQL} ORDER BY r.updated_at DESC LIMIT 12`,values);
+    const recent=await Promise.all((recentResult.rows as ReleaseRow[]).map(async release=>{
       const integrity=checkCustomerReportIntegrity(release).valid;
       let current=true;
-      try{current=(await snapshot(req,release)).fingerprint===release.fingerprint;}
+      try{current=await isCurrentDataBasis(req,release);}
       catch{current=false;}
       return {...publicRelease(release),integrity_valid:integrity,data_basis_current:current};
     }));
     res.json({
-      total:releases.length,by_status,by_kind,
-      row_total:releases.reduce((total,release)=>total+Number(release.row_count??0),0),
-      customer_count:new Set(releases.map(release=>release.customer_id)).size,
-      pending_review:by_status.in_review??0,
-      integrity_issues:checked.filter(release=>!release.integrity_valid).length,
-      outdated_snapshots:checked.filter(release=>!release.data_basis_current).length,
-      recent:checked.slice(0,12),
+      total,by_status,by_kind,
+      draft:Number(counts.draft??0),in_review:Number(counts.in_review??0),
+      approved:Number(counts.approved??0),rejected:Number(counts.rejected??0),
+      revoked:Number(counts.revoked??0),open_cases:Number(counts.open_cases??0),
+      notable_snapshots:Number(counts.notable??0),
+      row_total:Number(counts.row_total??0),customer_count:Number(counts.customer_count??0),
+      pending_review:by_status.in_review??Number(counts.in_review??0),
+      completeness_label:'Vollständigkeit = Anteil Snapshot-Zeilen mit Referenz, Zeitpunkt, Objekt-ID und -bezeichnung, Kategorie, Bezeichnung und Status (eine Dezimalstelle).',
+      metric_definitions:{
+        offen:'Berichte im Status Entwurf, In Prüfung oder Zurückgegeben.',
+        auffällig:'Berichte mit mindestens einem Nachweis mit auffälligem Status; ein Nachweis kann gleichzeitig abgeschlossen sein.',
+        abgeschlossen:'Nachweise mit abgeschlossenen Statuswerten; unabhängig vom Freigabestatus des Berichts.',
+        veraltet:'Gespeicherter SHA-256 ist gültig, die heutige Datenbasis weicht jedoch vom Snapshot ab.',
+        integritätsfehler:'Gespeicherter SHA-256 passt nicht zum Snapshot, Zeilen sind unvollständig oder die Prüfung ist fehlgeschlagen.',
+      },
+      integrity:{
+        status:integrityStatus,checked,unchecked:Math.max(0,total-checked),
+        failed:Number(run?.failed??0),outdated:Number(run?.outdated??0),
+        complete:integrityStatus==='completed'&&checked>=total,
+        started_at:run?.started_at??null,checked_at:run?.finished_at??null,
+        last_success_at:run?.last_success_at??null,run_id:run?.id??null,
+      },
+      integrity_issues:run?Number(run.failed??0):null,
+      outdated_snapshots:run?Number(run.outdated??0):null,
+      recent,
       timezone:'Europe/Berlin',
+    });
+  }catch(error){next(error);}
+});
+
+/** Prüfwarteschlange mit serverseitiger Pagination. */
+customerReportCenterRouter.post('/customer-reports/management/integrity/check',
+  requirePermission('customer_reports:read',{allowedScopes:scopes}),async(req,res,next)=>{
+  try{
+    const wait=req.query.wait!=='false';
+    const run=await startIntegrityRun(req,wait);
+    res.status(wait?200:202).json({run});
+  }catch(error){next(error);}
+});
+
+customerReportCenterRouter.get('/customer-reports/management/integrity',
+  requirePermission('customer_reports:read',{allowedScopes:scopes}),async(req,res,next)=>{
+  try{
+    const values=reportScope(req);
+    const page=boundedInt(req.query.page,1,1,1000);
+    const pageSize=boundedInt(req.query.page_size,25,1,100);
+    const [tenantId,ownerId]=integrityRunScope(req);
+    const runResult=await query(
+      `SELECT * FROM customer_report_integrity_runs
+       WHERE tenant_id=$1 AND ($2::uuid IS NULL OR created_by=$2)
+       ORDER BY started_at DESC,id DESC LIMIT 1`,[tenantId,ownerId]);
+    const run=runResult.rows[0] as Row|undefined;
+    const items=run?await query(
+      `SELECT c.id,c.release_id,c.status,c.valid,c.reason,c.data_basis_current,c.row_count,
+        c.started_at,c.checked_at,r.title,cu.name AS customer_name
+       FROM customer_report_integrity_checks c
+       JOIN customer_report_releases r ON r.tenant_id=c.tenant_id AND r.id=c.release_id
+       LEFT JOIN customers cu ON cu.tenant_id=r.tenant_id AND cu.id=r.customer_id
+       WHERE c.tenant_id=$1 AND c.run_id=$2 AND ($3::uuid[] IS NULL OR COALESCE(r.allowed_site_ids,'{}'::uuid[]) && $3::uuid[])
+       ORDER BY c.created_at,c.id LIMIT $4 OFFSET $5`,
+      [req.user!.tenantId,String(run.id),values[1],pageSize,(page-1)*pageSize]):{rows:[]};
+    res.json({
+      run:run?{id:run.id,status:run.status,total:Number(run.total??0),checked:Number(run.checked??0),
+        unchecked:Number(run.unchecked??0),failed:Number(run.failed??0),outdated:Number(run.outdated??0),
+        started_at:run.started_at,finished_at:run.finished_at,last_success_at:run.last_success_at}:null,
+      page,page_size:pageSize,total:Number(run?.total??0),items:items.rows,
     });
   }catch(error){next(error);}
 });
@@ -640,8 +954,10 @@ async function validatePortalAccess(req:Request,body:z.infer<typeof portalAccess
     [tenant,body.user_id])).rows[0];
   if(!user)throw fail('Portalbenutzer nicht gefunden',404);
   const customer=(await query(
-    `SELECT id FROM customers WHERE tenant_id=$1 AND id=$2 AND customer_status='active'`,
-    [tenant,body.customer_id])).rows[0];
+    `SELECT id FROM customers WHERE tenant_id=$1 AND id=$2 AND customer_status='active'
+       AND (started_on IS NULL OR started_on <= $3::date)
+       AND (ended_on IS NULL OR ended_on >= $3::date)`,
+    [tenant,body.customer_id,asOfDay])).rows[0];
   if(!customer)throw fail('Aktiver Kunde nicht gefunden',404);
   const links=(await query(
     `SELECT cs.site_id FROM customer_sites cs
@@ -655,7 +971,7 @@ async function validatePortalAccess(req:Request,body:z.infer<typeof portalAccess
 }
 
 customerReportCenterRouter.get('/customer-portal/access',
-  requirePermission('customer_reports:read',{allowedScopes:['tenant','system']}),async(req,res,next)=>{
+  requirePermission('account_security:manage',{allowedScopes:['tenant','system']}),async(req,res,next)=>{
   try{
     const result=await query(
       `SELECT pa.id,pa.user_id,pa.customer_id,pa.status,pa.allowed_site_ids,pa.created_at,pa.updated_at,
@@ -674,6 +990,10 @@ customerReportCenterRouter.put('/customer-portal/access',
     await validatePortalAccess(req,body);
     const status=body.status??'active';
     const result=await withTransaction(async client=>{
+      const previous=(await client.query(
+        `SELECT status,allowed_site_ids FROM customer_portal_access
+         WHERE tenant_id=$1 AND user_id=$2 AND customer_id=$3`,
+       [req.user!.tenantId,body.user_id,body.customer_id])).rows[0] as Row|undefined;
       const stored=(await client.query(
         `INSERT INTO customer_portal_access(tenant_id,user_id,customer_id,status,allowed_site_ids)
          VALUES($1,$2,$3,$4,$5::uuid[])
@@ -681,8 +1001,11 @@ customerReportCenterRouter.put('/customer-portal/access',
          DO UPDATE SET status=EXCLUDED.status,allowed_site_ids=EXCLUDED.allowed_site_ids,updated_at=now()
          RETURNING id,user_id,customer_id,status,allowed_site_ids,updated_at`,
        [req.user!.tenantId,body.user_id,body.customer_id,status,body.site_ids])).rows[0];
-      await recordAudit(req.user!.tenantId,req.user!.id,'customer_portal.access_granted','customer_portal',
-        String(stored.id),{user_id:body.user_id,customer_id:body.customer_id,status,site_ids:body.site_ids},client);
+      await recordAudit(req.user!.tenantId,req.user!.id,
+        previous?'customer_portal.access_updated':'customer_portal.access_granted','customer_portal',
+        String(stored.id),{user_id:body.user_id,customer_id:body.customer_id,status,site_ids:body.site_ids,
+          previous_status:previous?.status??null,
+          previous_site_ids:previous?parseSites(previous.allowed_site_ids as string[]):[]},client);
       return stored;
     });
     res.json({...result,allowed_site_ids:parseSites(result.allowed_site_ids as string[])});
@@ -701,15 +1024,12 @@ customerReportCenterRouter.patch('/customer-portal/access/:userId/:customerId',
       site_ids:z.array(uuid).max(100).min(1).optional(),
     }).strict().parse(req.body??{});
     if(!body.status&&!body.site_ids)throw fail('Keine Änderung angegeben',400);
-    let siteIds=body.site_ids;
-    if(!siteIds){
-      const existing=(await query(
-        `SELECT allowed_site_ids FROM customer_portal_access
-         WHERE tenant_id=$1 AND user_id=$2 AND customer_id=$3`,
-       [req.user!.tenantId,userId,customerId])).rows[0];
-      if(!existing)throw fail('Portalzuordnung nicht gefunden',404);
-      siteIds=parseSites(existing.allowed_site_ids as string[]);
-    }
+    const existing=(await query(
+      `SELECT status,allowed_site_ids FROM customer_portal_access
+       WHERE tenant_id=$1 AND user_id=$2 AND customer_id=$3`,
+     [req.user!.tenantId,userId,customerId])).rows[0] as Row|undefined;
+    if(!existing)throw fail('Portalzuordnung nicht gefunden',404);
+    const siteIds=body.site_ids??parseSites(existing.allowed_site_ids as string[]);
     await validatePortalAccess(req,{user_id:userId,customer_id:customerId,
       site_ids:siteIds,status:body.status});
     const result=await withTransaction(async client=>{
@@ -721,9 +1041,12 @@ customerReportCenterRouter.patch('/customer-portal/access/:userId/:customerId',
        [req.user!.tenantId,userId,customerId,body.status??null,
          body.site_ids??null])).rows[0] as Row|undefined;
       if(!stored)throw fail('Portalzuordnung nicht gefunden',404);
-      await recordAudit(req.user!.tenantId,req.user!.id,'customer_portal.access_updated','customer_portal',
-        String(stored.id),{user_id:userId,customer_id:customerId,
-          status:stored.status,site_ids:parseSites(stored.allowed_site_ids as string[])},client);
+      await recordAudit(req.user!.tenantId,req.user!.id,
+        stored.status==='disabled'?'customer_portal.access_disabled':'customer_portal.access_updated',
+        'customer_portal',String(stored.id),{user_id:userId,customer_id:customerId,
+          status:stored.status,site_ids:parseSites(stored.allowed_site_ids as string[]),
+          previous_status:existing.status,
+          previous_site_ids:parseSites(existing.allowed_site_ids as string[])},client);
       return stored;
     });
     res.json({...result,allowed_site_ids:parseSites(result.allowed_site_ids as string[])});

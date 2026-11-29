@@ -10,9 +10,10 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({
 }));
 
 const {
-  customerReportCsvLines,customerReportDayRange,customerReportFilterResponse,
-  customerReportFingerprint,customerReportSnapshotFingerprint,customerReportTextLines,
-  checkCustomerReportIntegrity,isCustomerReportKind,
+  MAX_CUSTOMER_REPORT_ROWS,customerReportBerlinDateTime,customerReportCsvLines,
+  customerReportDayRange,customerReportFilterResponse,
+  customerReportFingerprint,customerReportSnapshotFingerprint,customerReportSummary,
+  customerReportTextLines,checkCustomerReportIntegrity,isCustomerReportKind,
 }=await import('../src/services/customer-report-domain.js');
 
 const row={
@@ -82,5 +83,35 @@ describe('customer-report-domain',()=>{
     const text=customerReportTextLines('Nachweisbericht','incidents',{from:'2026-11-01',to:'2026-11-28'},[row]);
     expect(text.join('\n')).toContain('keine Zertifizierungs- oder Rechtsaussage');
     expect(text.join('\n')).not.toContain('description');
+  });
+
+  it('formatiert Tabellenzeitpunkte in Europe/Berlin',()=>{
+    expect(customerReportBerlinDateTime('2026-11-05T23:30:00.000Z')).toBe('06.11.2026, 00:30');
+  });
+
+  it('zählt nur vollständig zugeordnete Nachweise zur Vollständigkeit',()=>{
+    expect(customerReportSummary([row]).completeness_percent).toBe(100);
+    expect(customerReportSummary([{...row,site_id:null}]).completeness_percent).toBe(0);
+    expect(customerReportSummary([row,{...row,id:'row-2',site_id:null}])).toEqual(expect.objectContaining({
+      total:2,completeness_percent:50,
+    }));
+  });
+
+  it('erkennt doppelte Datensatz-IDs als Integritätsverletzung',()=>{
+    const rows=[row,{...row,id:'row-1',status:'Offen'}];
+    const fingerprint=customerReportFingerprint('incidents',{},rows);
+    expect(checkCustomerReportIntegrity({kind:'incidents',filters:{},rows,row_count:2,fingerprint}))
+      .toEqual(expect.objectContaining({valid:false,reason:expect.stringContaining('doppelte Datensatz-IDs')}));
+  });
+
+  it('verwirft Snapshots oberhalb der Grenze von 5.000 Datensätzen ohne Kürzung',()=>{
+    const rows=Array.from({length:MAX_CUSTOMER_REPORT_ROWS+1},(_,index)=>({...row,id:`row-${index}`}));
+    const fingerprint=customerReportSnapshotFingerprint('incidents',{},rows);
+    const integrity=checkCustomerReportIntegrity({kind:'incidents',filters:{},rows,
+      row_count:rows.length,fingerprint,fingerprint_version:2});
+    expect(integrity).toEqual(expect.objectContaining({
+      valid:false,row_count:MAX_CUSTOMER_REPORT_ROWS+1,
+      reason:expect.stringContaining('5.000'),
+    }));
   });
 });

@@ -154,7 +154,11 @@ function worksheet(rows:(string|number|null)[][]){
       if(typeof value==='number'&&Number.isFinite(value)){
         return `<c r="${reference}"${style}><v>${value}</v></c>`;
       }
-      return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
+      // Excel erlaubt maximal 32.767 Zeichen pro Zelle; längere Freitexte
+      // werden sichtbar gekürzt statt die Arbeitsmappe unlesbar zu machen.
+      const raw=String(value??'');
+      const text=raw.length>32767?`${raw.slice(0,32766)}…`:raw;
+      return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(text)}</t></is></c>`;
     }).join('');
     return `<row r="${rowIndex+1}">${cellsXml}</row>`;
   }).join('');

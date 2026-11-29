@@ -44,10 +44,14 @@ describe('object management OpenAPI coverage', () => {
     ['/customer-reports/kinds', 'get', false],
     ['/customer-reports/preview/{kind}', 'get', false],
     ['/customer-reports/management/overview', 'get', false],
+    ['/customer-reports/management/integrity', 'get', false],
+    ['/customer-reports/management/integrity/check', 'post', true],
     ['/customer-reports/releases', 'post', true],
     ['/customer-reports/releases/{id}/history', 'get', false],
     ['/customer-reports/releases/{id}/export', 'get', false],
+    ['/customer-portal/customers', 'get', false],
     ['/customer-portal/releases', 'get', false],
+    ['/customer-portal/access', 'get', false],
     ['/customer-portal/access', 'put', true],
     ['/customer-portal/access/{userId}/{customerId}', 'patch', true],
   ];
@@ -337,7 +341,10 @@ describe('customer report enterprise OpenAPI coverage', () => {
     expect(paths['/customer-portal/releases'].get.description).toContain('customer_id');
     expect(paths['/customer-reports/releases/{id}/history'].get.summary).toContain('Statushistorie');
     expect(paths['/customer-reports/releases/{id}/export'].get.description).toContain('X-Report-Export-Version');
+    expect(paths['/customer-portal/access'].get.description).toContain('account_security:manage');
     expect(paths['/customer-portal/access'].put.description).toContain('account_security:manage');
+    expect(paths['/customer-portal/customers'].get.description).toContain('aktiven Datenbankzuordnungen');
+    expect(paths['/customer-reports/management/integrity/check'].post.description).toContain('wait=false');
     expect(paths['/customer-reports/management/overview'].get.description).toContain('ohne eigenen Reporting-Store');
   });
 });

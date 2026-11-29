@@ -873,18 +873,46 @@ export function reportHeaders(_rows:ReportingRow[]):string[]{
   return ['Zeitpunkt','Bezeichnung','Status','Objekt','Kunde','Mitarbeiter','Kennzahl','Einheit','Details'];
 }
 
+const INVISIBLE_CSV_CHARS=new Set(['\uFEFF','\u200B','\u200C','\u200D','\u2060']);
+
+function isCsvControlChar(char:string){
+  const code=char.codePointAt(0)??0;
+  return code<=0x1f||code===0x7f||code===0x2028||code===0x2029;
+}
+
+function isCsvPaddingChar(char:string){
+  return /\s/.test(char)||INVISIBLE_CSV_CHARS.has(char);
+}
+
+function hasCsvFormulaPrefix(text:string){
+  let index=0;
+  while(index<text.length&&isCsvPaddingChar(text[index]))index++;
+  return '=@+-'.includes(text[index]??'\0');
+}
+
 /** Eine CSV-Zelle sicher quoten. Wird auch für Titel- und Filterzeilen von
  *  DMS-Exporten benutzt, damit dort keine Formel oder neue Zeile eingeschleust
  *  werden kann. */
 export function csvCell(value:unknown):string{
   const original=String(value??'');
-  const formula=/^[\s\uFEFF\u200B]*[=+\-@]/.test(original);
-  let text=original
-    .replaceAll('\r\n',' ').replaceAll('\r',' ').replaceAll('\n',' ').replaceAll('\t',' ')
-    .replaceAll('\u2028',' ').replaceAll('\u2029',' ')
-    .replace(/^[\s\uFEFF\u200B]+/,' ');
-  text=text.replaceAll('"','""');
-  return `"${formula?`'${text}`:text}"`;
+  // Steuerzeichen und unsichtbare Zeichen dürfen eine Formel weder verstecken
+  // noch die CSV-Datei beschädigen. Die Prüfung läuft vor und nach der
+  // Bereinigung, damit z. B. NUL nicht als Präfix übersehen wird.
+  let cleaned='';
+  let inUnsafeRun=false;
+  for(const char of original){
+    if(isCsvControlChar(char)||INVISIBLE_CSV_CHARS.has(char)){
+      if(!inUnsafeRun)cleaned+=' ';
+      inUnsafeRun=true;
+    }else{
+      cleaned+=char;
+      inUnsafeRun=false;
+    }
+  }
+  const text=cleaned.replace(/^\s+/,' ');
+  const formula=hasCsvFormulaPrefix(original)||hasCsvFormulaPrefix(text);
+  const escaped=text.replaceAll('"','""');
+  return `"${formula?`'${escaped}`:escaped}"`;
 }
 
 export function reportCsv(rows:ReportingRow[]):string{

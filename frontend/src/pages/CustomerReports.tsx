@@ -1,4 +1,4 @@
-import {FormEvent,useCallback,useEffect,useState} from 'react';
+import {FormEvent,useCallback,useEffect,useRef,useState} from 'react';
 import {api,hasPermission} from '../lib/api';
 import '../styles/customer-reports.css';
 import {useSearchParams} from 'react-router-dom';
@@ -10,6 +10,7 @@ import {
 
 type Site={id:string;name:string};
 type Customer={id:string;name:string};
+type PortalCustomer={id:string;name:string;site_ids:string[]};
 type CustomerProfile={customer:{name:string};sites:{site_id:string;site_name:string}[]};
 type Kind={slug:string;label:string;description:string;metricLabel:string};
 type Row={
@@ -36,7 +37,7 @@ type Release={
   from:string;to:string;site_id:string|null;created_by:string;created_at:string;
   approved_by:string|null;approved_at:string|null;rejected_reason:string|null;
   revoked_reason:string|null;filters:Record<string,unknown>;
-  integrity_status?:string;export_version?:number;snapshot_at?:string|null;
+  integrity_status?:string;export_version?:number;snapshot_at?:string|null;data_version?:string|null;
   submitted_at?:string|null;reviewed_at?:string|null;approval_note?:string|null;
 };
 type ReleaseDetail=Release&{
@@ -44,9 +45,15 @@ type ReleaseDetail=Release&{
   summary?:Summary;comparison?:Comparison;
 };
 type PortalDetail=Release&{rows:Row[];read_only:boolean;export_allowed:boolean;summary?:Summary};
+type Integrity={
+  status:string;checked:number;unchecked:number;failed:number;outdated:number;complete:boolean;
+  started_at:string|null;checked_at:string|null;last_success_at:string|null;run_id:string|null;
+};
 type Overview={
   total:number;by_status:Record<string,number>;by_kind:Record<string,number>;row_total:number;
-  customer_count:number;pending_review:number;integrity_issues:number;outdated_snapshots:number;
+  customer_count:number;pending_review:number;integrity_issues:number|null;outdated_snapshots:number|null;
+  open_cases:number;notable_snapshots:number;integrity:Integrity;
+  metric_definitions:Record<string,string>;completeness_label:string;
   recent:(Release&{integrity_valid:boolean;data_basis_current:boolean})[];
 };
 type HistoryEntry={
@@ -60,6 +67,10 @@ const STATUS_LABEL:Record<string,string>={
 const STATUS_TONE:Record<string,'neutral'|'info'|'warning'|'good'|'critical'>={
   draft:'neutral',in_review:'info',approved:'good',rejected:'critical',revoked:'critical',
 };
+const DEFAULT_INTEGRITY:Integrity={
+  status:'not_started',checked:0,unchecked:0,failed:0,outdated:0,complete:false,
+  started_at:null,checked_at:null,last_success_at:null,run_id:null,
+};
 const exportUrl=(id:string,format:'csv'|'pdf'|'xlsx')=>
   `/api/v1/customer-reports/releases/${encodeURIComponent(id)}/export?format=${format}`;
 const today=berlinToday();
@@ -67,6 +78,17 @@ async function required<T>(path:string,options:RequestInit={}):Promise<T>{
   const value=await api<T>(path,options);
   if(value===undefined)throw new Error(commonText.requestFailed);
   return value;
+}
+function snapshotLabel(value?:string|null){return value?formatDateTime(value):'Version 1';}
+function integrityBadge(integrity?:Integrity){
+  const status=integrity?.status||'not_started';
+  const complete=integrity?.complete===true;
+  const label=status==='not_started'?'Nicht geprüft':status==='running'?'Läuft'
+    :status==='queued'?'In Warteschlange':status==='failed'?'Fehlgeschlagen'
+    :status==='completed'?(complete?'Abgeschlossen':'Abgeschlossen (unvollständig)'):status;
+  const tone=status==='not_started'?'neutral':status==='running'||status==='queued'?'info'
+    :status==='failed'?'critical':status==='completed'?(complete?'good':'warning'):'neutral';
+  return <Badge tone={tone}>{label}</Badge>;
 }
 function Metrics({items}:{items:{label:string;value:string|number;hint?:string}[]}){
   return <div className="customer-report-metrics">
@@ -116,8 +138,8 @@ export function CustomerReports(){
   const [customerName,setCustomerName]=useState('');
   const [title,setTitle]=useState('');
   const [kind,setKind]=useState('control-walks');
-  const [customerId,setCustomerId]=useState(initialCustomer??'');
-  const [siteId,setSiteId]=useState(initialSite??'');
+  const [customerId,setCustomerId]=useState(canRead?(initialCustomer??''):'');
+  const [siteId,setSiteId]=useState(canRead?(initialSite??''):'');
   const [from,setFrom]=useState('');
   const [to,setTo]=useState('');
   const [q,setQ]=useState('');
@@ -126,6 +148,11 @@ export function CustomerReports(){
   const [preview,setPreview]=useState<Preview|null>(null);
   const [releases,setReleases]=useState<Release[]>([]);
   const [portalReleases,setPortalReleases]=useState<Release[]>([]);
+  const [portalCustomers,setPortalCustomers]=useState<PortalCustomer[]>([]);
+  const [portalCustomerId,setPortalCustomerId]=useState('');
+  const portalCustomerIdRef=useRef('');
+  const [portalInternal,setPortalInternal]=useState(false);
+  const [portalCustomersLoaded,setPortalCustomersLoaded]=useState(false);
   const [detail,setDetail]=useState<ReleaseDetail|null>(null);
   const [detailHistory,setDetailHistory]=useState<HistoryEntry[]>([]);
   const [portalDetail,setPortalDetail]=useState<PortalDetail|null>(null);
@@ -169,22 +196,66 @@ export function CustomerReports(){
     finally{setLoading(false);}
   },[]);
 
-  const loadPortal=useCallback(async()=>{
+  const loadPortal=useCallback(async(selectedCustomerId:string)=>{
     setLoading(true);setError('');
     try{
-      const params=customerId?`?customer_id=${encodeURIComponent(customerId)}`:'';
+      const params=selectedCustomerId?`?customer_id=${encodeURIComponent(selectedCustomerId)}`:'';
       const value=await required<{releases:Release[]}>(`/customer-portal/releases${params}`);
       setPortalReleases(value.releases??[]);
     }catch(cause){setError((cause as Error).message);}
     finally{setLoading(false);}
-  },[customerId]);
+  },[]);
+
+  const loadPortalCustomers=useCallback(async()=>{
+    setLoading(true);setError('');
+    try{
+      const value=await required<{internal:boolean;customers:PortalCustomer[]}>('/customer-portal/customers');
+      const internal=value.internal===true;
+      const list=internal?[]:(value.customers??[]);
+      const current=portalCustomerIdRef.current;
+      const next=list.some(item=>item.id===current)?current:'';
+      setPortalInternal(internal);
+      setPortalCustomers(list);
+      setPortalCustomersLoaded(true);
+      if(next!==current){
+        portalCustomerIdRef.current=next;
+        setPortalCustomerId(next);
+        setPortalDetail(null);
+      }
+      await loadPortal(next);
+    }catch(cause){
+      setPortalCustomers([]);
+      setPortalCustomersLoaded(false);
+      setError((cause as Error).message);
+    }
+    finally{setLoading(false);}
+  },[loadPortal]);
+
+  function selectPortalCustomer(id:string){
+    portalCustomerIdRef.current=id;
+    setPortalCustomerId(id);
+    setPortalDetail(null);
+    void loadPortal(id);
+  }
 
   const loadOverview=useCallback(async()=>{
     setLoading(true);setError('');
-    try{setOverview(await required<Overview>('/customer-reports/management/overview'));}
-    catch(cause){setError((cause as Error).message);}
+    try{setOverview(await required<Overview>('/customer-reports/management/overview'));return true;}
+    catch(cause){setError((cause as Error).message);return false;}
     finally{setLoading(false);}
   },[]);
+
+  async function runIntegrityCheck(){
+    setError('');setSuccess('');
+    try{
+      await required('/customer-reports/management/integrity/check?wait=false',{method:'POST',body:'{}'});
+    }catch(cause){
+      setError(`Integritätsprüfung konnte nicht gestartet werden: ${(cause as Error).message}`);
+      return;
+    }
+    const refreshed=await loadOverview();
+    if(refreshed)setSuccess('Integritätsprüfung gestartet. Der aktuelle Fortschritt steht in der Übersicht; der Lauf läuft im Hintergrund weiter.');
+  }
 
   useEffect(()=>{
     if(!canRead)return;
@@ -210,16 +281,16 @@ export function CustomerReports(){
       setCustomerName('');
       required<Site[]>('/sites').then(value=>setSites(value??[])).catch(cause=>setError((cause as Error).message));
     }
-    setSiteId(initialSite??'');
+    setSiteId(canRead?(initialSite??''):'');
     setPreview(null);
-  },[customerId,initialSite]);
+  },[customerId,initialSite,canRead]);
 
   useEffect(()=>{
     if(kinds.length&&!kinds.some(item=>item.slug===kind))setKind(kinds[0].slug);
   },[kinds,kind]);
 
   useEffect(()=>{if(tab==='releases'&&canRead)void loadReleases();},[tab,canRead,loadReleases]);
-  useEffect(()=>{if(tab==='portal'&&canPortal)void loadPortal();},[tab,canPortal,loadPortal]);
+  useEffect(()=>{if(tab==='portal'&&canPortal)void loadPortalCustomers();},[tab,canPortal,loadPortalCustomers]);
   useEffect(()=>{if(tab==='overview'&&canRead)void loadOverview();},[tab,canRead,loadOverview]);
 
   async function createRelease(event:FormEvent){
@@ -232,7 +303,8 @@ export function CustomerReports(){
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({title,kind,customer_id:customerId,filters:{
           from:preview.filter.from,to:preview.filter.to,site_id:preview.filter.site_id,
-          customer_id:preview.filter.customer_id,sort:preview.filter.sort,order:preview.filter.order,
+          customer_id:preview.filter.customer_id,q:preview.filter.q,
+          sort:preview.filter.sort,order:preview.filter.order,
           page:1,page_size:preview.filter.page_size,
         }}),
       });
@@ -245,6 +317,18 @@ export function CustomerReports(){
   }
 
   async function action(id:string,name:'submit'|'approve'|'reject'|'revoke'){
+    const reportTitle=detail?.id===id?detail.title
+      :releases.find(item=>item.id===id)?.title??portalReleases.find(item=>item.id===id)?.title??'dieser Bericht';
+    if(name==='reject'||name==='revoke'){
+      if(reason.trim().length<3){setError('Bitte eine Begründung mit mindestens 3 Zeichen angeben.');return;}
+    }
+    const confirmation={
+      submit:`Bericht „${reportTitle}“ zur Freigabe einreichen? Danach prüft eine zweite Person den Schnappschuss.`,
+      approve:`Bericht „${reportTitle}“ freigeben? Er wird anschließend im Kundenportal sichtbar.`,
+      reject:`Bericht „${reportTitle}“ zurückgeben? Begründung: ${reason.trim()}`,
+      revoke:`Freigabe von „${reportTitle}“ widerrufen? Der Bericht wird aus dem Kundenportal entfernt. Begründung: ${reason.trim()}`,
+    }[name];
+    if(!window.confirm(confirmation))return;
     setError('');setSuccess('');setLoading(true);
     try{
       await api(`/customer-reports/releases/${encodeURIComponent(id)}/${name}`,{
@@ -257,7 +341,7 @@ export function CustomerReports(){
       setReason('');
       await loadReleases();
       if(detail?.id===id)await openDetail(id);
-      if(canPortal)void loadPortal();
+      if(canPortal)void loadPortal(portalCustomerIdRef.current);
     }catch(cause){setError((cause as Error).message);}
     finally{setLoading(false);}
   }
@@ -280,7 +364,24 @@ export function CustomerReports(){
     finally{setLoading(false);}
   }
 
+  function retry(){
+    setError('');
+    if(tab==='releases'&&canRead)void loadReleases();
+    else if(tab==='portal'&&canPortal)void loadPortalCustomers();
+    else if(tab==='overview'&&canRead)void loadOverview();
+  }
+
   if(!canRead&&!canPortal)return <section><h2>Kundenberichte</h2><p>{commonText.noPermission}</p></section>;
+
+  const currentIntegrity=overview?.integrity??DEFAULT_INTEGRITY;
+  const integrityTotal=Number(overview?.total??0);
+  const integrityProgress=integrityTotal>0?Math.min(100,Math.round((currentIntegrity.checked/integrityTotal)*100)):0;
+  const exportBlockers=detail?[
+    ...(detail.status!=='approved'?['Nur freigegebene Berichte dürfen exportiert werden.']:[]),
+    ...(detail.integrity_status!=='gueltig'?['Die Snapshot-Integrität ist nicht gültig.']:[]),
+    ...(!detail.data_basis_current?['Die Datenbasis hat sich seit dem Snapshot verändert.']:[]),
+  ]:[];
+  const exportReady=Boolean(canExport&&detail&&exportBlockers.length===0);
 
   const rowColumns=[
     {key:'occurred_at',label:'Zeitpunkt',render:(row:Row)=>formatDateTime(row.occurred_at)},
@@ -300,21 +401,38 @@ export function CustomerReports(){
       {canRead&&<button type="button" className={tab==='releases'?'active':''} onClick={()=>setTab('releases')}>Entwürfe und Freigaben</button>}
       {canPortal&&<button type="button" className={tab==='portal'?'active':''} onClick={()=>setTab('portal')}>Kundenportal</button>}
     </nav>
-    {error&&<ErrorState message={error} onRetry={()=>{setError('');if(tab==='releases')void loadReleases();if(tab==='portal')void loadPortal();if(tab==='overview')void loadOverview();}}/>}
+    {error&&<ErrorState message={error} onRetry={retry}/>}
     {success&&<p className="customer-report-success" role="status">{success}</p>}
     {loading&&<LoadingSkeleton rows={3}/>}
 
     {tab==='overview'&&canRead&&<Section id="customer-report-overview" title="Managementübersicht"
-      description="Kennzahlen aus vorhandenen Freigaben; keine第二 Reporting-Datenbank und keine simulierten Werte.">
+      description="Kennzahlen aus vorhandenen Freigaben; keine zweite Reporting-Datenbank und keine simulierten Werte."
+      actions={<button type="button" className="ops-secondary" disabled={loading} onClick={()=>void runIntegrityCheck()}>Integritätsprüfung starten</button>}>
       {overview&&<>
         <Metrics items={[
           {label:'Berichte gesamt',value:overview.total},
           {label:'Nachweise',value:overview.row_total},
           {label:'Kunden',value:overview.customer_count},
+          {label:'Offene Vorgänge',value:overview.open_cases??0,hint:overview.metric_definitions?.offen},
+          {label:'Auffällige Snapshots',value:overview.notable_snapshots??0,hint:overview.metric_definitions?.auffällig},
           {label:'In Prüfung',value:overview.pending_review},
-          {label:'Integritätsabweichungen',value:overview.integrity_issues},
-          {label:'Veraltete Snapshots',value:overview.outdated_snapshots},
+          {label:'Integritätsabweichungen',value:overview.integrity_issues??'–',
+            hint:overview.integrity?.status==='not_started'?'Noch keine Integritätsprüfung durchgeführt':undefined},
+          {label:'Veraltete Snapshots',value:overview.outdated_snapshots??'–',
+            hint:overview.integrity?.status==='not_started'?'Noch keine Integritätsprüfung durchgeführt':undefined},
         ]}/>
+        <div className="customer-report-integrity">
+          <div className="customer-report-integrity-head">
+            <strong>Integritätsprüfung</strong>{integrityBadge(currentIntegrity)}
+          </div>
+          <div className="customer-report-progress">
+            <div className="customer-report-progress-track" aria-hidden="true"><span style={{width:`${integrityProgress}%`}}/></div>
+            <span>Geprüft: {formatNumber(currentIntegrity.checked)} / {formatNumber(integrityTotal)}</span>
+          </div>
+          <p className="muted">Letzter erfolgreicher Lauf: {currentIntegrity.last_success_at
+            ?formatDateTime(currentIntegrity.last_success_at):'Kein erfolgreicher Lauf'}{currentIntegrity.started_at
+            ?` · Lauf gestartet ${formatDateTime(currentIntegrity.started_at)}`:''}</p>
+        </div>
         <div className="customer-report-overview-grid">
           <StatusChart summary={{total:overview.total,closed:0,open:0,notable:0,
             by_status:overview.by_status??{},by_category:overview.by_kind??{},by_site:{},
@@ -326,15 +444,24 @@ export function CustomerReports(){
             </div>)}
           </div>
         </div>
+        {overview.completeness_label&&<p className="muted">Vollständigkeit: {overview.completeness_label}</p>}
+        {overview.metric_definitions&&<dl className="customer-report-definitions">
+          {Object.entries(overview.metric_definitions).map(([key,text])=><div key={key}>
+            <dt>{key}</dt><dd>{text}</dd>
+          </div>)}
+        </dl>}
         <ResponsiveTable<Release&{integrity_valid:boolean;data_basis_current:boolean}> columns={[
           {key:'title',label:'Bericht',render:row=><strong>{row.title}</strong>},
           {key:'status',label:'Status',render:row=><Badge tone={STATUS_TONE[row.status]??'neutral'}>{STATUS_LABEL[row.status]??row.status}</Badge>},
           {key:'integrity',label:'Integrität',render:row=><Badge tone={row.integrity_valid?'good':'critical'}>{row.integrity_valid?'Gültig':'Abweichung'}</Badge>},
           {key:'current',label:'Datenbasis',render:row=><Badge tone={row.data_basis_current?'good':'warning'}>{row.data_basis_current?'Aktuell':'Veraltet'}</Badge>},
+          {key:'snapshot',label:'Snapshot',render:row=>snapshotLabel(row.snapshot_at)},
+          {key:'data_version',label:'Datenversion',render:row=>row.data_version??'–'},
           {key:'rows',label:'Nachweise',render:row=>formatNumber(row.row_count)},
         ]} rows={overview.recent??[]} rowKey={row=>row.id}
           empty="Noch keine Freigaben vorhanden." caption="Letzte Kundenberichte"/>
       </>}
+      {!overview&&!loading&&!error&&<EmptyState>Die Managementübersicht enthält noch keine Daten.</EmptyState>}
     </Section>}
 
     {tab==='create'&&canRead&&<>
@@ -419,7 +546,8 @@ export function CustomerReports(){
         {key:'period',label:'Zeitraum',render:row=>`${formatDate(row.from)} – ${formatDate(row.to)}`},
         {key:'rows',label:'Nachweise',render:row=>formatNumber(row.row_count)},
         {key:'integrity',label:'Integrität',render:row=>row.integrity_status
-          ?<Badge tone={row.integrity_status==='gueltig'?'good':'critical'}>{row.integrity_status==='gueltig'?'Gültig':'Abweichung'}</Badge>:null},
+          ?<Badge tone={row.integrity_status==='gueltig'?'good':'critical'}>{row.integrity_status==='gueltig'?'Gültig':'Abweichung'}</Badge>
+          :<Badge tone="neutral">Nicht geprüft</Badge>},
         {key:'actions',label:'Aktion',render:row=><button type="button" onClick={()=>void openDetail(row.id)}>Details</button>},
       ]} rows={releases} rowKey={row=>row.id} empty="Noch keine Kundenberichte angelegt."
         caption="Gespeicherte Kundenberichte des Mandanten"/>
@@ -427,7 +555,16 @@ export function CustomerReports(){
 
     {tab==='portal'&&canPortal&&<Section id="customer-report-portal" title="Kundenportal"
       description="Schreibgeschützte Ansicht ausschließlich freigegebener eigener Berichte. Exporte sind hier bewusst nicht verfügbar.">
-      <p className="customer-report-readonly">Nur freigegebene Schnappschüsse. Die Kundenidentität wird serverseitig aus Ihrem Konto abgeleitet; ein übergebener Kunde ändert nichts an Ihrer Berechtigung.</p>
+      <p className="customer-report-readonly">Nur freigegebene Schnappschüsse. Die Kundenidentität wird serverseitig aus Ihrem Konto abgeleitet; die Kundenauswahl filtert nur bereits erteilte Zugriffe und erweitert keine Berechtigung.</p>
+      {portalInternal?<p className="muted">Interne Ansicht: Die sichtbaren Berichte ergeben sich aus Ihrem Zugriffsbereich; eine Kundenauswahl ist nicht erforderlich.</p>
+        :<label className="customer-report-portal-selector">Kundenauswahl (Kundenportal)
+          <select value={portalCustomerId} disabled={loading} onChange={event=>selectPortalCustomer(event.target.value)}>
+            <option value="">Alle meine Kunden</option>
+            {portalCustomers.map(customer=><option key={customer.id} value={customer.id}>{customer.name}</option>)}
+          </select>
+        </label>}
+      {portalCustomersLoaded&&!portalInternal&&!portalCustomers.length&&
+        <p className="muted">Für Ihr Portalkonto sind derzeit keine aktiven Kunden verknüpft.</p>}
       <ResponsiveTable<Release> columns={[
         {key:'title',label:'Bericht',render:row=><strong>{row.title}</strong>},
         {key:'customer',label:'Kunde',render:row=>row.customer_name??row.customer_id},
@@ -449,7 +586,7 @@ export function CustomerReports(){
         <div className="ops-meta"><dt>Nachweise</dt><dd>{formatNumber(detail.row_count)}</dd></div>
         <div className="ops-meta"><dt>Datenbasis</dt><dd>{detail.data_basis_current?'Aktuell':'Seit dem Entwurf verändert'}</dd></div>
         <div className="ops-meta"><dt>Integrität</dt><dd>{detail.integrity_status==='gueltig'?'SHA-256 gültig':detail.integrity_status??'Nicht geprüft'}</dd></div>
-        <div className="ops-meta"><dt>Snapshot</dt><dd>{detail.snapshot_at?formatDateTime(detail.snapshot_at):'Version 1'}</dd></div>
+        <div className="ops-meta"><dt>Datenstand</dt><dd>{snapshotLabel(detail.snapshot_at)}{detail.data_version?` · Datenversion ${detail.data_version}`:''}</dd></div>
         <div className="ops-meta"><dt>Fingerprint</dt><dd><code>{detail.fingerprint.slice(0,16)}…</code></dd></div>
         {detail.submitted_at&&<div className="ops-meta"><dt>Eingereicht</dt><dd>{formatDateTime(detail.submitted_at)}</dd></div>}
         {detail.reviewed_at&&<div className="ops-meta"><dt>Geprüft</dt><dd>{formatDateTime(detail.reviewed_at)}</dd></div>}
@@ -486,7 +623,8 @@ export function CustomerReports(){
         {canApprove&&detail.status==='in_review'&&<button type="button" disabled={loading} onClick={()=>void action(detail.id,'approve')}>Freigeben</button>}
         {canApprove&&detail.status==='in_review'&&<button type="button" className="ops-secondary" disabled={loading||reason.trim().length<3} onClick={()=>void action(detail.id,'reject')}>Zurückgeben</button>}
         {canApprove&&detail.status==='approved'&&<button type="button" className="ops-secondary" disabled={loading||reason.trim().length<3} onClick={()=>void action(detail.id,'revoke')}>Freigabe widerrufen</button>}
-        {canExport&&detail.status==='approved'&&(['csv','pdf','xlsx'] as const).map(format=>
+        {canExport&&!exportReady&&<p className="customer-report-warning">Export nicht verfügbar: {exportBlockers.join(' ')}</p>}
+        {exportReady&&(['csv','pdf','xlsx'] as const).map(format=>
           <button key={format} type="button" className="ops-secondary"
             onClick={()=>window.open(exportUrl(detail.id,format),'_blank','noopener,noreferrer')}>
             {format.toUpperCase()} exportieren
@@ -497,9 +635,11 @@ export function CustomerReports(){
     {portalDetail&&<Modal title={portalDetail.title} subtitle={`${portalDetail.kind_label} · freigegeben am ${formatDate(portalDetail.approved_at)}`}
       onClose={()=>setPortalDetail(null)} wide>
       <p className="muted">Schreibgeschützt. Exportfunktionen sind im Kundenportal nicht enthalten.</p>
+      {portalDetail.export_allowed===false&&<p className="customer-report-warning" role="status">Export ist für diesen Bericht nicht freigegeben.</p>}
       <dl className="ops-meta-list">
         <div className="ops-meta"><dt>Zeitraum</dt><dd>{formatDate(portalDetail.from)} – {formatDate(portalDetail.to)}</dd></div>
         <div className="ops-meta"><dt>Nachweise</dt><dd>{formatNumber(portalDetail.row_count)}</dd></div>
+        <div className="ops-meta"><dt>Datenstand</dt><dd>{snapshotLabel(portalDetail.snapshot_at)}{portalDetail.data_version?` · Datenversion ${portalDetail.data_version}`:''}</dd></div>
       </dl>
       {portalDetail.summary&&<StatusChart summary={portalDetail.summary} caption="Statusverteilung"/>}
       <ResponsiveTable columns={rowColumns} rows={portalDetail.rows} rowKey={row=>row.id}
