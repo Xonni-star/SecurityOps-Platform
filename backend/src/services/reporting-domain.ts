@@ -1,5 +1,9 @@
 import type {AuthUser} from '../types/models.js';
 import {effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {
+  REPORTING_KEY_FLAGS,REPORTING_SOON_DAYS,REPORTING_TIMEZONE,
+  type ReportingKeyFlag,
+} from './reporting-config.js';
 
 /**
  * Zentrale Domäne des Reporting-Zentrums.
@@ -63,14 +67,31 @@ export const REPORTING_MODULE_PERMISSIONS:Record<ReportingModuleSlug,string>={
 export type ReportingFormat='csv'|'pdf'|'xlsx';
 export type ReportingSort='occurred_at'|'label'|'status';
 
+export type ReportingView='zeitraum'|'stichtag';
+
 export interface ReportingFilters {
   from:string;
   to:string;
+  /** Zeitraumverläufe oder Bestandslage zu einem expliziten Stichtag. */
+  view:ReportingView;
+  asOf:string;
   siteId:string|null;
   customerId:string|null;
   employeeId:string|null;
   search:string|null;
   status:string|null;
+  /** Zweiter Status für KPI-Drilldowns: UND-Verknüpfung mit dem globalen Status.
+   *  Mehrere fachliche Status eines KPIs werden kommasepariert als ODER-Gruppe
+   *  übermittelt (z. B. "open,acknowledged,escalated"). */
+  secondaryStatus:string|null;
+  category:string|null;
+  /** Drilldown auf einen Berliner Kalendertag (YYYY-MM-DD). */
+  day:string|null;
+  /** Drilldown auf eine ISO-Kalenderwoche (YYYY-IWW). */
+  week:string|null;
+  withoutSite:boolean;
+  flag:ReportingKeyFlag|null;
+  secondaryFlag:ReportingKeyFlag|null;
   page:number;
   pageSize:number;
   sort:ReportingSort;
@@ -78,6 +99,7 @@ export interface ReportingFilters {
 }
 
 const DATE_PATTERN=/^\d{4}-\d{2}-\d{2}$/;
+const WEEK_PATTERN=/^\d{4}-I\d{2}$/;
 const UUID_PATTERN=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_PAGE_SIZE=500;
 
@@ -107,6 +129,12 @@ function validDate(value:unknown):value is string{
   if(typeof value!=='string'||!DATE_PATTERN.test(value))return false;
   const date=new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(date.valueOf())&&date.toISOString().slice(0,10)===value;
+}
+
+function validIsoWeek(value:unknown):value is string{
+  if(typeof value!=='string'||!WEEK_PATTERN.test(value))return false;
+  const week=Number(value.slice(-2));
+  return week>=1&&week<=53&&reportingIsoWeekRange(value)!==null;
 }
 
 function berlinOffsetMs(value:Date){
@@ -152,8 +180,11 @@ function integer(value:unknown,fallback:number,min:number,max:number,name:string
 
 /** Externe Filterverträge verwenden durchgehend snake_case. */
 export function reportingFilterResponse(filters:ReportingFilters){
-  const {siteId,customerId,employeeId,search,pageSize,...rest}=filters;
-  return {...rest,site_id:siteId,customer_id:customerId,employee_id:employeeId,q:search,page_size:pageSize};
+  const {siteId,customerId,employeeId,search,pageSize,view,asOf,category,day,week,withoutSite,
+    flag,secondaryFlag,secondaryStatus,...rest}=filters;
+  return {...rest,site_id:siteId,customer_id:customerId,employee_id:employeeId,q:search,page_size:pageSize,
+    view,as_of:asOf,kategorie:category,tag:day,woche:week,ohne_objekt:withoutSite,merkmal:flag,
+    merkmal_zusatz:secondaryFlag,status_zusatz:secondaryStatus};
 }
 
 /** Statusfilter für KPI-Drilldowns; als Erweiterung zum bestehenden Vertrag. */
@@ -163,23 +194,71 @@ function optionalStatus(value:unknown){
   return value;
 }
 
+/** KPI-Drilldowns dürfen mehrere Statuswerte als eine ODER-Gruppe übertragen. */
+function optionalStatusGroup(value:unknown){
+  if(value===undefined||value===null||value==='')return null;
+  if(typeof value!=='string'||value.length>320)throw Object.assign(new Error('Ungültiger Filter status_zusatz'),{status:400});
+  const values=value.split(',');
+  if(values.some(entry=>!entry.trim()||entry.trim().length>80)){
+    throw Object.assign(new Error('Ungültiger Filter status_zusatz'),{status:400});
+  }
+  return values.map(entry=>entry.trim()).join(',');
+}
+
+function optionalBoolean(value:unknown,name:string):boolean{
+  if(value===undefined||value===null||value==='')return false;
+  if(value===true||value==='true')return true;
+  if(value===false||value==='false')return false;
+  throw Object.assign(new Error(`Ungültiger Filter ${name}`),{status:400});
+}
+
+function optionalFlag(value:unknown):ReportingKeyFlag|null{
+  if(value===undefined||value===null||value==='')return null;
+  if(typeof value!=='string'||!REPORTING_KEY_FLAGS.includes(value as ReportingKeyFlag)){
+    throw Object.assign(new Error('Ungültiger Filter merkmal'),{status:400});
+  }
+  return value as ReportingKeyFlag;
+}
+
 export function parseReportingFilters(query:Record<string,unknown>):ReportingFilters{
   const today=berlinToday();
   const from=query.from===undefined?shiftDate(today,-30):query.from;
   const to=query.to===undefined?today:query.to;
   if(!validDate(from)||!validDate(to)||from>to)throw Object.assign(new Error('Ungültiger Zeitraum'),{status:400});
+  const view=query.view===undefined||query.view===''? 'zeitraum':String(query.view);
+  if(view!=='zeitraum'&&view!=='stichtag')throw Object.assign(new Error('Ungültige Betrachtung'),{status:400});
+  const asOf=query.as_of===undefined||query.as_of===''?today:query.as_of;
+  if(!validDate(asOf))throw Object.assign(new Error('Ungültiger Stichtag'),{status:400});
   const sort=query.sort===undefined?'occurred_at':String(query.sort);
   if(!['occurred_at','label','status'].includes(sort))throw Object.assign(new Error('Ungültige Sortierung'),{status:400});
   const order=query.order===undefined?'desc':String(query.order);
   if(order!=='asc'&&order!=='desc')throw Object.assign(new Error('Ungültige Sortierrichtung'),{status:400});
   const search=typeof query.q==='string'&&query.q.trim()?query.q.trim().slice(0,160):null;
+  const siteId=optionalUuid(query.site_id,'site_id');
+  // Das Frontend und die API verwenden „ohne_objekt“; „without_site“ bleibt
+  // als historischer Alias erhalten, damit alte Drilldown-Links weiter wirken.
+  const withoutSiteValue=query.ohne_objekt??query.without_site;
+  const withoutSite=optionalBoolean(withoutSiteValue,'ohne_objekt');
+  if(siteId&&withoutSite)throw Object.assign(new Error('Objekt und „ohne Objekt“ schließen sich aus'),{status:400});
+  const category=typeof query.kategorie==='string'&&query.kategorie.trim()?query.kategorie.trim().slice(0,160):null;
+  const day=query.tag===undefined||query.tag===''?null:query.tag;
+  if(day!==null&&!validDate(day))throw Object.assign(new Error('Ungültiger Filter tag'),{status:400});
+  const week=query.woche===undefined||query.woche===''?null:query.woche;
+  if(week!==null&&!validIsoWeek(week))throw Object.assign(new Error('Ungültiger Filter woche'),{status:400});
   return {
-    from,to,
-    siteId:optionalUuid(query.site_id,'site_id'),
+    from,to,view,asOf,
+    siteId,
     customerId:optionalUuid(query.customer_id,'customer_id'),
     employeeId:optionalUuid(query.employee_id,'employee_id'),
     search,
     status:optionalStatus(query.status),
+    secondaryStatus:optionalStatusGroup(query.status_zusatz),
+    category,
+    day,
+    week,
+    withoutSite,
+    flag:optionalFlag(query.merkmal),
+    secondaryFlag:optionalFlag(query.merkmal_zusatz),
     page:integer(query.page,1,1,100000,'page'),
     pageSize:integer(query.page_size,25,1,MAX_PAGE_SIZE,'page_size'),
     sort:sort as ReportingSort,
@@ -332,13 +411,147 @@ const MODULE_SQL:Record<ReportingModuleSlug,string>={
     FROM audit_events ae WHERE ae.tenant_id=$1`,
 };
 
+interface SnapshotContext { asOf:string; soonDays:number }
+
+/**
+ * Stichtagsbez Fachdaten. Im Gegensatz zu den Zeitraumabfragen werden hier
+ * Bestandslagen und Fristen nicht über ein Ereignisdatum in den Berichtszeitraum
+ * gezwungen. Ungültige, fehlende und widersprüchliche Daten werden nie als
+ * gültig oder bald fällig klassifiziert.
+ */
+const SNAPSHOT_SQL:Partial<Record<ReportingModuleSlug,(context:SnapshotContext)=>string>>={
+  qualifications:({asOf,soonDays})=>{
+    const stichtag=`'${asOf}'::date`;
+    const evidenceRequired='(c.required_document_type IS NOT NULL OR COALESCE(jsonb_array_length(c.required_documents),0)>0)';
+    const status=`CASE
+      WHEN q.revoked_at IS NOT NULL OR q.status='revoked' THEN 'widerrufen'
+      WHEN q.status='invalid' OR c.active=false OR q.valid_until IS NULL THEN 'ungueltig'
+      WHEN q.valid_until<${stichtag} THEN 'abgelaufen'
+      WHEN q.valid_from>${stichtag} THEN 'noch_nicht_gueltig'
+      WHEN ${evidenceRequired} AND q.document_id IS NULL THEN 'nachweis_fehlt'
+      WHEN ${evidenceRequired} AND (d.document_status IS DISTINCT FROM 'active'
+        OR d.approval_status IS DISTINCT FROM 'approved'
+        OR dv.lifecycle_state IS DISTINCT FROM 'available') THEN 'freigabe_ausstehend'
+      WHEN ${evidenceRequired} AND (d.valid_from>${stichtag} OR d.valid_until<${stichtag}) THEN 'abgelaufen'
+      WHEN q.valid_until<=${stichtag}+${soonDays} THEN 'bald faellig'
+      ELSE 'gueltig' END`;
+    return `WITH bewertet AS (
+      SELECT q.id,q.code,q.employee_id,q.valid_until,q.valid_from,
+        concat_ws(' · ',e.name,COALESCE(c.name,q.code)) AS label,
+        ${status} AS status,
+        jsonb_build_object('Code',q.code,'Gueltig ab',to_char(q.valid_from,'YYYY-MM-DD'),
+          'Gueltig bis',to_char(q.valid_until,'YYYY-MM-DD'),'Nachweis',q.document_id::text,
+          'Katalog aktiv',c.active) AS details
+      FROM employee_qualifications q
+      JOIN employees e ON e.tenant_id=q.tenant_id AND e.id=q.employee_id
+      LEFT JOIN qualification_catalog c ON c.tenant_id=q.tenant_id AND (
+        (q.catalog_id IS NOT NULL AND c.id=q.catalog_id) OR (q.catalog_id IS NULL AND c.code=q.code))
+      LEFT JOIN dms_documents d ON d.tenant_id=q.tenant_id AND d.id=q.document_id
+      LEFT JOIN LATERAL (
+        SELECT v.lifecycle_state FROM dms_versions v
+        WHERE v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available'
+        ORDER BY v.version_no DESC LIMIT 1
+      ) dv ON TRUE
+      WHERE q.tenant_id=$1
+    )
+    SELECT id::text AS id,label,status,
+      NULL::uuid AS site_id,NULL::uuid AS customer_id,employee_id,ARRAY[employee_id] AS employee_ids,
+      (${stichtag}::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
+      details,false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst,
+      CASE WHEN status IN ('gueltig','bald faellig') THEN (valid_until-${stichtag}) ELSE NULL END AS metric,
+      'Tage bis Ablauf' AS metric_label
+    FROM bewertet`;
+  },
+  retention:({asOf,soonDays})=>{
+    const stichtag=`'${asOf}'::date`;
+    return `SELECT d.id::text AS id,d.title AS label,
+      CASE WHEN d.valid_until<${stichtag} THEN 'ueberfaellig'
+        WHEN d.valid_until<=${stichtag}+${soonDays} THEN 'bald faellig' ELSE 'aktiv' END AS status,
+      d.site_id,d.customer_id,d.responsible_employee_id AS employee_id,
+      CASE WHEN d.responsible_employee_id IS NULL THEN '{}'::uuid[] ELSE ARRAY[d.responsible_employee_id] END AS employee_ids,
+      (${stichtag}::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
+      jsonb_build_object('Gueltig ab',to_char(d.valid_from,'YYYY-MM-DD'),
+        'Gueltig bis',to_char(d.valid_until,'YYYY-MM-DD')) AS details,
+      false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst,
+      (d.valid_until-${stichtag}) AS metric,'Tage' AS metric_label
+      FROM dms_documents d
+      WHERE d.tenant_id=$1 AND d.document_status='active' AND d.valid_until IS NOT NULL`;
+  },
+  keys:({asOf})=>{
+    const stichtag=`'${asOf}'::date`;
+    const tagesende=`((${stichtag}+1)::timestamp AT TIME ZONE 'Europe/Berlin')`;
+    return `WITH bewertet AS (
+      SELECT k.*,
+        CASE
+          WHEN k.status IN ('lost','blocked','deactivated') THEN k.status
+          WHEN k.status IN ('issued','overdue') AND k.due_at IS NULL THEN 'issued'
+          WHEN k.status IN ('issued','overdue') AND k.due_at<${tagesende} THEN 'overdue'
+          WHEN k.status IN ('issued','overdue') THEN 'issued'
+          ELSE k.status END AS anzeigestatus,
+        zustand.condition AS letzter_zustand,
+        inv.found AS inventur_gefunden,
+        inv.expected_present AS inventur_erwartet,
+        EXISTS (SELECT 1 FROM key_loss_reports l WHERE l.tenant_id=k.tenant_id AND l.key_id=k.id
+          AND l.status<>'closed' AND l.lost_at<${tagesende}) AS offene_verlustmeldung
+      FROM keys k
+      LEFT JOIN LATERAL (
+        SELECT i.actual_condition,i.found,i.expected_present
+        FROM key_inventory_check_items i
+        JOIN key_inventory_checks c ON c.tenant_id=i.tenant_id AND c.id=i.check_id
+        WHERE i.tenant_id=k.tenant_id AND i.key_id=k.id AND c.checked_at<${tagesende}
+        ORDER BY c.checked_at DESC,c.id DESC LIMIT 1
+      ) inv ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT condition,ereignis_zeitpunkt,ereignis_id FROM (
+          SELECT r.condition,r.created_at AS ereignis_zeitpunkt,r.id::text AS ereignis_id
+            FROM key_receipts r WHERE r.tenant_id=k.tenant_id AND r.key_id=k.id
+              AND r.kind='return' AND r.created_at<${tagesende}
+          UNION ALL
+          SELECT i.actual_condition,c.checked_at AS ereignis_zeitpunkt,c.id::text AS ereignis_id
+            FROM key_inventory_check_items i
+            JOIN key_inventory_checks c ON c.tenant_id=i.tenant_id AND c.id=i.check_id
+            WHERE i.tenant_id=k.tenant_id AND i.key_id=k.id AND c.checked_at<${tagesende}
+        ) ereignisse
+        ORDER BY ereignis_zeitpunkt DESC,ereignis_id DESC LIMIT 1
+      ) zustand ON TRUE
+      WHERE k.tenant_id=$1
+    )
+    SELECT k.id::text AS id,concat_ws(' · ',k.key_code,k.label) AS label,
+      k.anzeigestatus AS status,k.site_id,NULL::uuid AS customer_id,
+      k.holder_employee_id AS employee_id,
+      COALESCE(array_remove(ARRAY[k.holder_employee_id,k.responsible_employee_id]::uuid[],NULL),'{}'::uuid[]) AS employee_ids,
+      (${stichtag}::timestamp AT TIME ZONE 'Europe/Berlin') AS occurred_at,
+      jsonb_build_object('Typ',k.key_type,'Ausgabe',to_char(k.issued_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+        'Rueckgabe',to_char(k.returned_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+        'Faellig',to_char(k.due_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI'),
+        'Letzter Zustand',k.letzter_zustand,
+        'Inventur gefunden',CASE WHEN k.inventur_erwartet IS NULL THEN NULL ELSE k.inventur_gefunden END,
+        'Halter',COALESCE(u.email,e.name),'Verantwortlich',er.name) AS details,
+      NULL::numeric AS metric,NULL::text AS metric_label,
+      COALESCE(k.letzter_zustand='nonfunctional',false) AS flag_defekt,
+      COALESCE(k.anzeigestatus IN ('issued','overdue') AND k.holder_user_id IS NULL AND k.holder_employee_id IS NULL,false) AS flag_ohne_halter,
+      COALESCE(k.anzeigestatus='lost' OR k.offene_verlustmeldung
+        OR (k.inventur_erwartet=true AND k.inventur_gefunden=false),false) AS flag_vermisst
+    FROM bewertet k
+    LEFT JOIN users u ON u.tenant_id=k.tenant_id AND u.id=k.holder_user_id
+    LEFT JOIN employees e ON e.tenant_id=k.tenant_id AND e.id=k.holder_employee_id
+    LEFT JOIN employees er ON er.tenant_id=k.tenant_id AND er.id=k.responsible_employee_id`;
+  },
+};
+
 /**
  * Fachliche Auflösung von Objekt und Kunde. Eine Zuordnung wird nur
  * verwendet, wenn sie zum Ereigniszeitpunkt gültig ist. Mehrere konkurrierende
  * Zuordnungen führen bewusst zu NULL, statt einen Kunden willkürlich zu wählen.
  */
-function resolvedModuleSql(slug:ReportingModuleSlug){
-  const inner=MODULE_SQL[slug];
+function resolvedModuleSql(slug:ReportingModuleSlug,filters:ReportingFilters){
+  const snapshot=filters.view==='stichtag'?SNAPSHOT_SQL[slug]:undefined;
+  const raw=snapshot?snapshot({asOf:filters.asOf,soonDays:REPORTING_SOON_DAYS}):MODULE_SQL[slug];
+  // Module ohne eigene Merkmale erhalten explizite FALSE-Werte, damit der
+  // gemeinsame Filter- und Aggregationsvertrag für alle Module identisch ist.
+  const inner=snapshot
+    ?raw
+    :`SELECT f.*,false::boolean AS flag_defekt,false::boolean AS flag_ohne_halter,false::boolean AS flag_vermisst FROM (${raw}) f`;
   return `WITH fachdaten AS (${inner}),
   aufgeloest AS (
     SELECT f.*,
@@ -366,7 +579,8 @@ function resolvedModuleSql(slug:ReportingModuleSlug){
     ) kunden ON TRUE
   )
   SELECT id,label,status,scope_site_id AS site_id,scope_customer_id AS customer_id,
-    employee_id,employee_ids,occurred_at,details,metric,metric_label
+    employee_id,employee_ids,occurred_at,details,metric,metric_label,
+    flag_defekt,flag_ohne_halter,flag_vermisst
   FROM aufgeloest`;
 }
 
@@ -385,6 +599,9 @@ export interface ReportingRow {
   details:Record<string,unknown>;
   metric:number|string|null;
   metric_label:string|null;
+  flag_defekt?:boolean;
+  flag_ohne_halter?:boolean;
+  flag_vermisst?:boolean;
   total?:number;
 }
 
@@ -392,24 +609,81 @@ export interface ReportingRow {
  * Ein einziger SQL-Vertrag für alle 13 Module. Filter, Sortierung, Pagination,
  * Site-Scope und Kundenauflösung werden ausschließlich hier angewandt.
  */
+export const REPORTING_CATEGORY_SQL="COALESCE(details->>'Typ',details->>'Prioritaet',details->>'Modul','Sonstige')";
+const REPORTING_CATEGORY_FILTER_SQL="COALESCE(n.details->>'Typ',n.details->>'Prioritaet',n.details->>'Modul','Sonstige')";
+
+/** ISO-Kalenderwoche (Europe/Berlin) als eindeutiger Zeitraum für Drilldowns. */
+function isoWeekYear(date:Date){
+  const result=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()));
+  const weekday=result.getUTCDay()||7;
+  result.setUTCDate(result.getUTCDate()+4-weekday);
+  return result.getUTCFullYear();
+}
+
+export function reportingIsoWeekRange(label:string):{from:string;to:string}|null{
+  const match=/^(\d{4})-I(\d{2})$/.exec(label);
+  if(!match)return null;
+  const year=Number(match[1]);const week=Number(match[2]);
+  if(week<1||week>53)return null;
+  const jan4=new Date(Date.UTC(year,0,4));
+  const weekday=jan4.getUTCDay()||7;
+  const monday=new Date(jan4.valueOf()+(1-weekday)*86400000+(week-1)*7*86400000);
+  const sunday=new Date(monday.valueOf()+6*86400000);
+  // ISO-Jahre haben 52 oder 53 Wochen. Ein Datum darf nur dann als Woche des
+  // angegebenen Jahres gelten, wenn sein ISO-Wochenjahr ebenfalls passt.
+  if(isoWeekYear(monday)!==year||isoWeekYear(sunday)!==year)return null;
+  return {from:monday.toISOString().slice(0,10),to:sunday.toISOString().slice(0,10)};
+}
+
 export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:ReportingFilters,siteScope:string[]|null,limit?:number,customerDocumentsVisible=true){
-  const inner=resolvedModuleSql(slug);
+  // Nur Module mit eigener Stichtagslage dürfen den Zeitraumfilter entfallen
+  // lassen. Für alle anderen Module bleibt der Zeitraum verbindlich, damit ein
+  // Stichtag nie zur unbeabsichtigten Anzeige der gesamten Historie führt.
+  const effectiveView:ReportingView=SNAPSHOT_SQL[slug]&&filters.view==='stichtag'?'stichtag':'zeitraum';
+  const effectiveFilters={...filters,view:effectiveView};
+  const inner=resolvedModuleSql(slug,effectiveFilters);
   // Die DMS-Module dürfen Kundendokumente nur zeigen, wenn das Recht
   // customer_documents:read auf Mandantenebene vorhanden ist. Site-Scope reicht
   // dafür nicht aus – identisch zur DMS-Routenlogik.
-  const dmsCustomerClause=(slug==='documents'||slug==='retention')&&!customerDocumentsVisible
-    ?'AND n.customer_id IS NULL':'';
-  const filterSql=`WHERE n.occurred_at >= ($2::date::timestamp AT TIME ZONE 'Europe/Berlin')
-      AND n.occurred_at < (($3::date + 1)::timestamp AT TIME ZONE 'Europe/Berlin')
-      AND ($4::uuid IS NULL OR n.site_id=$4::uuid)
-      AND ($5::uuid IS NULL OR n.customer_id=$5::uuid)
-      AND ($6::uuid IS NULL OR n.employee_id=$6::uuid OR $6::uuid=ANY(n.employee_ids))
-      AND ($7::text IS NULL OR n.label ILIKE '%'||$7||'%'
-        OR COALESCE(n.status,'') ILIKE '%'||$7||'%'
-        OR n.details::text ILIKE '%'||$7||'%')
-      AND ($11::text IS NULL OR n.status=$11::text)
-      AND ($10::uuid[] IS NULL OR n.site_id=ANY($10::uuid[]))
-      ${dmsCustomerClause}`;
+  const clauses:string[]=[];
+  if(effectiveView==='zeitraum'){
+    clauses.push(`n.occurred_at >= ($2::date::timestamp AT TIME ZONE '${REPORTING_TIMEZONE}')`);
+    clauses.push(`n.occurred_at < (($3::date + 1)::timestamp AT TIME ZONE '${REPORTING_TIMEZONE}')`);
+  }else{
+    // Stichtagsabfragen ignorieren den Berichtszeitraum fachlich, übermitteln
+    // ihn aber typisiert: sonst kann PostgreSQL die unbenutzten Parameter
+    // $2/$3 im Extended Query Protocol nicht auflösen.
+    clauses.push('($2::date IS NULL OR $3::date IS NULL OR TRUE)');
+  }
+  clauses.push('($4::uuid IS NULL OR n.site_id=$4::uuid)');
+  clauses.push('($5::uuid IS NULL OR n.customer_id=$5::uuid)');
+  clauses.push('($6::uuid IS NULL OR n.employee_id=$6::uuid OR $6::uuid=ANY(n.employee_ids))');
+  clauses.push(`($7::text IS NULL OR n.label ILIKE '%'||$7||'%'
+      OR COALESCE(n.status,'') ILIKE '%'||$7||'%'
+      OR n.details::text ILIKE '%'||$7||'%')`);
+  clauses.push('($11::text IS NULL OR n.status=$11::text)');
+  clauses.push('($17::text IS NULL OR n.status=ANY(string_to_array($17::text,\',\')))');
+  clauses.push('($10::uuid[] IS NULL OR n.site_id=ANY($10::uuid[]))');
+  clauses.push('($12::boolean IS NULL OR $12::boolean=false OR n.site_id IS NULL)');
+  clauses.push(`($13::text IS NULL OR ${REPORTING_CATEGORY_FILTER_SQL}=$13::text)`);
+  // Tages- und Wochen-Drilldowns gehören zum Bezugszeitraum. Bei echten
+  // Stichtagsabfragen dürfen sie die Bestandslage nicht auf Null setzen;
+  // übermittelte Werte werden fachlich ignoriert.
+  if(effectiveView==='zeitraum'){
+    clauses.push(`($15::date IS NULL OR (n.occurred_at AT TIME ZONE '${REPORTING_TIMEZONE}')::date=$15::date)`);
+    clauses.push(`($16::text IS NULL OR to_char(n.occurred_at AT TIME ZONE '${REPORTING_TIMEZONE}','IYYY-IW')=$16::text)`);
+  }else{
+    clauses.push('($15::date IS NULL OR $16::text IS NULL OR TRUE)');
+  }
+  const flagClause=(parameter:string)=>`(${parameter}::text='defekt' AND n.flag_defekt
+      OR ${parameter}::text='ohne_halter' AND n.flag_ohne_halter
+      OR ${parameter}::text='vermisst' AND n.flag_vermisst)`;
+  clauses.push(filters.flag?flagClause('$14'):'($14::text IS NULL)');
+  clauses.push(filters.secondaryFlag?flagClause('$18'):'($18::text IS NULL)');
+  if((slug==='documents'||slug==='retention')&&!customerDocumentsVisible){
+    clauses.push('n.customer_id IS NULL');
+  }
+  const filterSql=`WHERE ${clauses.join('\n      AND ')}`;
   const rowLimit=limit??filters.pageSize;
   const offset=limit===undefined?(filters.page-1)*filters.pageSize:0;
   const text=`WITH normalized AS (${inner}),
@@ -419,7 +693,7 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   SELECT count(*) OVER()::integer AS total,
     f.id,f.label,f.status,f.site_id,f.customer_id,f.employee_id,f.employee_ids,f.occurred_at,
     s.name AS site_name,dc.name AS customer_name,e.name AS employee_name,
-    f.details,f.metric,f.metric_label
+    f.details,f.metric,f.metric_label,f.flag_defekt,f.flag_ohne_halter,f.flag_vermisst
   FROM filtered f
   LEFT JOIN sites s ON s.tenant_id=$1 AND s.id=f.site_id
   LEFT JOIN employees e ON e.tenant_id=$1 AND e.id=f.employee_id
@@ -428,7 +702,8 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   LIMIT $8::integer OFFSET $9::integer`;
   const values=[
     tenantId,filters.from,filters.to,filters.siteId,filters.customerId,filters.employeeId,
-    filters.search,rowLimit,offset,siteScope,filters.status,
+    filters.search,rowLimit,offset,siteScope,filters.status,filters.withoutSite,filters.category,
+    filters.flag,filters.day,filters.week,filters.secondaryStatus,filters.secondaryFlag,
   ];
   // COUNT(*) OVER() liefert auf einer leeren Seite keine Zeile. Die
   // Gesamtzahl deshalb in einer eigenen, join-freien Zählabfrage ermitteln.
@@ -443,8 +718,11 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   ), grouped AS (
     SELECT status,COUNT(*)::integer AS anzahl,
       COALESCE(SUM(metric::numeric),0) AS kennzahl_summe,
-      COUNT(*) FILTER (WHERE metric::numeric BETWEEN 0 AND 30)::integer AS metric_soon,
-      COALESCE(SUM((details->>'Zugewiesene Mitarbeiter')::numeric),0) AS zuweisungen
+      COUNT(*) FILTER (WHERE metric::numeric BETWEEN 0 AND ${REPORTING_SOON_DAYS})::integer AS metric_soon,
+      COALESCE(SUM((details->>'Zugewiesene Mitarbeiter')::numeric),0) AS zuweisungen,
+      COALESCE(SUM(CASE WHEN flag_defekt THEN 1 ELSE 0 END),0)::integer AS defekt,
+      COALESCE(SUM(CASE WHEN flag_ohne_halter THEN 1 ELSE 0 END),0)::integer AS ohne_halter,
+      COALESCE(SUM(CASE WHEN flag_vermisst THEN 1 ELSE 0 END),0)::integer AS vermisst
     FROM filtered GROUP BY status
   )
   SELECT COALESCE(SUM(anzahl),0)::integer AS total,
@@ -452,6 +730,9 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
     COALESCE(SUM(metric_soon),0)::integer AS metric_soon,
     COALESCE(SUM(zuweisungen),0)::integer AS assignments,
     COALESCE(SUM(anzahl) FILTER (WHERE status IN ('besetzt','mehrfach besetzt')),0)::integer AS staffed,
+    COALESCE(SUM(defekt),0)::integer AS flag_defekt,
+    COALESCE(SUM(ohne_halter),0)::integer AS flag_ohne_halter,
+    COALESCE(SUM(vermisst),0)::integer AS flag_vermisst,
     COALESCE(jsonb_object_agg(status,anzahl),'{}'::jsonb) AS statuses
   FROM grouped`;
   const groupedText=(dimension:string)=>`WITH normalized AS (${inner}),
@@ -462,31 +743,34 @@ export function reportingQuery(slug:ReportingModuleSlug,tenantId:string,filters:
   FROM filtered GROUP BY 1 ORDER BY value DESC, label ASC LIMIT 100`;
   // Zähl- und Aggregatabfragen benötigen weder Limit noch Offset. Der
   // Extended-Query-Protocol von PostgreSQL verlangt für jeden übergebenen
-  // Parameter einen bestimmbaren Typ – deshalb werden $8/$9 hier entfernt
-  // und $10/$11 auf $8/$9 umgenummert.
-  const compact=(sql:string)=>sql.replace(/\$10\b/g,'$8').replace(/\$11\b/g,'$9');
+  // Parameter einen bestimmbaren Typ – deshalb werden die Parameter $10–$18
+  // auf $8–$16 umgenummert.
+  const compact=(sql:string)=>sql.replace(/\$(1[0-8])\b/g,(_all,group:string)=>`$${Number(group)-2}`);
   const compactValues=[tenantId,filters.from,filters.to,filters.siteId,filters.customerId,
-    filters.employeeId,filters.search,siteScope,filters.status];
+    filters.employeeId,filters.search,siteScope,filters.status,filters.withoutSite,filters.category,
+    filters.flag,filters.day,filters.week,filters.secondaryStatus,filters.secondaryFlag];
   return {
+    view:effectiveView,asOf:filters.asOf,soonDays:REPORTING_SOON_DAYS,
     text,countText:compact(countText),aggregateText:compact(aggregateText),
     statusText:compact(groupedText("COALESCE(status,'—')")),
-    dayText:compact(groupedText("to_char(occurred_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD')")),
-    weekText:compact(groupedText("to_char(occurred_at AT TIME ZONE 'Europe/Berlin','IYYY-IW')")),
+    dayText:compact(groupedText(`to_char(occurred_at AT TIME ZONE '${REPORTING_TIMEZONE}','YYYY-MM-DD')`)),
+    weekText:compact(groupedText(`to_char(occurred_at AT TIME ZONE '${REPORTING_TIMEZONE}','IYYY-IW')`)),
     siteText:compact(`WITH normalized AS (${inner}),
   filtered AS (
     SELECT n.* FROM normalized n ${filterSql}
   )
-  SELECT COALESCE(s.name,'Ohne Objekt') AS label,COUNT(*)::integer AS value
+  SELECT f.site_id::text AS site_id,COALESCE(s.name,'Ohne Objekt') AS label,COUNT(*)::integer AS value
   FROM filtered f LEFT JOIN sites s ON s.tenant_id=$1 AND s.id=f.site_id
-  GROUP BY 1 ORDER BY value DESC, label ASC LIMIT 100`),
-    categoryText:compact(groupedText("COALESCE(details->>'Typ',details->>'Prioritaet',details->>'Modul','Sonstige')")),
+  GROUP BY f.site_id,s.name ORDER BY value DESC, label ASC LIMIT 100`),
+    categoryText:compact(groupedText(REPORTING_CATEGORY_SQL)),
     values,countValues:compactValues,aggregateValues:compactValues,
   };
 }
 
 export function safeReportFilename(slug:string,filters:ReportingFilters,extension:string){
   const cleaned=slug.replace(/[^a-z0-9-]/gi,'').slice(0,40)||'bericht';
-  return `reporting-${cleaned}-${filters.from}-bis-${filters.to}.${extension}`;
+  const basis=filters.view==='stichtag'?`stichtag-${filters.asOf}`:`${filters.from}-bis-${filters.to}`;
+  return `reporting-${cleaned}-${basis}.${extension}`;
 }
 
 export function reportHeaders(_rows:ReportingRow[]):string[]{
@@ -519,10 +803,15 @@ export function reportCsv(rows:ReportingRow[]):string{
 
 export function reportPdfLines(moduleTitle:string,filters:ReportingFilters,rows:ReportingRow[]):string[]{
   const scope=[
-    `Zeitraum: ${filters.from} bis ${filters.to} (Europe/Berlin)`,
-    `Objekt: ${filters.siteId??'alle'}`,
+    filters.view==='stichtag'?`Stichtag: ${filters.asOf} (Europe/Berlin); Berichtszeitraum ${filters.from} bis ${filters.to} nur für Vergleiche`
+      :`Zeitraum: ${filters.from} bis ${filters.to} (Europe/Berlin)`,
+    `Objekt: ${filters.withoutSite?'ohne Objekt':filters.siteId??'alle'}`,
     `Kunde: ${filters.customerId??'alle'}`,
     `Mitarbeiter: ${filters.employeeId??'alle'}`,
+    `Status: ${filters.status??'alle'}${filters.secondaryStatus?` und ${filters.secondaryStatus}`:''}`,
+    `Kategorie: ${filters.category??'alle'}`,
+    `Merkmal: ${filters.flag??'alle'}${filters.secondaryFlag?` und ${filters.secondaryFlag}`:''}`,
+    `Tag: ${filters.day??'alle'} · Woche: ${filters.week??'alle'}`,
     `Suche: ${filters.search??'—'}`,
   ].join(' | ');
   return [

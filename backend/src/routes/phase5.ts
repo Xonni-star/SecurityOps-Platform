@@ -11,9 +11,10 @@ import {pdfReportLines} from '../services/pdf.js';
 import {recordAudit} from '../services/audit.js';
 import {
   REPORTING_MODULES,REPORTING_MODULE_PERMISSIONS,csvCell,isReportingModuleSlug,parseReportingFilters,reportingDayRange,reportingFilterResponse,
-  reportingModule,reportingQuery,reportingSiteScope,reportCsv,reportHeaders,reportPdfLines,safeReportFilename,
+  reportingIsoWeekRange,reportingModule,reportingQuery,reportingSiteScope,reportCsv,reportHeaders,reportPdfLines,safeReportFilename,
   type ReportingRow,type ReportingModuleSlug,
 } from '../services/reporting-domain.js';
+import {REPORTING_SOON_DAYS} from '../services/reporting-config.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
 import {reportingDashboard} from '../services/reporting-dashboard.js';
 import {canAccessResource,canUsePermission,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
@@ -36,35 +37,88 @@ function range(req:Request){
   return {from,to};
 }
 
-async function reportRows(kind:string,tenantId:string,from:Date,to:Date,siteId?:string,employeeId?:string){
-  const scope=`tenant_id=$1 AND created_at BETWEEN $2 AND $3`;
+const LEGACY_REPORT_PERMISSIONS:Record<string,string>={
+  employees:'employees:read',sites:'sites:read',patrols:'patrols:read',
+  alarms:'alarms:read',incidents:'incidents:read','work-time':'timescan:read',
+};
+
+/** Legacy-Berichte nutzen weiterhin ihre Fachrechte, jetzt aber auch den Objekt-Scope. */
+function legacyScope(req:Request,permission:string):string[]|null{
+  return reportingSiteScope(req.user!,permission);
+}
+
+/** undefined bedeutet: Fachrecht fehlt, die Sektion wird ausgelassen. */
+function legacyPermissionScope(req:Request,permission:string):string[]|null|undefined{
+  const user=req.user!;
+  const allowed=canUsePermission({
+    userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,
+    siteIds:user.siteIds??[],grants:normalizePermissionGrants(user.permissionGrants,user.permissions),
+  },permission,['tenant','site','system']);
+  return allowed?legacyScope(req,permission):undefined;
+}
+
+function requireLegacyPermission(req:Request,permission:string):string[]|null{
+  const scope=legacyPermissionScope(req,permission);
+  if(scope===undefined)throw Object.assign(new Error('Unzureichende Berechtigungen'),{status:403});
+  return scope;
+}
+
+const reportDay=(param:string)=>`(${param}::timestamptz AT TIME ZONE 'Europe/Berlin')::date`;
+
+async function assertLegacyIdScope(req:Request,scope:string[]|null,siteId:string|undefined,employeeId:string|undefined,from:Date,to:Date){
+  if(!scope)return;
+  if(siteId&&!scope.includes(siteId))throw Object.assign(new Error('Objekt liegt außerhalb des Berechtigungsbereichs'),{status:403});
+  if(employeeId){
+    const allowed=await query<{ok:boolean}>(`SELECT TRUE AS ok FROM employee_object_assignments
+      WHERE tenant_id=$1 AND employee_id=$2 AND site_id=ANY($3::uuid[])
+        AND starts_on<=${reportDay('$5')}
+        AND (ends_on IS NULL OR ends_on>=${reportDay('$4')}) LIMIT 1`,
+      [req.user!.tenantId,employeeId,scope,from,to]);
+    if(allowed.rows.length===0)throw Object.assign(new Error('Mitarbeiter liegt außerhalb des Berechtigungsbereichs'),{status:403});
+  }
+}
+
+/** Objektzuordnungen gelten nur innerhalb ihrer Gültigkeit – auch in Legacy-Berichten. */
+const employeeScopeClause=(alias:string,param:string,fromDay:string,toDay:string)=>
+  `(${param}::uuid[] IS NULL OR EXISTS (SELECT 1 FROM employee_object_assignments ea
+     WHERE ea.tenant_id=$1 AND ea.employee_id=${alias} AND ea.site_id=ANY(${param}::uuid[])
+       AND ea.starts_on<=${toDay}
+       AND (ea.ends_on IS NULL OR ea.ends_on>=${fromDay})))`;
+
+async function reportRows(kind:string,tenantId:string,from:Date,to:Date,siteId:string|undefined,employeeId:string|undefined,siteScope:string[]|null){
+  const von=reportDay('$2');const bis=reportDay('$3');
   switch(kind){
-    case 'employees':return (await query(`SELECT id,employee_number,name,email,title,department,position,employment_status,employment_type,hire_date,termination_date,weekly_hours,created_at FROM employees WHERE tenant_id=$1 AND created_at BETWEEN $2 AND $3 ORDER BY name`,[tenantId,from,to])).rows;
-    case 'sites':return (await query(`SELECT id,name,address,created_at FROM sites WHERE ${scope} ORDER BY name`,[tenantId,from,to])).rows;
+    case 'employees':return (await query(`SELECT id,employee_number,name,email,title,department,position,employment_status,employment_type,hire_date,termination_date,weekly_hours,created_at FROM employees WHERE tenant_id=$1 AND created_at BETWEEN $2 AND $3 AND ${employeeScopeClause('employees.id','$4',von,bis)} AND ($5::uuid IS NULL OR id=$5) ORDER BY name`,[tenantId,from,to,siteScope,employeeId??null])).rows;
+    case 'sites':return (await query(`SELECT id,name,address,created_at FROM sites WHERE tenant_id=$1 AND created_at BETWEEN $2 AND $3 AND ($5::uuid[] IS NULL OR id=ANY($5::uuid[])) AND ($4::uuid IS NULL OR id=$4) ORDER BY name`,[tenantId,from,to,siteId??null,siteScope])).rows;
     case 'patrols':return (await query(`SELECT ps.id,ps.route_id,r.name route_name,ps.control_point_id,cp.name control_point_name,ps.employee_id,e.name employee_name,ps.scanned_at,ps.deviation
       FROM patrol_scans ps
       JOIN patrol_routes r ON r.tenant_id=ps.tenant_id AND r.id=ps.route_id
       JOIN control_points cp ON cp.tenant_id=ps.tenant_id AND cp.id=ps.control_point_id
       JOIN employees e ON e.tenant_id=ps.tenant_id AND e.id=ps.employee_id
       WHERE ps.tenant_id=$1 AND ps.scanned_at BETWEEN $2 AND $3
-      AND ($4::uuid IS NULL OR r.site_id=$4) AND ($5::uuid IS NULL OR ps.employee_id=$5) ORDER BY ps.scanned_at DESC`,[tenantId,from,to,siteId??null,employeeId??null])).rows;
+      AND ($6::uuid[] IS NULL OR r.site_id=ANY($6::uuid[]))
+      AND ($4::uuid IS NULL OR r.site_id=$4) AND ($5::uuid IS NULL OR ps.employee_id=$5) ORDER BY ps.scanned_at DESC`,[tenantId,from,to,siteId??null,employeeId??null,siteScope])).rows;
     case 'alarms':return (await query(`SELECT a.id,a.type,a.status,a.source,a.description,a.triggered_at,a.acknowledged_at,a.resolved_at,p.code priority,s.name site_name,e.name employee_name
       FROM alarms a
       LEFT JOIN alarm_priorities p ON p.tenant_id=a.tenant_id AND p.id=a.priority_id
       LEFT JOIN sites s ON s.tenant_id=a.tenant_id AND s.id=a.site_id
       LEFT JOIN employees e ON e.tenant_id=a.tenant_id AND e.id=a.employee_id
-      WHERE a.tenant_id=$1 AND a.triggered_at BETWEEN $2 AND $3 AND ($4::uuid IS NULL OR a.site_id=$4) AND ($5::uuid IS NULL OR a.employee_id=$5)
-      ORDER BY a.triggered_at DESC`,[tenantId,from,to,siteId??null,employeeId??null])).rows;
+      WHERE a.tenant_id=$1 AND a.triggered_at BETWEEN $2 AND $3
+      AND ($6::uuid[] IS NULL OR a.site_id=ANY($6::uuid[]))
+      AND ($4::uuid IS NULL OR a.site_id=$4) AND ($5::uuid IS NULL OR a.employee_id=$5)
+      ORDER BY a.triggered_at DESC`,[tenantId,from,to,siteId??null,employeeId??null,siteScope])).rows;
     case 'incidents':return (await query(`SELECT i.id,i.description,i.status,i.created_at,i.updated_at,p.code priority,s.name site_name,e.name employee_name
       FROM incidents i
       LEFT JOIN alarm_priorities p ON p.tenant_id=i.tenant_id AND p.id=i.priority_id
       LEFT JOIN sites s ON s.tenant_id=i.tenant_id AND s.id=i.site_id
       LEFT JOIN employees e ON e.tenant_id=i.tenant_id AND e.id=i.employee_id
-      WHERE i.tenant_id=$1 AND i.created_at BETWEEN $2 AND $3 AND ($4::uuid IS NULL OR i.site_id=$4) AND ($5::uuid IS NULL OR i.employee_id=$5)
-      ORDER BY i.created_at DESC`,[tenantId,from,to,siteId??null,employeeId??null])).rows;
+      WHERE i.tenant_id=$1 AND i.created_at BETWEEN $2 AND $3
+      AND ($6::uuid[] IS NULL OR i.site_id=ANY($6::uuid[]))
+      AND ($4::uuid IS NULL OR i.site_id=$4) AND ($5::uuid IS NULL OR i.employee_id=$5)
+      ORDER BY i.created_at DESC`,[tenantId,from,to,siteId??null,employeeId??null,siteScope])).rows;
     case 'work-time':return (await query(`SELECT w.id,w.external_id,w.started_at,w.ended_at,w.minutes,w.status,e.name employee_name
       FROM work_time_entries w LEFT JOIN employees e ON e.tenant_id=w.tenant_id AND e.id=w.employee_id WHERE w.tenant_id=$1 AND w.started_at BETWEEN $2 AND $3
-      AND ($4::uuid IS NULL OR w.employee_id=$4) ORDER BY w.started_at DESC`,[tenantId,from,to,employeeId??null])).rows;
+      AND ${employeeScopeClause('w.employee_id','$6',von,bis)} AND ($5::uuid IS NULL OR w.employee_id=$5) ORDER BY w.started_at DESC`,[tenantId,from,to,siteId??null,employeeId??null,siteScope])).rows;
     default:throw Object.assign(new Error('Unbekannter Bericht'),{status:400});
   }
 }
@@ -78,13 +132,27 @@ function csv(rows:Record<string,unknown>[]){
 phase5Router.get('/reports/statistics',requirePermission('reports:read'),async(req,res,next)=>{
   try{
     const {from,to}=range(req);const tenant=req.user!.tenantId;
+    const scopes={
+      alarms:legacyPermissionScope(req,'alarms:read'),
+      incidents:legacyPermissionScope(req,'incidents:read'),
+      patrols:legacyPermissionScope(req,'patrols:read'),
+      work:legacyPermissionScope(req,'timescan:read'),
+      employees:legacyPermissionScope(req,'employees:read'),
+      qualifications:legacyPermissionScope(req,'qualifications:read'),
+      absences:legacyPermissionScope(req,'employees:read'),
+    };
+    /** Ohne Fachrecht bleibt die Sektion null; nie werden fremde Daten eingeblendet. */
+    const runSection=(scope:string[]|null|undefined,text:string,values:unknown[]):Promise<{rows:(Record<string,unknown>|null)[]}>=>{
+      if(scope===undefined)return Promise.resolve({rows:[null]});
+      return query<Record<string,unknown>>(text,values);
+    };
     const [alarms,incidents,patrols,work,employees,qualifications,absences]=await Promise.all([
-      query(`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE status='resolved')::integer resolved,COUNT(*) FILTER(WHERE status IN('open','escalated'))::integer open FROM alarms WHERE tenant_id=$1 AND triggered_at BETWEEN $2 AND $3`,[tenant,from,to]),
-      query(`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE status='completed')::integer completed FROM incidents WHERE tenant_id=$1 AND created_at BETWEEN $2 AND $3`,[tenant,from,to]),
-      query(`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE deviation<>'none')::integer deviations FROM patrol_scans WHERE tenant_id=$1 AND scanned_at BETWEEN $2 AND $3`,[tenant,from,to]),
-      query(`SELECT COALESCE(SUM(minutes),0)::integer minutes,COUNT(*)::integer entries FROM work_time_entries WHERE tenant_id=$1 AND started_at BETWEEN $2 AND $3`,[tenant,from,to]),
-      query(`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE employment_status IN ('active','probation'))::integer active,COUNT(*) FILTER(WHERE employment_status IN ('terminated','archived'))::integer inactive FROM employees WHERE tenant_id=$1`,[tenant]),
-      query(`SELECT COUNT(*)::integer total,
+      runSection(scopes.alarms,`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE status='resolved')::integer resolved,COUNT(*) FILTER(WHERE status IN('open','escalated'))::integer open FROM alarms WHERE tenant_id=$1 AND triggered_at BETWEEN $2 AND $3 AND ($4::uuid[] IS NULL OR site_id=ANY($4::uuid[]))`,[tenant,from,to,scopes.alarms??null]),
+      runSection(scopes.incidents,`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE status='completed')::integer completed FROM incidents WHERE tenant_id=$1 AND created_at BETWEEN $2 AND $3 AND ($4::uuid[] IS NULL OR site_id=ANY($4::uuid[]))`,[tenant,from,to,scopes.incidents??null]),
+      runSection(scopes.patrols,`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE deviation<>'none')::integer deviations FROM patrol_scans WHERE tenant_id=$1 AND scanned_at BETWEEN $2 AND $3 AND ($4::uuid[] IS NULL OR EXISTS (SELECT 1 FROM patrol_routes pr WHERE pr.tenant_id=$1 AND pr.id=route_id AND pr.site_id=ANY($4::uuid[])))`,[tenant,from,to,scopes.patrols??null]),
+      runSection(scopes.work,`SELECT COALESCE(SUM(minutes),0)::integer minutes,COUNT(*)::integer entries FROM work_time_entries WHERE tenant_id=$1 AND started_at BETWEEN $2 AND $3 AND ${employeeScopeClause('employee_id','$4',reportDay('$2'),reportDay('$3'))}`,[tenant,from,to,scopes.work??null]),
+      runSection(scopes.employees,`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE employment_status IN ('active','probation'))::integer active,COUNT(*) FILTER(WHERE employment_status IN ('terminated','archived'))::integer inactive FROM employees WHERE tenant_id=$1 AND ${employeeScopeClause('employees.id','$2',berlinDate,berlinDate)}`,[tenant,scopes.employees??null]),
+      runSection(scopes.qualifications,`SELECT COUNT(*)::integer total,
         COUNT(*) FILTER(WHERE q.status IN ('expired','revoked','invalid') OR q.revoked_at IS NOT NULL
           OR (q.valid_until IS NOT NULL AND q.valid_until<${berlinDate})
           OR (q.valid_from IS NOT NULL AND q.valid_from>${berlinDate}))::integer expired,
@@ -111,10 +179,14 @@ phase5Router.get('/reports/statistics',requirePermission('reports:read'),async(r
           WHERE v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available'
           ORDER BY v.version_no DESC LIMIT 1
         ) dv ON TRUE
-        WHERE q.tenant_id=$1`,[tenant]),
-      query(`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE starts_at<=now() AND ends_at>=now())::integer current FROM employee_absences WHERE tenant_id=$1 AND status IN ('requested','approved')`,[tenant]),
+        WHERE q.tenant_id=$1 AND ${employeeScopeClause('q.employee_id','$2',berlinDate,berlinDate)}`,[tenant,scopes.qualifications??null]),
+      runSection(scopes.absences,`SELECT COUNT(*)::integer total,COUNT(*) FILTER(WHERE starts_at<=now() AND ends_at>=now())::integer current FROM employee_absences WHERE tenant_id=$1 AND status IN ('requested','approved') AND ${employeeScopeClause('employee_id','$2',berlinDate,berlinDate)}`,[tenant,scopes.absences??null]),
     ]);
-    res.json({from,to,alarms:alarms.rows[0],incidents:incidents.rows[0],patrols:patrols.rows[0],work_time:work.rows[0],employees:employees.rows[0],qualifications:qualifications.rows[0],absences:absences.rows[0]});
+    const allScopes=Object.values(scopes).filter((scope):scope is string[]=>Array.isArray(scope)).flat();
+    res.json({from,to,scope:allScopes.length?'site':'tenant',site_count:new Set(allScopes).size,
+      alarms:alarms.rows[0]??null,incidents:incidents.rows[0]??null,patrols:patrols.rows[0]??null,
+      work_time:work.rows[0]??null,employees:employees.rows[0]??null,
+      qualifications:qualifications.rows[0]??null,absences:absences.rows[0]??null});
   }catch(error){next(error);}
 });
 
@@ -194,7 +266,7 @@ phase5Router.get('/reports/center/overview',reportingPermission,async(req,res,ne
   }catch(error){next(error);}
 });
 
-/** Additives Management-Dashboard: 18 definierte KPIs inklusive Vorperiode. */
+/** Additives Management-Dashboard: 26 definierte KPIs inklusive Vorperiode. */
 phase5Router.get('/reports/center/dashboard',reportingPermission,async(req,res,next)=>{
   try{
     const filters=parseReportingFilters(req.query as Record<string,unknown>);
@@ -222,16 +294,29 @@ phase5Router.get('/reports/center/analytics',reportingPermission,async(req,res,n
       run(dataset.siteText,dataset.aggregateValues),
       run(dataset.categoryText,dataset.aggregateValues),
     ]);
+    const bezug=dataset.view==='stichtag'?`zum Stichtag ${filters.asOf}`:'im gewählten Zeitraum';
     const definitions=[
-      {id:'status',title:'Statusverteilung',definition:'Anzahl Datensätze je fachlichem Status im gewählten Zeitraum.'},
-      {id:'day',title:'Tagesverlauf',definition:'Anzahl Datensätze je Kalendertag (Europe/Berlin).'},
-      {id:'week',title:'Wochenverlauf',definition:'Anzahl Datensätze je ISO-Kalenderwoche (Europe/Berlin).'},
-      {id:'site',title:'Objektverteilung',definition:'Anzahl Datensätze je Objekt; ohne Objekt ausgewiesene Datensätze werden gesondert gezählt.'},
-      {id:'category',title:'Kategorien',definition:'Anzahl Datensätze je Fachkategorie aus Typ, Priorität oder Modul.'},
+      {id:'status',title:'Statusverteilung',definition:`Anzahl Datensätze je fachlichem Status ${bezug}.`,
+        hint:(row:{label:string})=>({status:row.label})},
+      {id:'day',title:'Tagesverlauf',definition:`Anzahl Datensätze je Kalendertag (Europe/Berlin) ${bezug}.`,
+        hint:(row:{label:string})=>({from:row.label,to:row.label})},
+      {id:'week',title:'Wochenverlauf',definition:`Anzahl Datensätze je ISO-Kalenderwoche (Europe/Berlin) ${bezug}.`,
+        hint:(row:{label:string})=>reportingIsoWeekRange(row.label)??{} },
+      {id:'site',title:'Objektverteilung',definition:`Anzahl Datensätze je Objekt ${bezug}; ohne Objekt ausgewiesene Datensätze werden gesondert gezählt.`,
+        hint:(row:{label:string;site_id?:string|null})=>row.site_id?{site_id:row.site_id}:{without_site:'true'}},
+      {id:'category',title:'Kategorien',definition:`Anzahl Datensätze je Fachkategorie aus Typ, Priorität oder Modul ${bezug}.`,
+        hint:(row:{label:string})=>({kategorie:row.label})},
     ];
     res.json({
-      module,filters:reportingFilterResponse(filters),time_field:module.time_field,
-      charts:definitions.map((definition,index)=>({...definition,data:charts[index].rows})),
+      module,filters:reportingFilterResponse({...filters,view:dataset.view}),time_field:module.time_field,
+      soon_days:REPORTING_SOON_DAYS,
+      charts:definitions.map((definition,index)=>({
+        id:definition.id,title:definition.title,definition:definition.definition,
+        data:charts[index].rows.map(row=>({
+          label:row.label,value:Number(row.value),
+          drilldown_filter:definition.hint(row as {label:string;site_id?:string|null}),
+        })),
+      })),
     });
   }catch(error){next(error);}
 });
@@ -247,7 +332,7 @@ phase5Router.get('/reports/center/modules/:slug',reportingPermission,async(req,r
       query<{total:number}>(dataset.countText,dataset.countValues),
     ]);
     const total=Number(countResult.rows[0]?.total??0);
-    res.json({module,filters:reportingFilterResponse(filters),total,page:filters.page,page_size:filters.pageSize,
+    res.json({module,filters:reportingFilterResponse({...filters,view:dataset.view}),total,page:filters.page,page_size:filters.pageSize,
       page_count:Math.max(1,Math.ceil(total/filters.pageSize)),rows:result.rows});
   }catch(error){next(error);}
 });
@@ -270,11 +355,21 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
     const truncated=total>rows.length;
     await audit(req,'reporting.center.exported','reporting_module',undefined,{
       module:slug,module_key:module.key,format,count:rows.length,total,truncated,
-      from:filters.from,to:filters.to,site_id:filters.siteId,customer_id:filters.customerId,
-      employee_id:filters.employeeId,search:filters.search,status:filters.status,
+      from:filters.from,to:filters.to,view:dataset.view,as_of:filters.asOf,
+      site_id:filters.siteId,customer_id:filters.customerId,employee_id:filters.employeeId,
+      search:filters.search,status:filters.status,status_zusatz:filters.secondaryStatus,
+      kategorie:filters.category,tag:filters.day,woche:filters.week,
+      ohne_objekt:filters.withoutSite,merkmal:filters.flag,merkmal_zusatz:filters.secondaryFlag,
       scope:siteScope===null?'tenant':'site',site_count:siteScope?.length??0,
     });
-    const filename=safeReportFilename(slug,filters,format);
+    // Dateiname und PDF-Kopf nutzen dieselbe fachlich wirksame Betrachtung wie
+    // die Datensatzabfrage. Ein Stichtagswunsch für ein reines Zeitraummodul
+    // darf weder Dateiname noch Berichtsetikett irreführen.
+    const exportFilters={...filters,view:dataset.view,
+      asOf:dataset.view==='stichtag'?filters.asOf:filters.to,
+      day:dataset.view==='stichtag'?null:filters.day,
+      week:dataset.view==='stichtag'?null:filters.week};
+    const filename=safeReportFilename(slug,exportFilters,format);
     const hinweis=truncated?`Hinweis: Ausgabe gekürzt – ${rows.length} von ${total} Datensätzen.`:'';
     if(format==='csv'){
       return res.set('content-type','text/csv; charset=utf-8').set({
@@ -286,7 +381,7 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
       return res.type('application/pdf').set({
         'content-disposition':`attachment; filename="${filename}"`,
         'x-report-row-count':String(rows.length),'x-report-truncated':String(truncated),
-      }).send(pdfReportLines([...reportPdfLines(module.title,filters,rows),...(hinweis?[hinweis]:[])]));
+      }).send(pdfReportLines([...reportPdfLines(module.title,exportFilters,rows),...(hinweis?[hinweis]:[])]));
     }
     const table=[reportHeaders(rows),...rows.map(row=>[
       row.occurred_at,row.label,row.status,row.site_name??row.site_id??'',
@@ -303,11 +398,19 @@ phase5Router.get('/reports/center/export',reportingPermission,async(req,res,next
 
 phase5Router.get('/reports/:kind',requirePermission('reports:read'),async(req,res,next)=>{
   try{
-    const kind=String(req.params.kind);const {from,to}=range(req);
+    const kind=String(req.params.kind);
+    const permission=LEGACY_REPORT_PERMISSIONS[kind];
+    if(!permission)throw Object.assign(new Error('Unbekannter Bericht'),{status:400});
+    const siteScope=requireLegacyPermission(req,permission);
+    const {from,to}=range(req);
     const filters=z.object({site_id:uuid.optional(),employee_id:uuid.optional()}).safeParse(req.query);
     if(!filters.success)return res.status(400).json({error:'Ungültiger Berichtsfilter'});
-    const rows=await reportRows(kind,req.user!.tenantId,from,to,filters.data.site_id,filters.data.employee_id) as Record<string,unknown>[];
-    const format=req.query.format==='pdf'?'pdf':req.query.format==='json'?'json':'csv';await audit(req,'report.exported',kind,undefined,{format,count:rows.length});
+    await assertLegacyIdScope(req,siteScope,filters.data.site_id,filters.data.employee_id,from,to);
+    const rows=await reportRows(kind,req.user!.tenantId,from,to,filters.data.site_id,filters.data.employee_id,siteScope) as Record<string,unknown>[];
+    const format=req.query.format==='pdf'?'pdf':req.query.format==='json'?'json':'csv';
+    await audit(req,'report.exported',kind,undefined,{format,count:rows.length,
+      scope:siteScope===null?'tenant':'site',site_count:siteScope?.length??0,
+      site_id:filters.data.site_id??null,employee_id:filters.data.employee_id??null});
     if(format==='json')return res.json(rows);
     const output=csv(rows);
     if(format==='csv')return res.type('text/csv').set('content-disposition',`attachment; filename="${kind}-bericht.csv"`).send(output);

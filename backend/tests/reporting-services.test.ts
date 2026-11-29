@@ -106,11 +106,77 @@ describe('reporting services',()=>{
       statuses:{unbesetzt:2,besetzt:8,approved:10,open:3,gueltig:10,done:4},
     }]});
     const dashboard=await reportingDashboard(filters,'11111111-1111-4111-8111-111111111111',null,false,run);
-    expect(dashboard.kpis).toHaveLength(18);
+    expect(dashboard.kpis).toHaveLength(26);
     expect(dashboard.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
     const staffQuote=dashboard.kpis.find(kpi=>kpi.id==='besetzungsquote');
     expect(staffQuote).toMatchObject({value:80,unit:'%',module:'schedule',trend:'flat'});
     expect(staffQuote?.drilldown).toContain('/reports/center/modules/schedule');
+    expect(staffQuote?.drilldown_hinweis).toContain('Verhältnis');
     expect(dashboard.kpis.every(kpi=>kpi.definition.length>20&&Boolean(kpi.module_title))).toBe(true);
+  });
+
+  it('hält Stichtags-Fristen unabhängig vom historischen Berichtszeitraum und überträgt vollständige Drilldowns',async()=>{
+    const run=async(sql:string)=>({rows:[
+      sql.includes("'2026-11-30'::date")&&sql.includes('FROM employee_qualifications')
+        ?{total:20,metric_soon:3,statuses:{gueltig:12,bald_faellig:3}}
+        :sql.includes("'2026-10-31'::date")&&sql.includes('FROM employee_qualifications')
+          ?{total:20,metric_soon:4,statuses:{gueltig:12,bald_faellig:4}}
+          :sql.includes("'2026-11-30'::date")&&sql.includes('FROM dms_documents')
+            ?{total:9,metric_soon:2,statuses:{aktiv:7,bald_faellig:2}}
+            :sql.includes("'2026-11-30'::date")&&sql.includes('FROM keys')
+              ?{total:11,statuses:{issued:3,overdue:1,available:5,blocked:1,deactivated:1},flag_vermisst:1}
+              :{total:50,metric_sum:60,statuses:{open:2,acknowledged:1,escalated:1,issued:3,overdue:1}},
+    ]});
+    const current=parseReportingFilters({from:'2026-11-01',to:'2026-11-30',as_of:'2026-11-30'});
+    const historical=parseReportingFilters({from:'2020-01-01',to:'2020-01-31',as_of:'2026-11-30'});
+    const tenant='11111111-1111-4111-8111-111111111111';
+    const [now,then]=await Promise.all([
+      reportingDashboard(current,tenant,null,false,run),
+      reportingDashboard(historical,tenant,null,false,run),
+    ]);
+    const ids=['qualifikationen_30_tage','fristen_30_tage','schluessel_gesamt','schluessel_ausgegeben','schluessel_ueberfaellig','schluessel_vermisst'];
+    for(const id of ids){
+      const a=now.kpis.find(kpi=>kpi.id===id);
+      const b=then.kpis.find(kpi=>kpi.id===id);
+      expect(a?.value).toBe(b?.value);
+      expect(a?.basis).toBe('stichtag');
+      const drilldown=new URLSearchParams((a?.drilldown??'').split('?')[1]);
+      expect(drilldown.get('view')).toBe('stichtag');
+      expect(drilldown.get('as_of')).toBe('2026-11-30');
+    }
+    const issued=now.kpis.find(kpi=>kpi.id==='schluessel_ausgegeben');
+    expect(new URLSearchParams((issued?.drilldown??'').split('?')[1]).get('status_zusatz')).toBe('issued,overdue');
+    const alarms=now.kpis.find(kpi=>kpi.id==='alarme_offen');
+    expect(new URLSearchParams((alarms?.drilldown??'').split('?')[1]).get('status_zusatz')).toBe('open,acknowledged,escalated');
+    const deadline=now.kpis.find(kpi=>kpi.id==='qualifikationen_30_tage');
+    expect(deadline).toMatchObject({value:3,previous_value:4,soon_days:30,trend:'down',bewertung:'verbesserung'});
+    expect(deadline?.drilldown).toContain('status=bald+faellig');
+  });
+
+  it('validiert und übernimmt erweiterte Drilldown-Filter',()=>{
+    expect(parseReportingFilters({view:'stichtag',as_of:'2026-11-30',status:'approved',status_zusatz:'issued,overdue',
+      kategorie:'Hauptschlüssel',tag:'2026-11-20',woche:'2026-I48',merkmal:'vermisst',ohne_objekt:'true'}))
+      .toMatchObject({view:'stichtag',asOf:'2026-11-30',secondaryStatus:'issued,overdue',category:'Hauptschlüssel',
+        day:'2026-11-20',week:'2026-I48',flag:'vermisst',withoutSite:true});
+    expect(()=>parseReportingFilters({view:'unbekannt'})).toThrow('Ungültige Betrachtung');
+    expect(()=>parseReportingFilters({as_of:'2026-02-30'})).toThrow('Ungültiger Stichtag');
+    expect(parseReportingFilters({woche:'2026-I01'})).toMatchObject({week:'2026-I01'});
+    expect(()=>parseReportingFilters({woche:'2026-I99'})).toThrow('Ungültiger Filter woche');
+    expect(()=>parseReportingFilters({woche:'2027-I53'})).toThrow('Ungültiger Filter woche');
+    expect(()=>parseReportingFilters({status_zusatz:'open,,closed'})).toThrow('Ungültiger Filter status_zusatz');
+    expect(()=>parseReportingFilters({site_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ohne_objekt:'true'}))
+      .toThrow('schließen sich aus');
+  });
+
+  it('benutzt für Stichtagsansichten nur echte Bestandsabfragen',()=>{
+    const filters=parseReportingFilters({from:'2026-11-01',to:'2026-11-30',view:'stichtag',as_of:'2026-11-30'});
+    for(const slug of ['qualifications','retention','keys'] as const){
+      const dataset=reportingQuery(slug,'11111111-1111-4111-8111-111111111111',filters,null);
+      expect(dataset.view).toBe('stichtag');
+      expect(dataset.text).toContain("'2026-11-30'::date");
+    }
+    const periodOnly=reportingQuery('documents','11111111-1111-4111-8111-111111111111',filters,null);
+    expect(periodOnly.view).toBe('zeitraum');
+    expect(periodOnly.text).not.toContain("'2026-11-30'::date");
   });
 });

@@ -8,7 +8,7 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({query:queryMock,withTransacti
 jest.unstable_mockModule('../src/services/timescan.js',()=>({createTimeScanAdapter:jest.fn(()=>({listWorkTimes}))}));
 const {app}=await import('../src/app.js');
 const result=(rows:unknown[],rowCount=rows.length)=>({rows,rowCount} as unknown as QueryResult);
-const domainReads=['scheduling:read','qualifications:read','dms:read','keys:read','handover:read','devices:read','incidents:read','alarms:read','customers:read','timescan:read','operations_measures:read'];
+const domainReads=['scheduling:read','qualifications:read','dms:read','keys:read','handover:read','devices:read','incidents:read','alarms:read','patrols:read','customers:read','timescan:read','operations_measures:read','employees:read','sites:read'];
 const user={id:'00000000-0000-0000-0000-000000000001',tenantId:'00000000-0000-0000-0000-000000000010',email:'admin@example.com',role:'admin',permissions:['reports:read','timescan:read','timescan:write','audit:read','privacy:write','backup:read','backup:manage','providers:read','settings:read','settings:write',...domainReads]};
 const session={...user,session_id:'session-1',csrf_token:'csrf-value',expires_at:'2099-01-01'};
 const csrf={Cookie:['securityops_session=session-1','securityops_csrf=csrf-value'],'x-csrf-token':'csrf-value'};
@@ -33,6 +33,9 @@ describe('phase 5 reporting',()=>{
     expect(qualificationCall?.[0]).toContain("d.document_status='active'");
     expect(qualificationCall?.[0]).toContain('dv.lifecycle_state=\'available\'');
     expect(qualificationCall?.[0]).toContain('evidence_problems');
+    const workCall=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM work_time_entries'));
+    expect(workCall?.[0]).toContain("ea.starts_on<=($3::timestamptz AT TIME ZONE 'Europe/Berlin')::date");
+    expect(workCall?.[0]).toContain("ea.ends_on>=($2::timestamptz AT TIME ZONE 'Europe/Berlin')::date");
   });
 
   it('exports a tenant-scoped employee report',async()=>{
@@ -75,6 +78,55 @@ describe('phase 5 reporting',()=>{
     expect(xrefOffset).toBeGreaterThan(0);
     expect(pdf.slice(xrefOffset,xrefOffset+4)).toBe('xref');
     expect(pdf).toMatch(/\d{10} 00000 n/);
+  });
+
+  it('liefert Statistik-Sektionen nur mit dem jeweiligen Fachrecht',async()=>{
+    const limited={...session,permissions:['reports:read','alarms:read']};
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([limited]);
+      if(sql.includes('FROM alarms'))return result([{total:2,resolved:1,open:1}]);
+      return result([]);
+    });
+    const response=await request(app).get('/api/v1/reports/statistics?from=2026-11-01&to=2026-11-30').set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.body.alarms).toMatchObject({total:2,open:1});
+    expect(response.body.incidents).toBeNull();
+    expect(response.body.qualifications).toBeNull();
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('FROM incidents'))).toBe(false);
+  });
+
+  it('verlangt für Legacy-Exporte das Fachrecht und weist fremde Objekt-IDs ab',async()=>{
+    const limited={...session,permissions:['reports:read']};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([limited]):result([]));
+    const denied=await request(app).get('/api/v1/reports/alarms?format=csv').set('Cookie',csrf.Cookie);
+    expect(denied.status).toBe(403);
+
+    const siteId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const otherSite='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const siteUser={...session,site_ids:[siteId],permission_grants:[
+      {code:'reports:read',scope:'tenant'},{code:'alarms:read',scope:'site'}],permissions:[]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([siteUser]):result([]));
+    const foreign=await request(app).get(`/api/v1/reports/alarms?site_id=${otherSite}`).set('Cookie',csrf.Cookie);
+    expect(foreign.status).toBe(403);
+    const scoped=await request(app).get(`/api/v1/reports/alarms?site_id=${siteId}`).set('Cookie',csrf.Cookie);
+    expect(scoped.status).toBe(200);
+    const alarmsCall=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM alarms a'));
+    expect((alarmsCall?.[1] as unknown[]|undefined)?.[5]).toEqual([siteId]);
+  });
+
+  it('begrenzt Legacy-Mitarbeiterzugriffe auf im Berichtszeitraum gültige Zuordnungen',async()=>{
+    const siteId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const employeeId='00000000-0000-4000-8000-000000000009';
+    const siteUser={...session,site_ids:[siteId],permission_grants:[
+      {code:'reports:read',scope:'tenant'},{code:'employees:read',scope:'site'}],permissions:[]};
+    queryMock.mockImplementation(async(sql:string)=>sql.includes('FROM sessions')?result([siteUser]):result([]));
+    const response=await request(app)
+      .get(`/api/v1/reports/employees?from=2026-11-01&to=2026-11-30&employee_id=${employeeId}`)
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(403);
+    const assignmentCall=queryMock.mock.calls.find(([sql])=>String(sql).includes('FROM employee_object_assignments'));
+    expect(String(assignmentCall?.[0])).toContain("starts_on<=($5::timestamptz AT TIME ZONE 'Europe/Berlin')::date");
+    expect(String(assignmentCall?.[0])).toContain("ends_on>=($4::timestamptz AT TIME ZONE 'Europe/Berlin')::date");
   });
 });
 
@@ -204,7 +256,7 @@ describe('reporting center',()=>{
       .get('/api/v1/reports/center/dashboard?from=2026-11-01&to=2026-11-30')
       .set('Cookie',csrf.Cookie);
     expect(response.status).toBe(200);
-    expect(response.body.kpis).toHaveLength(18);
+    expect(response.body.kpis).toHaveLength(26);
     expect(response.body.comparison).toMatchObject({from:'2026-10-02',to:'2026-10-31',label:'Vorperiode'});
     expect(response.body.kpis[0]).toMatchObject({definition:expect.any(String),module:'schedule',drilldown:expect.stringContaining('/reports/center/modules/schedule')});
   });
@@ -242,6 +294,23 @@ describe('reporting center',()=>{
     expect(details).toMatchObject({status:'approved',truncated:true,count:1,total:2});
   });
 
+  it('benennt periodenpflichtige Exporte trotz Stichtagswunsch korrekt',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes('SELECT COUNT(*)::integer AS total'))return result([{total:1}]);
+      if(sql.includes('INSERT INTO audit_events'))return result([{id:'audit-1'}]);
+      return result([reportingRow]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/export?module=documents&format=csv&from=2026-11-01&to=2026-11-30&view=stichtag&as_of=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    expect(response.headers['content-disposition']).toContain('reporting-documents-2026-11-01-bis-2026-11-30.csv');
+    const auditCall=queryMock.mock.calls.find(([sql,values])=>
+      String(sql).includes('INSERT INTO audit_events')&&String(values).includes('reporting.center.exported'));
+    expect((auditCall?.[1] as unknown[]|undefined)?.[5]).toMatchObject({view:'zeitraum',as_of:'2026-11-30'});
+  });
+
   it('rejects unknown modules, formats, dates and site UUIDs',async()=>{
     queryMock.mockImplementation(async(sql:string)=>sessionQuery(sql)??result([]));
     const paths=[
@@ -254,6 +323,69 @@ describe('reporting center',()=>{
       const response=await request(app).get(path).set('Cookie',csrf.Cookie);
       expect(response.status).toBe(400);
     }
+  });
+
+  it('weist Stichtags-Kennzahlen mit vollständiger Transparenz und Drilldown aus',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes("'2026-11-30'::date")&&sql.includes('FROM employee_qualifications')){
+        return result([{total:20,metric_soon:3,statuses:{gueltig:12,bald_faellig:3}}]);
+      }
+      return result([{total:0,metric_sum:0,statuses:{}}]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/dashboard?from=2026-11-01&to=2026-11-30&as_of=2026-11-30&status=approved')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    const kpi=response.body.kpis.find((entry:{id:string})=>entry.id==='qualifikationen_30_tage');
+    expect(kpi).toMatchObject({basis:'stichtag',soon_days:30,value:3,unit:'Nachweise'});
+    expect(kpi.definition).toContain('30 Tage');
+    expect(kpi.calculation).toContain('Stichtag 2026-11-30');
+    expect(kpi.reference).toContain('Stichtag 2026-11-30');
+    expect(kpi.data_scope).toContain('employee_qualifications');
+    expect(kpi.permission_note).toContain('qualifications:read');
+    const params=new URLSearchParams(kpi.drilldown.split('?')[1]);
+    expect(params.get('view')).toBe('stichtag');
+    expect(params.get('as_of')).toBe('2026-11-30');
+    expect(params.get('status')).toBe('approved');
+    expect(params.get('status_zusatz')).toBe('bald faellig');
+    expect(response.body.stichtag_comparison).toMatchObject({as_of:'2026-10-31',label:'Stichtag am Ende der Vorperiode'});
+  });
+
+  it('beschränkt Stichtagsansichten auf Module mit echter Bestandsabfrage',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>sessionQuery(sql)??result([]));
+    const snapshot=await request(app)
+      .get('/api/v1/reports/center/modules/keys?view=stichtag&as_of=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.body.filters.view).toBe('stichtag');
+    const call=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH normalized'));
+    expect(String(call?.[0])).toContain("'2026-11-30'::date");
+
+    queryMock.mockReset();
+    queryMock.mockImplementation(async(sql:string)=>sessionQuery(sql)??result([]));
+    const period=await request(app)
+      .get('/api/v1/reports/center/modules/documents?view=stichtag&as_of=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(period.status).toBe(200);
+    expect(period.body.filters.view).toBe('zeitraum');
+  });
+
+  it('enthält alle Drilldown-Hinweise der Diagramme',async()=>{
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([session]);
+      if(sql.includes('GROUP BY'))return result([{label:'approved',value:2,site_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}]);
+      return result([]);
+    });
+    const response=await request(app)
+      .get('/api/v1/reports/center/analytics?module=documents&from=2026-11-01&to=2026-11-30')
+      .set('Cookie',csrf.Cookie);
+    expect(response.status).toBe(200);
+    const hints=response.body.charts.map((chart:{id:string;data:{drilldown_filter:Record<string,unknown>}[]})=>[chart.id,chart.data[0]?.drilldown_filter]);
+    expect(Object.fromEntries(hints)).toEqual(expect.objectContaining({
+      status:{status:'approved'},day:{from:'approved',to:'approved'},
+      site:{site_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'},category:{kategorie:'approved'},
+    }));
   });
 });
 

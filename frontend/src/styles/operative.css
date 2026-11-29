@@ -29,7 +29,8 @@
 .ops-page h3,.ops-page h4{margin:0;color:var(--ops-text)!important}
 .ops-page p,.ops-page label,.ops-page li,.ops-page small,.ops-page td,.ops-page th,.ops-page dt,.ops-page dd{color:var(--ops-muted)}
 .ops-page a{color:var(--ops-accent)}
-.ops-page button{background:var(--ops-accent);color:#fff;border:1px solid transparent;border-radius:7px;padding:8px 12px;min-height:36px;font-weight:700}
+.ops-page button{background:#1f5fbf;color:#fff;border:1px solid transparent;border-radius:7px;padding:8px 12px;min-height:36px;font-weight:700}
+.theme-dark .ops-page button:not(.ops-secondary):not(.ops-danger):not(.ops-kpi-button):not(.ops-chart-row){background:#5da1ff;color:#0b1d35}
 .ops-page button:hover:not(:disabled){filter:brightness(1.08)}
 .ops-page button:disabled{opacity:.5;cursor:not-allowed}
 .ops-page button.ops-secondary,.ops-page .ops-secondary{background:var(--ops-panel-strong);color:var(--ops-text);border-color:var(--ops-border)}
@@ -77,18 +78,23 @@
 
 /* Reporting-Dashboard: KPI-Kacheln und Balkendiagramme */
 .ops-kpis-dashboard{grid-template-columns:repeat(auto-fit,minmax(215px,1fr))}
-.ops-kpi-button{text-align:left;cursor:pointer;font:inherit;color:var(--ops-text);background:var(--ops-panel-strong);border:1px solid var(--ops-border);border-radius:10px;padding:14px;min-height:160px}
-.ops-kpi-button:hover,.ops-kpi-button:focus-visible{border-color:var(--ops-accent);outline:2px solid transparent}
-.ops-kpi-button small{font-size:.74rem;color:var(--ops-muted)}
+.ops-kpi-button{text-align:left;cursor:pointer;font:inherit;color:var(--ops-text);background:var(--ops-panel-strong);border:1px solid var(--ops-border);border-radius:10px;padding:14px;min-height:160px;height:auto}
+.ops-kpi-button:hover,.ops-kpi-button:focus-visible{border-color:var(--ops-accent)}
+.ops-kpi-button:focus-visible{outline:2px solid var(--ops-accent);outline-offset:2px}
+.ops-page button.ops-kpi-button{background:var(--ops-panel-strong);color:var(--ops-text)}
+.ops-page button.ops-kpi-button span,.ops-page button.ops-kpi-button strong,.ops-page button.ops-kpi-button small{color:var(--ops-text)}
+.ops-kpi-button small{font-size:.74rem}
 .ops-kpi-button strong small{font-size:.72rem;font-weight:700}
 .ops-kpi-verbesserung{border-left:4px solid var(--ops-good)}
 .ops-kpi-verschlechterung{border-left:4px solid var(--ops-critical)}
 .ops-kpi-trend{font-weight:700}
 .ops-definition{font-size:.7rem!important;line-height:1.35;overflow-wrap:anywhere}
-.ops-chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.ops-chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
 .ops-chart{display:grid;gap:6px}
-.ops-chart-row{display:grid;grid-template-columns:minmax(80px,1fr) minmax(60px,2fr) auto;align-items:center;gap:8px;width:100%;background:transparent;border:0;border-bottom:1px solid var(--ops-border);color:var(--ops-text);cursor:pointer;padding:5px 2px;text-align:left;font-size:.76rem;border-radius:0}
-.ops-chart-row:hover,.ops-chart-row:focus-visible{background:var(--ops-panel);outline:1px solid var(--ops-accent)}
+.ops-chart-list{max-height:320px;overflow:auto}
+.ops-page button.ops-chart-row{display:grid;grid-template-columns:minmax(80px,1fr) minmax(60px,2fr) auto;align-items:center;gap:8px;width:100%;background:transparent;border:0;border-bottom:1px solid var(--ops-border);color:var(--ops-text);cursor:pointer;padding:5px 2px;text-align:left;font-size:.76rem;border-radius:0}
+.ops-chart-row:hover,.ops-chart-row:focus-visible{background:var(--ops-panel)}
+.ops-chart-row:focus-visible{outline:2px solid var(--ops-accent);outline-offset:-2px}
 .ops-chart-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ops-chart-track{display:block;height:9px;background:var(--ops-panel);border-radius:999px;overflow:hidden}
 .ops-chart-bar{display:block;height:100%;background:var(--ops-accent);border-radius:999px}
@@ -171,6 +177,10 @@
 .ops-history time{display:block;font-size:.74rem;color:var(--ops-muted)}
 .ops-lock{font-size:.78rem;color:var(--ops-warning)!important}
 
+@media(max-width:600px){
+  .ops-chart-grid,.ops-kpis-dashboard{grid-template-columns:1fr}
+  .ops-chart-label{white-space:normal;overflow:visible;text-overflow:clip}
+}
 @media(max-width:760px){
   .ops-head{align-items:flex-start}
   .ops-filters{grid-template-columns:1fr}

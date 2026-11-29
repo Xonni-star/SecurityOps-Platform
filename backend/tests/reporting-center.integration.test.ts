@@ -17,6 +17,7 @@ type Seed={
 describePostgres('PostgreSQL Reporting-Zentrum Fachkorrektheit',()=>{
   let pool:pg.Pool;
   let seed:Seed;
+  const facts:Record<string,string>={};
 
   beforeAll(async()=>{
     if(!databaseUrl)throw new Error('POSTGRES_TEST_DATABASE_URL is required');
@@ -69,6 +70,99 @@ describePostgres('PostgreSQL Reporting-Zentrum Fachkorrektheit',()=>{
           (SELECT id FROM shift) AS shift_id,(SELECT id FROM alarm) AS alarm_id,(SELECT id FROM incident) AS incident_id
       `,[suffix,`reporting-${suffix}@example.invalid`,`token-${suffix}`,`csrf-${suffix}`,`employee-a-${suffix}@example.invalid`,`employee-b-${suffix}@example.invalid`,`Alarm ${suffix}`]);
       seed=result.rows[0];
+      const user=await client.query<{id:string}>('SELECT id FROM users WHERE tenant_id=$1 LIMIT 1',[seed.tenant_a]);
+      const userId=user.rows[0].id;
+      const catalog=await client.query<{id:string}>(`INSERT INTO qualification_catalog
+        (tenant_id,code,name,active,required_document_type) VALUES ($1,$2,$3,true,'Nachweis') RETURNING id`,
+        [seed.tenant_a,`reporting-nachweis-${suffix}`,'Reporting Nachweisqualifikation']);
+      facts.catalogId=catalog.rows[0].id;
+      const qualificationCodes=[
+        ['plus30','2026-12-30',null,null],
+        ['plus14','2026-12-14',null,null],
+        ['morgen','2026-12-01',null,null],
+        ['heute','2026-11-30',null,null],
+        ['gestern','2026-11-29',null,null],
+        ['minus90','2026-09-01',null,null],
+        ['ohneDatum',null,null,null],
+        ['widerrufen','2026-12-20','revoked',null],
+        ['nochNichtGueltig','2026-12-20','valid','2026-12-01'],
+        ['nachweisFehlt','2026-12-10','valid','2026-01-01'],
+      ] as const;
+      for(const [name,validUntil,status,validFrom] of qualificationCodes){
+        const inserted=await client.query<{id:string}>(`INSERT INTO employee_qualifications
+          (tenant_id,employee_id,code,valid_from,valid_until,status,catalog_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[
+          seed.tenant_a,seed.employee_a,`reporting-${name}-${suffix}`,validFrom??'2026-01-01',
+          validUntil,status??'valid',name==='nachweisFehlt'?facts.catalogId:null,
+        ]);
+        facts[name]=inserted.rows[0].id;
+      }
+      for(const [name,validUntil] of [
+        ['plus30','2026-12-30'],['plus14','2026-12-14'],['morgen','2026-12-01'],
+        ['heute','2026-11-30'],['gestern','2026-11-29'],['minus90','2026-09-01'],['ohneDatum',null],
+      ] as const){
+        const inserted=await client.query<{id:string}>(`INSERT INTO dms_documents
+          (tenant_id,title,created_by,created_session_id,valid_from,valid_until)
+          VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,[
+          seed.tenant_a,`Frist ${name} ${suffix}`,userId,
+          (await client.query<{id:string}>('SELECT id FROM sessions WHERE tenant_id=$1 LIMIT 1',[seed.tenant_a])).rows[0].id,
+          '2026-01-01',validUntil,
+        ]);
+        facts[`frist-${name}`]=inserted.rows[0].id;
+      }
+      const sessionId=(await client.query<{id:string}>('SELECT id FROM sessions WHERE tenant_id=$1 LIMIT 1',[seed.tenant_a])).rows[0].id;
+      const keySpecs=[
+        ['ueberfaelligBerlin','issued','2026-11-30T22:30:00Z',null,null],
+        ['faelligNaechsterTag','issued','2026-11-30T23:30:00Z',null,null],
+        ['ohneHalter','issued',null,null,null],
+        ['mitHalter','issued',null,seed.employee_a,null],
+        ['defektRueckabe','available',null,null,null],
+        ['defektInventur','available',null,null,null],
+        ['defektUeberschrieben','available',null,null,null],
+        ['defektLeereInventur','available',null,null,null],
+        ['vermisstMeldung','available',null,null,null],
+        ['vermisstInventur','available',null,null,null],
+        ['blockiert','blocked',null,null,null],
+        ['deaktiviert','deactivated',null,null,null],
+        ['verfuegbar','available',null,null,seed.employee_a],
+      ] as const;
+      for(const [name,status,dueAt,holderEmployeeId,responsibleEmployeeId] of keySpecs){
+        const inserted=await client.query<{id:string}>(`INSERT INTO keys
+          (tenant_id,site_id,key_code,label,status,due_at,holder_employee_id,responsible_employee_id,created_by,created_session_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,[
+          seed.tenant_a,seed.site_a,`reporting-${name}-${suffix}`,`reporting-${name}-${suffix}`,
+          status,dueAt,holderEmployeeId,responsibleEmployeeId,userId,sessionId,
+        ]);
+        facts[`key-${name}`]=inserted.rows[0].id;
+      }
+      for(const [name,condition,createdAt] of [
+        ['defektRueckabe','nonfunctional','2026-11-10T10:00:00Z'],
+        ['defektInventur','good','2026-11-10T10:00:00Z'],
+        ['defektUeberschrieben','good','2026-11-20T10:00:00Z'],
+        ['defektLeereInventur','nonfunctional','2026-11-10T10:00:00Z'],
+      ] as const){
+        await client.query(`INSERT INTO key_receipts(tenant_id,key_id,kind,condition,actor_user_id,created_at)
+          VALUES ($1,$2,'return',$3,$4,$5)`,[seed.tenant_a,facts[`key-${name}`],condition,userId,createdAt]);
+      }
+      await client.query(`INSERT INTO key_loss_reports(tenant_id,key_id,lost_at,reported_at,reporter_name,created_by)
+        VALUES ($1,$2,'2026-11-20T10:00:00Z','2026-11-20T11:00:00Z','Pruefer',$3)`,
+        [seed.tenant_a,facts['key-vermisstMeldung'],userId]);
+      const oldCheck=await client.query<{id:string}>(`INSERT INTO key_inventory_checks(tenant_id,site_id,checked_at,checker_name,created_by)
+        VALUES ($1,$2,'2026-11-10T10:00:00Z','Pruefer',$3) RETURNING id`,[seed.tenant_a,seed.site_a,userId]);
+      await client.query(`INSERT INTO key_inventory_check_items
+        (tenant_id,check_id,key_id,expected_present,found,actual_condition)
+        VALUES ($1,$2,$3,true,true,'nonfunctional')`,[seed.tenant_a,oldCheck.rows[0].id,facts['key-defektUeberschrieben']]);
+      const currentCheck=await client.query<{id:string}>(`INSERT INTO key_inventory_checks(tenant_id,site_id,checked_at,checker_name,created_by)
+        VALUES ($1,$2,'2026-11-20T10:00:00Z','Pruefer',$3) RETURNING id`,[seed.tenant_a,seed.site_a,userId]);
+      for(const [name,expected,found,condition] of [
+        ['defektInventur',true,true,'nonfunctional'],
+        ['vermisstInventur',true,false,null],
+        ['defektLeereInventur',true,true,null],
+      ] as const){
+        await client.query(`INSERT INTO key_inventory_check_items
+          (tenant_id,check_id,key_id,expected_present,found,actual_condition)
+          VALUES ($1,$2,$3,$4,$5,$6)`,[seed.tenant_a,currentCheck.rows[0].id,facts[`key-${name}`],expected,found,condition]);
+      }
     }finally{client.release();}
   });
 
@@ -79,6 +173,17 @@ describePostgres('PostgreSQL Reporting-Zentrum Fachkorrektheit',()=>{
     const dataset=reportingQuery(slug,seed.tenant_a,parsed,null);
     const result=await pool.query(dataset.text,dataset.values);
     return result.rows;
+  }
+
+  async function stichtag(slug:'qualifications'|'retention'|'keys',asOf:string,period:Record<string,string>={},extra:Record<string,unknown>={}){
+    const parsed=parseReportingFilters({...extra,from:period.from??'2020-01-01',to:period.to??'2020-01-31',
+      view:'stichtag',as_of:asOf,page_size:'500'});
+    const dataset=reportingQuery(slug,seed.tenant_a,parsed,null);
+    return (await pool.query(dataset.text,dataset.values)).rows;
+  }
+
+  function byId(result:unknown[],id:string):Record<string,any>|undefined{
+    return result.find(row=>(row as Record<string,unknown>).id===id) as Record<string,any>|undefined;
   }
 
   it('löst den Kundenfilter zeitlich gültig über die Objektbeziehung auf',async()=>{
@@ -131,5 +236,73 @@ describePostgres('PostgreSQL Reporting-Zentrum Fachkorrektheit',()=>{
     const denied=reportingQuery('alarms',seed.tenant_a,scoped,[seed.site_b]);
     expect((await pool.query(allowed.text,allowed.values)).rows.map((row:{id:string})=>row.id)).toContain(seed.alarm_id);
     expect((await pool.query(denied.text,denied.values)).rows.map((row:{id:string})=>row.id)).not.toContain(seed.alarm_id);
+  });
+
+  it('bewertet Qualifikationsfristen am Stichtag unabhängig vom Berichtszeitraum',async()=>{
+    const current=await stichtag('qualifications','2026-11-30');
+    const historical=await stichtag('qualifications','2026-11-30',{from:'2019-01-01',to:'2019-01-31'});
+    const expected:Record<string,string>={
+      plus30:'bald faellig',plus14:'bald faellig',morgen:'bald faellig',heute:'bald faellig',
+      gestern:'abgelaufen',minus90:'abgelaufen',ohneDatum:'ungueltig',
+      widerrufen:'widerrufen',nochNichtGueltig:'noch_nicht_gueltig',nachweisFehlt:'nachweis_fehlt',
+    };
+    for(const [name,status] of Object.entries(expected)){
+      expect(byId(current,facts[name])?.status).toBe(status);
+      expect(byId(historical,facts[name])?.status).toBe(status);
+    }
+    expect(byId(current,facts.plus30)?.metric).toBe(30);
+    expect(byId(current,facts.plus14)?.metric).toBe(14);
+    expect(byId(current,facts.morgen)?.metric).toBe(1);
+    expect(byId(current,facts.heute)?.metric).toBe(0);
+    for(const name of ['gestern','minus90','ohneDatum','widerrufen','nochNichtGueltig','nachweisFehlt']){
+      expect(byId(current,facts[name])?.metric).toBeNull();
+    }
+    const periodOnly=parseReportingFilters({from:'2020-01-01',to:'2020-01-31'});
+    const dataset=reportingQuery('qualifications',seed.tenant_a,periodOnly,null);
+    const seededIds=new Set(Object.values(facts));
+    expect((await pool.query(dataset.text,dataset.values)).rows.filter(row=>seededIds.has(row.id))).toHaveLength(0);
+  });
+
+  it('lässt Tages- und Wochen-Drilldowns die Stichtagsbewertung unberührt',async()=>{
+    const current=await stichtag('qualifications','2026-11-30',{}, {tag:'2020-01-15',woche:'2020-I03'});
+    expect(byId(current,facts.plus30)?.status).toBe('bald faellig');
+    expect(byId(current,facts.gestern)?.status).toBe('abgelaufen');
+    expect(byId(current,facts.ohneDatum)?.status).toBe('ungueltig');
+    expect(byId(current,facts.plus30)?.metric).toBe(30);
+  });
+
+  it('bewertet Dokumentenfristen mit derselben 30-Tage-Schwelle',async()=>{
+    const current=await stichtag('retention','2026-11-30');
+    expect(byId(current,facts['frist-plus30'])?.status).toBe('bald faellig');
+    expect(byId(current,facts['frist-plus14'])?.status).toBe('bald faellig');
+    expect(byId(current,facts['frist-morgen'])?.status).toBe('bald faellig');
+    expect(byId(current,facts['frist-heute'])?.status).toBe('bald faellig');
+    expect(byId(current,facts['frist-gestern'])?.status).toBe('ueberfaellig');
+    expect(byId(current,facts['frist-minus90'])?.status).toBe('ueberfaellig');
+    expect(byId(current,facts['frist-ohneDatum'])).toBeUndefined();
+  });
+
+  it('bildet den echten Schlüsselbestand mit Zustand, Halter und Verlust ab',async()=>{
+    const current=await stichtag('keys','2026-11-30');
+    const status=(name:string)=>byId(current,facts[`key-${name}`])?.status;
+    const flag=(name:string,key:string)=>byId(current,facts[`key-${name}`])?.[key];
+    expect(status('ueberfaelligBerlin')).toBe('overdue');
+    expect(status('faelligNaechsterTag')).toBe('issued');
+    expect(status('ohneHalter')).toBe('issued');
+    expect(flag('ohneHalter','flag_ohne_halter')).toBe(true);
+    expect(flag('mitHalter','flag_ohne_halter')).toBe(false);
+    expect(byId(current,facts['key-mitHalter'])?.employee_id).toBe(seed.employee_a);
+    expect(flag('defektRueckabe','flag_defekt')).toBe(true);
+    expect(flag('defektInventur','flag_defekt')).toBe(true);
+    expect(flag('defektUeberschrieben','flag_defekt')).toBe(false);
+    expect(flag('defektLeereInventur','flag_defekt')).toBe(false);
+    expect(flag('verfuegbar','flag_defekt')).toBe(false);
+    expect(flag('vermisstMeldung','flag_vermisst')).toBe(true);
+    expect(flag('vermisstInventur','flag_vermisst')).toBe(true);
+    expect(flag('verfuegbar','flag_vermisst')).toBe(false);
+    expect(status('blockiert')).toBe('blocked');
+    expect(status('deaktiviert')).toBe('deactivated');
+    expect(status('verfuegbar')).toBe('available');
+    expect(byId(current,facts['key-verfuegbar'])?.employee_ids).toContain(seed.employee_a);
   });
 });
