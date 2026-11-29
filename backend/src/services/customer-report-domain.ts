@@ -266,9 +266,13 @@ export function checkCustomerReportIntegrity(release:IntegrityInput):CustomerRep
   const base={version,row_count:rows?.length??0};
   if(!rows)return {...base,valid:false,reason:'Snapshot-Daten nicht lesbar'};
   if(rows.length!==Number(release.row_count))return {...base,valid:false,reason:'Zeilenanzahl stimmt nicht mit dem Snapshot überein'};
+  if(rows.length>MAX_CUSTOMER_REPORT_ROWS)
+    return {...base,valid:false,reason:`Snapshot überschreitet die Höchstgrenze von ${MAX_CUSTOMER_REPORT_ROWS.toLocaleString('de-DE')} Datensätzen`};
   if(!rows.every(row=>row&&typeof row.id==='string'&&typeof row.occurred_at==='string'
     &&typeof row.category==='string'&&typeof row.label==='string'&&typeof row.status==='string'))
     return {...base,valid:false,reason:'Snapshot enthält unvollständige Datensätze'};
+  if(new Set(rows.map(row=>row.id)).size!==rows.length)
+    return {...base,valid:false,reason:'Snapshot enthält doppelte Datensatz-IDs'};
   const filters=asFilters(release.filters);
   const expected=version===2
     ?customerReportSnapshotFingerprint(release.kind,filters,rows,{
@@ -303,7 +307,7 @@ export type CustomerReportSummary={
 /** Management-Kennzahlen ausschließlich aus der gespeicherten Zeilenbasis. */
 export function customerReportSummary(rows:CustomerReportRow[]):CustomerReportSummary{
   const byStatus=tally(rows,row=>row.status);
-  const complete=rows.filter(row=>row.id&&row.occurred_at&&row.site_name&&row.category&&row.label&&row.status).length;
+  const complete=rows.filter(row=>row.id&&row.occurred_at&&row.site_id&&row.site_name&&row.category&&row.label&&row.status).length;
   return {
     total:rows.length,
     closed:rows.filter(row=>CLOSED_STATUSES.has(row.status)).length,
@@ -367,6 +371,10 @@ export function customerReportCsvLines(rows:CustomerReportRow[]):string[]{
     ...rows.map(row=>[row.id,berlinDateTime.format(new Date(row.occurred_at)),row.site_name,
       row.category,row.label,row.status,row.metric].map(csvCell).join(';')),
   ];
+}
+/** Tabellenfähiger Zeitstempel in der ausgewiesenen Berichtszone. */
+export function customerReportBerlinDateTime(value:string|Date):string{
+  return berlinDateTime.format(new Date(value));
 }
 export function customerReportTextLines(title:string,kind:string,filters:CustomerReportFilters,rows:CustomerReportRow[]):string[]{
   const range=customerReportDayRange(filters);

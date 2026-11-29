@@ -7,7 +7,7 @@ import {pdfReportLines} from '../services/pdf.js';
 import {customerReportDayRange} from '../services/customer-report-domain.js';
 import {csvCell} from '../services/reporting-domain.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
-import {portalIdentity} from './customer-report-center.js';
+import {portalIdentities} from './customer-report-center.js';
 
 const uuid=z.string().uuid();
 const reportKind=z.enum(['control-walks','watchbook','alarms','incidents']);
@@ -72,19 +72,23 @@ function pdf(kind:string,rows:Row[]){
   ]);
 }
 /** Das Kundenportal liefert ausschließlich freigegebene Schnappschüsse. */
-async function releasedPortalRows(req:Request,kind:string,from:Date,to:Date,customerId?:string,siteId?:string){
+async function releasedPortalRows(req:Request,kind:string,from:Date,to:Date,customerIds:string[]|null,allowedSiteIds?:string[],siteId?:string){
   const range=customerReportDayRange({from:from.toISOString().slice(0,10),to:to.toISOString().slice(0,10)});
   const result=await query<{id:string;rows:Row[]}>(
     `SELECT id,rows FROM customer_report_releases WHERE tenant_id=$1 AND status='approved' AND kind=$2
-     AND ($3::uuid IS NULL OR customer_id=$3)
+     AND ($3::uuid[] IS NULL OR customer_id=ANY($3))
      AND (filters->>'from' IS NULL OR filters->>'from' <= $4)
      AND (filters->>'to' IS NULL OR filters->>'to' >= $5)
      AND ($6::uuid IS NULL OR filters->>'site_id'=$6::text OR filters->>'site_id' IS NULL)
      ORDER BY approved_at DESC LIMIT 1`,
-    [req.user!.tenantId,kind,customerId??null,range.toDay,range.fromDay,siteId??null]);
+    [req.user!.tenantId,kind,customerIds,range.toDay,range.fromDay,siteId??null]);
   const release=result.rows[0];
   if(!release)throw Object.assign(new Error('Für diesen Zeitraum liegt kein freigegebener Kundenbericht vor'),{status:404});
-  return {id:release.id,rows:(Array.isArray(release.rows)?release.rows:[]).filter(row=>!siteId||row.site_id===siteId)};}
+  // Der legacy-Portalpfad darf keine Nachweise aus Objekten liefern, für die
+  // der Portalbenutzer keine aktive Zuordnung besitzt.
+  const permitted=new Set(allowedSiteIds??[]);
+  return {id:release.id,rows:(Array.isArray(release.rows)?release.rows:[]).filter(row=>
+    (!siteId||row.site_id===siteId)&&(!allowedSiteIds||permitted.has(String(row.site_id))))};}
 
 export const customerReportsRouter=Router();
 customerReportsRouter.use((req,res,next)=>/^\/(customer-reports|customer-portal)/.test(req.path)?requireAuth(req,res,next):next());
@@ -95,13 +99,20 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
     const from=typeof req.query.from==='string'?new Date(req.query.from):new Date(Date.now()-30*86400000);
     const to=typeof req.query.to==='string'?new Date(req.query.to):new Date();
     const siteId=typeof req.query.site_id==='string'?uuid.parse(req.query.site_id):undefined;
-    let customerId=typeof req.query.customer_id==='string'?uuid.parse(req.query.customer_id):undefined;
+    const customerId=typeof req.query.customer_id==='string'?uuid.parse(req.query.customer_id):undefined;
     if(Number.isNaN(from.valueOf())||Number.isNaN(to.valueOf())||from>to)throw Object.assign(new Error('Ungültiger Zeitraum'),{status:400});
-    const identity=portal?await portalIdentity(req):null;
-    if(identity&&!identity.internal){
-      if(customerId&&customerId!==identity.customerId)throw Object.assign(new Error('Kein Zugriff auf diesen Kunden'),{status:403});
-      if(!identity.customerId)throw Object.assign(new Error('Kein aktiver Kundenportalzugang vorhanden'),{status:403});
-      customerId=identity.customerId;
+    const identities=portal?await portalIdentities(req,customerId??null):null;
+    const internalPortal=Boolean(identities?.some(identity=>identity.internal));
+    const portalCustomerIds=identities&&!internalPortal
+      ?identities.map(identity=>String(identity.customerId)).filter(Boolean)
+      :null;
+    const portalSiteIds=identities&&!internalPortal
+      ?Array.from(new Set(identities.flatMap(identity=>identity.siteIds)))
+      :undefined;
+    if(identities&&!internalPortal){
+      if(customerId&&!portalCustomerIds?.includes(customerId))
+        throw Object.assign(new Error('Kein Zugriff auf diesen Kunden'),{status:403});
+      if(!portalCustomerIds?.length)throw Object.assign(new Error('Kein aktiver Kundenportalzugang vorhanden'),{status:403});
     }
     const permission=portal?'customer_portal:read':'customer_reports:export';
     const scope=scopeSite(req,siteId,permission);
@@ -124,13 +135,14 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
       if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
       if(customerId&&siteIds.length===0)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
     }
-    if(identity&&!identity.internal){
-      const permitted=new Set(identity.siteIds);
+    if(portalSiteIds){
+      const permitted=new Set(portalSiteIds);
       siteIds=siteIds?siteIds.filter(id=>permitted.has(id)):[...permitted];
       if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
       if(!siteIds.length)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
     }
-    const released=portal?await releasedPortalRows(req,kind,from,to,customerId,siteId):null;
+    const released=portal?await releasedPortalRows(req,kind,from,to,
+      internalPortal?(customerId?[customerId]:null):portalCustomerIds,siteIds,siteId):null;
     const rows=released?released.rows:await rowsFor(req,kind,from,to,siteId,siteIds);
     await recordAudit(req.user!.tenantId,req.user!.id,portal?'customer.portal.viewed':'customer.report.exported',portal?'customer_portal':'customer_report',released?.id,{kind,release_id:released?.id??null,site_id:siteId??null,customer_id:customerId??null,from:from.toISOString(),to:to.toISOString(),count:rows.length,format:portal?'json':req.query.format==='pdf'?'pdf':'csv',documentation_profile:'DIN-77200'});
     if(portal)return res.json({kind,documentation_profile:'DIN-77200-Dokumentationsprofil; keine rechtliche oder Zertifizierungsaussage.',from,to,rows});

@@ -50,7 +50,7 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       for(const path of ['/customer-reports/kinds','/customer-reports/releases','/customer-reports/preview/{kind}',
         '/customer-reports/management/overview','/customer-reports/releases/{id}/approve',
         '/customer-reports/releases/{id}/history','/customer-reports/releases/{id}/export',
-        '/customer-portal/releases','/customer-portal/releases/{id}','/customer-portal/access',
+        '/customer-portal/customers','/customer-portal/releases','/customer-portal/releases/{id}','/customer-portal/access',
         '/customer-portal/access/{userId}/{customerId}']) {
         expect(['get','post','put','patch'].some(method=>hasPath(paths,path,method)),
           `OpenAPI fehlt: ${path}`).toBeTruthy();
@@ -201,11 +201,17 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       expect(JSON.stringify(detailBody.rows)).not.toContain(confidentialNote);
       expect(JSON.stringify(detailBody.rows)).not.toContain('description');
 
+      const assigned=await portal!.context.get('/api/v1/customer-portal/customers',{
+        headers:portal!.headers,
+      });
+      const assignedBody=await readJson(assigned,'Portalkunden');
+      const assignedIds=new Set((assignedBody.customers as Row[]).map(row=>String(row.id)));
+      expect(assignedIds.has(customerId)).toBe(true);
       const ownOnly=await portal!.context.get('/api/v1/customer-portal/releases',{
         headers:portal!.headers,
       });
       const ownOnlyBody=await readJson(ownOnly,'Kundenportal ohne Parameter');
-      expect((ownOnlyBody.releases as Row[]).every(row=>row.customer_id===customerId)).toBe(true);
+      expect((ownOnlyBody.releases as Row[]).every(row=>assignedIds.has(String(row.customer_id)))).toBe(true);
       expect((ownOnlyBody.releases as Row[]).some(row=>row.id===releaseId)).toBeTruthy();
       await errorJson(await portal!.context.get('/api/v1/customer-portal/releases',{
         headers:portal!.headers,params:{customer_id:otherCustomerId},

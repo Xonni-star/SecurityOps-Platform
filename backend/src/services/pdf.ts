@@ -56,14 +56,39 @@ function wrapLine(value:string,maxCharacters=104){
   if(text.length<=maxCharacters)return [text];
   const wrapped:string[]=[];
   let current='';
+  const push=(line:string)=>{if(line)wrapped.push(line);};
   for(const word of text.split(/\s+/)){
+    if(!word)continue;
+    // Ein einzelnes zu langes Wort darf nicht in die nächste Spalte laufen.
+    if(word.length>maxCharacters){
+      if(current){push(current);current='';}
+      for(let index=0;index<word.length;index+=maxCharacters)
+        push(word.slice(index,index+maxCharacters));
+      continue;
+    }
     if(current&&`${current} ${word}`.length>maxCharacters){
-      wrapped.push(current);
+      push(current);
       current=word;
     }else current=current?`${current} ${word}`:word;
   }
-  if(current)wrapped.push(current);
+  push(current);
   return wrapped.length?wrapped:[''];
+}
+/** Zelltext mit harter Höchstzahl an Zeilen; Überlauf wird sichtbar markiert. */
+function wrapCell(value:string,maxCharacters:number,maxLines=3):string[]{
+  const lines=wrapLine(String(value??''),Math.max(4,maxCharacters));
+  if(lines.length<=maxLines)return lines.length?lines:[''];
+  const visible=lines.slice(0,maxLines);
+  const last=visible[maxLines-1];
+  visible[maxLines-1]=`${last.slice(0,Math.max(1,maxCharacters-1))}…`;
+  return visible;
+}
+function reportStatusLabel(status:string):string{
+  const labels:Record<string,string>={
+    draft:'Entwurf',in_review:'In Prüfung',approved:'Freigegeben',
+    rejected:'Zurückgegeben',revoked:'Widerrufen',
+  };
+  return labels[status]??status??'Unbekannt';
 }
 
 function berlinDay(value:Date){
@@ -120,7 +145,10 @@ function pdfDocument(pages:Buffer[],fonts:{id:number;resource:string;baseFont:st
   for(let id=1;id<objectCount+1;id++){
     offsets[id]=offset;
     append(`${id} 0 obj\n`);
-    if(id>=firstPageId&&id%2===1){
+    // Die Inhaltsobjekte folgen im Schema Seite/Inhalt auf die Fontobjekte.
+    // Bei zwei Fonts sind das gerade IDs – die alte Odd-ID-Annahme erzeugte
+    // einen unvollständigen /Contents-Stream und damit ein ungültiges PDF.
+    if(id>=firstPageId&&(id-firstPageId)%2===1){
       const pageIndex=Math.floor((id-firstPageId)/2);
       append(objects[id]);
       append(pages[pageIndex]);
@@ -172,6 +200,7 @@ export type CustomerReportPdfInput={
   title:string;kind_label:string;customer_name:string|null;from:string;to:string;
   rows:CustomerReportPdfRow[];summary:CustomerReportPdfSummary;
   comparison?:CustomerReportPdfComparison|null;fingerprint:string;
+  report_number?:string|null;release_status?:string|null;report_version?:number;
   snapshot_at?:string|Date|null;export_version?:number;documentation_profile?:string|null;
 };
 
@@ -192,33 +221,35 @@ function coverPage(input:CustomerReportPdfInput):Buffer{
   // node-postgres liefert timestamptz als Date-Objekt; der PDF-Generator
   // akzeptiert bewusst beide Formen, damit Exporte unabhängig vom Treiber
   // denselben Datenstand ausweisen.
-  const snapshotDay=input.snapshot_at
-    ?new Date(input.snapshot_at).toISOString().slice(0,10)
-    :null;
+  const snapshotDay=input.snapshot_at?berlinDay(new Date(input.snapshot_at)):null;
   const parts=[
     pdfRect(0,0,PAGE_WIDTH,PAGE_HEIGHT,COLORS.light),
     pdfRect(0,PAGE_HEIGHT-260,PAGE_WIDTH,260,COLORS.navy),
     pdfRect(MARGIN,PAGE_HEIGHT-318,60,5,COLORS.teal),
     pdfText('KUNDENBERICHT',MARGIN,PAGE_HEIGHT-100,11,'F2',COLORS.teal),
-    ...wrapLine(input.title,34).slice(0,3).map((line,index)=>
+    ...wrapCell(input.title,34,3).map((line,index)=>
       pdfText(line,MARGIN,PAGE_HEIGHT-145-index*28,25,'F2',COLORS.white)),
     pdfText(`${input.kind_label} · Zeitraum ${input.from} bis ${input.to}`,MARGIN,PAGE_HEIGHT-238,10,'F1',COLORS.light),
     pdfText('Auftraggeber',MARGIN,PAGE_HEIGHT-365,9,'F2',COLORS.muted),
-    pdfText(input.customer_name??'Ohne Kundenbezeichnung',MARGIN,PAGE_HEIGHT-388,15,'F2',COLORS.dark),
-    pdfRect(MARGIN,PAGE_HEIGHT-440,PAGE_WIDTH-MARGIN*2,1,COLORS.line),
-    pdfText(' Nachweise',MARGIN,PAGE_HEIGHT-472,10,'F2',COLORS.blue),
-    pdfText(String(input.summary.total),MARGIN,PAGE_HEIGHT-505,28,'F2',COLORS.dark),
-    pdfText(' Vollständigkeit',MARGIN+180,PAGE_HEIGHT-472,10,'F2',COLORS.blue),
+    ...wrapCell(input.customer_name??'Ohne Kundenbezeichnung',62,2).map((line,index)=>
+      pdfText(line,MARGIN,PAGE_HEIGHT-388-index*18,15,'F2',COLORS.dark)),
+    pdfText(`Berichtsnummer: ${input.report_number??'–'}`,MARGIN,PAGE_HEIGHT-424,9,'F1',COLORS.muted),
+    pdfText(`Snapshot-Version: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
+      MARGIN+250,PAGE_HEIGHT-424,9,'F1',COLORS.muted),
+    pdfRect(MARGIN,PAGE_HEIGHT-448,PAGE_WIDTH-MARGIN*2,1,COLORS.line),
+    pdfText(' Nachweise',MARGIN,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
+    pdfText(String(input.summary.total),MARGIN,PAGE_HEIGHT-513,28,'F2',COLORS.dark),
+    pdfText(' Vollständigkeit',MARGIN+180,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
     pdfText(input.summary.completeness_percent===null?'–':`${input.summary.completeness_percent} %`,
-      MARGIN+180,PAGE_HEIGHT-505,28,'F2',COLORS.dark),
-    pdfText(' Freigabestatus',MARGIN+360,PAGE_HEIGHT-472,10,'F2',COLORS.blue),
-    pdfText('Freigegeben',MARGIN+360,PAGE_HEIGHT-505,16,'F2',COLORS.teal),
+      MARGIN+180,PAGE_HEIGHT-513,28,'F2',COLORS.dark),
+    pdfText(' Freigabestatus',MARGIN+360,PAGE_HEIGHT-480,10,'F2',COLORS.blue),
+    pdfText(reportStatusLabel(input.release_status??'approved'),MARGIN+360,PAGE_HEIGHT-513,16,'F2',COLORS.teal),
     pdfRect(MARGIN,120,PAGE_WIDTH-MARGIN*2,112,COLORS.white),
     pdfText('Integritätsnachweis',MARGIN+14,212,10,'F2',COLORS.blue),
     pdfText(`SHA-256: ${input.fingerprint}`,MARGIN+14,188,8,'F1',COLORS.dark),
     pdfText(`Snapshotschutz: Exportversion ${input.export_version??2}`+
       `${snapshotDay?` · Datenstand ${snapshotDay}`:''}`,MARGIN+14,168,8,'F1',COLORS.muted),
-    ...wrapLine(input.documentation_profile??'DIN 77200 – Dokumentationsprofil, keine Zertifizierung',76)
+    ...wrapCell(input.documentation_profile??'DIN 77200 – Dokumentationsprofil, keine Zertifizierung',76,2)
       .map((line,index)=>pdfText(line,MARGIN+14,146-index*11,7.5,'F1',COLORS.muted)),
     pdfText(`Erstellt am ${generated} · Europe/Berlin`,MARGIN,80,8,'F1',COLORS.muted),
     pdfText('Alle Werte stammen aus freigegebenen, unveränderlichen Snapshots.',MARGIN,62,8,'F1',COLORS.muted),
@@ -280,7 +311,7 @@ function summaryPage(input:CustomerReportPdfInput):Buffer{
   let rowY=tableY-48;
   categories.forEach(([label,value],index)=>{
     if(index%2===0)parts.push(pdfRect(MARGIN,rowY-7,PAGE_WIDTH-MARGIN*2,22,COLORS.light));
-    parts.push(pdfText(wrapLine(label,52)[0],MARGIN+10,rowY,8.5,'F1',COLORS.dark));
+    parts.push(pdfText(wrapCell(label,52,1)[0],MARGIN+10,rowY,8.5,'F1',COLORS.dark));
     parts.push(pdfText(`${value} / ${input.summary.total}`,PAGE_WIDTH-MARGIN-70,rowY,8.5,'F1',COLORS.dark));
     rowY-=22;
   });
@@ -296,11 +327,11 @@ function detailPages(input:CustomerReportPdfInput):Buffer[]{
     {label:'Status',width:75},
     {label:'Kennzahl',width:40},
   ];
-  const perPage=20;
   const pages:Buffer[]=[];
-  for(let start=0;start<input.rows.length||(!pages.length&&start===0);start+=perPage){
-    const slice=input.rows.slice(start,start+perPage);
-    const parts=[
+  let parts:string[]=[];
+  let y=PAGE_HEIGHT-166;
+  const startPage=()=>{
+    parts=[
       pdfText('Nachweisdetails',MARGIN,PAGE_HEIGHT-92,16,'F2',COLORS.dark),
       pdfText(`${input.rows.length} Nachweise · Zeitraum ${input.from} bis ${input.to} (Europe/Berlin)`,
         MARGIN,PAGE_HEIGHT-111,8.5,'F1',COLORS.muted),
@@ -311,25 +342,35 @@ function detailPages(input:CustomerReportPdfInput):Buffer[]{
       parts.push(pdfText(column.label,x+6,PAGE_HEIGHT-133,8,'F2',COLORS.white));
       x+=column.width;
     }
-    let y=PAGE_HEIGHT-166;
-    slice.forEach((row,index)=>{
-      if(index%2===0)parts.push(pdfRect(MARGIN,y-8,PAGE_WIDTH-MARGIN*2,29,COLORS.light));
-      const values=[
-        new Date(row.occurred_at).toISOString().slice(0,10),
-        row.site_name??'Ohne Objektzuordnung',row.category,row.label,row.status,String(row.metric),
-      ];
-      x=MARGIN;
-      columns.forEach((column,columnIndex)=>{
-        parts.push(pdfText(wrapLine(values[columnIndex],Math.floor(column.width/5.2))[0],
-          x+6,y,7.6,'F1',COLORS.dark));
-        x+=column.width;
-      });
-      parts.push(pdfLine(MARGIN,y-12,PAGE_WIDTH-MARGIN,y-12,COLORS.line,0.3));
-      y-=29;
+    y=PAGE_HEIGHT-166;
+  };
+  startPage();
+  input.rows.forEach((row,index)=>{
+    // Der Bericht behauptet Europe/Berlin; alle Datumswerte werden deshalb
+    // über dieselbe Zeitzone formatiert wie CSV und XLSX.
+    const values=[
+      berlinDay(new Date(row.occurred_at)),
+      row.site_name??'Ohne Objektzuordnung',row.category,row.label,row.status,String(row.metric),
+    ];
+    const cells=values.map((value,columnIndex)=>
+      wrapCell(value,Math.max(8,Math.floor(columns[columnIndex].width/5.2)),3));
+    const rowHeight=Math.max(29,Math.max(...cells.map(cell=>cell.length))*11+8);
+    if(y-rowHeight<BODY_BOTTOM){
+      pages.push(Buffer.from(parts.join('\n'),'latin1'));
+      startPage();
+    }
+    if(index%2===0)parts.push(pdfRect(MARGIN,y-rowHeight+4,PAGE_WIDTH-MARGIN*2,rowHeight,COLORS.light));
+    let x=MARGIN;
+    columns.forEach((column,columnIndex)=>{
+      cells[columnIndex].forEach((line,lineIndex)=>
+        parts.push(pdfText(line,x+6,y-lineIndex*11,7.6,'F1',COLORS.dark)));
+      x+=column.width;
     });
-    if(!slice.length)parts.push(pdfText('Keine Nachweise im gewählten Zeitraum.',MARGIN,y,9,'F1',COLORS.muted));
-    pages.push(Buffer.from(parts.join('\n'),'latin1'));
-  }
+    parts.push(pdfLine(MARGIN,y-rowHeight+2,PAGE_WIDTH-MARGIN,y-rowHeight+2,COLORS.line,0.3));
+    y-=rowHeight;
+  });
+  if(!input.rows.length)parts.push(pdfText('Keine Nachweise im gewählten Zeitraum.',MARGIN,y,9,'F1',COLORS.muted));
+  pages.push(Buffer.from(parts.join('\n'),'latin1'));
   return pages;
 }
 
@@ -344,8 +385,10 @@ export function pdfCustomerReport(input:CustomerReportPdfInput){
   const bases=[coverPage(input),summaryPage(input),...detailPages(input)];
   const titles=[input.title,'Management-Zusammenfassung',...bases.slice(2).map(()=> 'Nachweisdetails')];
   const total=bases.length;
+  // Deckblatt-Hintergründe werden zuerst gezeichnet; Kopf- und Fußzeile
+  // müssen danach kommen, sonst werden sie vom Hintergrund überdeckt.
   const withHeaders=bases.map((page,index)=>Buffer.from([
-    ...reportHeader(titles[index],index+1,total),page.toString('latin1'),
+    page.toString('latin1'),...reportHeader(titles[index],index+1,total),
   ].join('\n'),'latin1'));
   return pdfDocument(withHeaders,[
     {id:3,resource:'F1',baseFont:'Helvetica',encoding:'WinAnsiEncoding'},

@@ -12,7 +12,8 @@ jest.unstable_mockModule('../src/db/pool.js',()=>({
 }));
 
 const {app}=await import('../src/app.js');
-const {checkCustomerReportIntegrity,customerReportFingerprint}=await import('../src/services/customer-report-domain.js');
+const {checkCustomerReportIntegrity,customerReportFingerprint,
+  customerReportSnapshotFingerprint}=await import('../src/services/customer-report-domain.js');
 
 const tenant='00000000-0000-4000-8000-00000000000a';
 const customer='00000000-0000-4000-8000-0000000000bb';
@@ -22,6 +23,9 @@ const approver='00000000-0000-4000-8000-000000000002';
 const releaseId='00000000-0000-4000-8000-0000000000f1';
 const otherCustomer='00000000-0000-4000-8000-0000000000b1';
 const otherSite='00000000-0000-4000-8000-0000000000c1';
+const secondCustomer='00000000-0000-4000-8000-0000000000b2';
+const secondSite='00000000-0000-4000-8000-0000000000c2';
+const portalUser='00000000-0000-4000-8000-0000000000a1';
 const sessionId='00000000-0000-4000-8000-0000000000dd';
 const deviceId='00000000-0000-4000-8000-0000000000ee';
 const result=(rows:unknown[],rowCount=rows.length)=>({rows,rowCount}) as unknown as QueryResult;
@@ -59,6 +63,12 @@ let activeRelease:Record<string,unknown>;
 let dataRows:Record<string,unknown>[];
 let total:number;
 let portalAccess:unknown[]|null;
+let portalLinks:{customer_id:string;site_id:string}[];
+let portalReleases:Record<string,unknown>[]|null;
+let customerRows:{id:string;name:string}[];
+let integrityRuns:Record<string,unknown>[];
+let integrityChecks:Record<string,unknown>[];
+let linkedSites:string[];
 
 beforeEach(()=>{
   activeUser=user();
@@ -66,26 +76,82 @@ beforeEach(()=>{
   dataRows=[safeRow];
   total=1;
   portalAccess=null;
+  portalLinks=[{customer_id:customer,site_id:site}];
+  portalReleases=null;
+  customerRows=[{id:customer,name:'Nordlicht GmbH'}];
+  integrityRuns=[];
+  integrityChecks=[];
+  linkedSites=[site];
   queryMock.mockReset();
-  queryMock.mockImplementation(async(sql:string)=>{
+  queryMock.mockImplementation(async(sql:string,values?:unknown[])=>{
     if(sql.includes('FROM sessions'))return result([activeUser]);
     if(sql.includes('SELECT id FROM customers WHERE'))return result([{id:customer}]);
-    if(sql.includes('FROM customer_sites'))return result([{site_id:site}]);
-    if(sql.includes('FROM customer_portal_access pa'))
-      return result(portalAccess??[{customer_id:customer,allowed_site_ids:[site]}]);
+    if(sql.includes('SELECT cs.customer_id,cs.site_id FROM customer_sites'))return result(portalLinks);
+    if(sql.includes('FROM customer_sites')){
+      const requestedCustomer=values?.[1] as string|undefined;
+      const linked=portalLinks.filter(link=>link.customer_id===requestedCustomer).map(link=>({site_id:link.site_id}));
+      return result(linked.length?linked:linkedSites.map(site_id=>({site_id})));
+    }
+    if(sql.includes('FROM customer_portal_access pa')){
+      const access=portalAccess??[{customer_id:customer,allowed_site_ids:[site]}];
+      const requested=values?.[2] as string|null|undefined;
+      return result(requested?access.filter(item=>item.customer_id===requested):access);
+    }
+    if(sql.includes('SELECT id,name FROM customers WHERE tenant_id=$1 AND id=ANY'))
+      return result(customerRows);
+    if(sql.includes('pg_advisory_xact_lock'))return result([]);
+    if(sql.includes("UPDATE customer_report_integrity_runs SET status='failed',finished_at=now()")){
+      if(sql.includes("interval '10 minutes'")){
+        const staleIds=new Set(integrityRuns.filter(run=>run.status==='running').map(run=>String(run.id)));
+        integrityRuns=integrityRuns.filter(run=>!staleIds.has(String(run.id)));
+        return result([...staleIds].map(id=>({id})));
+      }
+      return result([]);
+    }
+    if(sql.includes('SELECT c.id,c.release_id,c.status'))
+      return result(integrityChecks.map(check=>({...check,id:check.check_id})));
+    if(sql.includes('SELECT id FROM customer_report_integrity_runs'))
+      return result(integrityRuns.filter(run=>run.status==='running'));
+    if(sql.includes('SELECT * FROM customer_report_integrity_runs'))return result(integrityRuns);
+    if(sql.includes('FROM customer_report_integrity_checks'))return result(integrityChecks);
+    if(sql.includes('INSERT INTO customer_report_integrity_runs'))return result([{
+      id:'00000000-0000-4000-8000-0000000000b3',status:'running',total,unchecked:total,
+      started_at:'2026-11-28T11:00:00.000Z',
+    }]);
+    if(sql.includes('INSERT INTO customer_report_integrity_checks'))return result([]);
     if(sql.includes('COALESCE(MAX(version)'))return result([{version:1}]);
     if(sql.includes('FROM customer_report_status_history'))return result([{
       version:1,from_status:null,to_status:'draft',actor_id:author,reason:null,note:null,
       fingerprint,snapshot_at:'2026-11-28T09:00:00.000Z',created_at:'2026-11-28T09:00:00.000Z',
     }]);
     if(sql.includes('SELECT r.*,c.name AS customer_name FROM customer_report_releases r')){
-      if(sql.includes("r.status='approved'")&&activeRelease.status!=='approved')return result([]);
+      if(sql.includes("r.status='approved'")){
+        if(portalReleases){
+          const customerIds=values?.[1] as string[]|null|undefined;
+          return result(customerIds
+            ?portalReleases.filter(item=>customerIds.includes(String(item.customer_id)))
+            :portalReleases);
+        }
+        if(activeRelease.status!=='approved')return result([]);
+      }
       return result([activeRelease]);
     }
-    if(sql.includes('SELECT id,rows FROM customer_report_releases WHERE'))return result([]);
+    if(sql.includes('SELECT id,rows FROM customer_report_releases WHERE')){
+      const customerIds=values?.[2] as string[]|null|undefined;
+      const candidates=portalReleases??[activeRelease];
+      const found=candidates.find(item=>item.status==='approved'
+        &&(!customerIds||customerIds.includes(String(item.customer_id))));
+      return result(found?[{id:found.id,rows:found.rows}]:[]);
+    }
     if(sql.includes('INSERT INTO customer_report_releases'))return result([
       {id:releaseId,status:'draft',created_at:'2026-11-28T09:00:00.000Z'},
     ]);
+    if(sql.includes('count(DISTINCT r.customer_id)'))return result([{
+      total:1,draft:0,in_review:0,approved:1,rejected:0,revoked:0,open_cases:0,
+      notable:0,row_total:1,customer_count:1,
+    }]);
+    if(sql.includes('GROUP BY r.status'))return result([{key:activeRelease.status,value:1}]);
+    if(sql.includes('GROUP BY r.kind'))return result([{key:activeRelease.kind,value:1}]);
     if(sql.includes('SELECT count(*)::int AS total'))return result([{total}]);
     if(sql.includes('WITH basis AS'))return result(dataRows);
     if(sql.includes('UPDATE customer_report_releases')){
@@ -420,7 +486,7 @@ describe('Kundenberichtswesen – API',()=>{
       .set('Cookie','securityops_session=opaque');
     expect(response.status).toBe(200);
     expect(response.body).toEqual(expect.objectContaining({
-      total:1,row_total:1,customer_count:1,pending_review:0,integrity_issues:0,
+      total:1,row_total:1,customer_count:1,pending_review:0,integrity_issues:null,
     }));
     expect(response.body.recent[0]).toEqual(expect.objectContaining({
       id:releaseId,integrity_valid:true,data_basis_current:true,
@@ -430,7 +496,7 @@ describe('Kundenberichtswesen – API',()=>{
   it('verwaltet Kundenportalzuordnungen nur mit Kontensicherheitsrecht und auditiert Änderungen',async()=>{
     activeUser=user({permissions:['account_security:manage']});
     const portalUser='00000000-0000-4000-8000-0000000000a1';
-    queryMock.mockImplementation(async(sql:string)=>{
+    queryMock.mockImplementation(async(sql:string,_values?:unknown[])=>{
       if(sql.includes('FROM sessions'))return result([activeUser]);
       if(sql.includes("role='customer_portal_user'"))return result([{id:portalUser}]);
       if(sql.includes("customer_status='active'"))return result([{id:customer}]);
@@ -460,5 +526,221 @@ describe('Kundenberichtswesen – API',()=>{
       .set('Cookie',csrf).set('x-csrf-token','csrf-value')
       .send({user_id:portalUser,customer_id:customer,site_ids:[site]});
     expect(denied.status).toBe(403);
+  });
+
+  it('verweigert Portalzugriff und Zuordnungen für zeitlich inaktive Kunden',async()=>{
+    activeUser=user({permissions:['account_security:manage','customer_portal:read']});
+    queryMock.mockImplementation(async(sql:string)=>{
+      if(sql.includes('FROM sessions'))return result([activeUser]);
+      if(sql.includes("role='customer_portal_user'"))return result([{id:portalUser}]);
+      if(sql.includes("customer_status='active'"))return result([]);
+      if(sql.includes('FROM customer_sites'))return result([{site_id:site}]);
+      if(sql.includes('FROM customer_portal_access pa'))return result([]);
+      return result([]);
+    });
+    const assignment=await request(app).put('/api/v1/customer-portal/access')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value')
+      .send({user_id:portalUser,customer_id:customer,site_ids:[site]});
+    expect(assignment.status).toBe(404);
+    activeUser=user({role:'customer_portal_user',permissions:['customer_portal:read'],
+      site_ids:[site]});
+    const portal=await request(app).get('/api/v1/customer-portal/releases')
+      .set('Cookie','securityops_session=opaque');
+    expect(portal.status).toBe(403);
+  });
+
+  it('liest Portalzuordnungen nur mit Kontensicherheitsrecht',async()=>{
+    queryMock.mockImplementation(async(sql:string,_values?:unknown[])=>{
+      if(sql.includes('FROM sessions'))return result([activeUser]);
+      if(sql.includes('FROM customer_portal_access pa'))return result([{
+        id:releaseId,user_id:portalUser,customer_id:customer,status:'active',
+        allowed_site_ids:[site],email:'portal@example.invalid',customer_name:'Nordlicht GmbH',
+      }]);
+      return result([]);
+    });
+    activeUser=user({permissions:['account_security:manage']});
+    const allowed=await request(app).get('/api/v1/customer-portal/access')
+      .set('Cookie','securityops_session=opaque');
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.access[0]).toEqual(expect.objectContaining({
+      user_id:portalUser,customer_id:customer,allowed_site_ids:[site],
+    }));
+
+    activeUser=user({permissions:['customer_portal:read']});
+    const denied=await request(app).get('/api/v1/customer-portal/access')
+      .set('Cookie','securityops_session=opaque');
+    expect(denied.status).toBe(403);
+  });
+
+  it('lädt alle aktiven Portalkunden und behandelt customer_id nur als Filter',async()=>{
+    const secondFilters={...filters,customer_id:secondCustomer,site_id:secondSite};
+    const secondRow={...safeRow,id:'row-2',site_id:secondSite,site_name:'Südgebäude',label:'Tor 2'};
+    const fingerprintFor=(kind:string,rowFilters:Record<string,unknown>,row:Record<string,unknown>,siteId:string)=>
+      customerReportSnapshotFingerprint(kind,rowFilters as never,[row as never],{
+        snapshotAt:'2026-11-28T09:00:00.000Z',dataVersion:row.occurred_at as string,
+        allowedSiteIds:[siteId],exportVersion:2,comparison:null,
+      });
+    const approved={status:'approved',approved_by:approver,approved_at:'2026-11-28T10:00:00.000Z',
+      snapshot_at:'2026-11-28T09:00:00.000Z',data_version:safeRow.occurred_at,
+      fingerprint_version:2,export_version:2,comparison:null};
+    const first=release({...approved,id:releaseId,fingerprint:fingerprintFor('incidents',filters,safeRow,site)});
+    const second=release({...approved,id:'00000000-0000-4000-8000-0000000000f2',
+      customer_id:secondCustomer,customer_name:'Südlicht GmbH',filters:secondFilters,
+      allowed_site_ids:[secondSite],rows:[secondRow],row_count:1,
+      fingerprint:fingerprintFor('incidents',secondFilters,secondRow,secondSite)});
+    activeUser=user({id:portalUser,role:'customer_portal_user',permissions:['customer_portal:read']});
+    portalAccess=[
+      {customer_id:customer,allowed_site_ids:[site]},
+      {customer_id:secondCustomer,allowed_site_ids:[secondSite]},
+    ];
+    portalLinks=[
+      {customer_id:customer,site_id:site},{customer_id:secondCustomer,site_id:secondSite},
+    ];
+    customerRows=[{id:customer,name:'Nordlicht GmbH'},{id:secondCustomer,name:'Südlicht GmbH'}];
+    portalReleases=[first,second];
+
+    const customers=await request(app).get('/api/v1/customer-portal/customers')
+      .set('Cookie','securityops_session=opaque');
+    expect(customers.status).toBe(200);
+    expect(customers.body.internal).toBe(false);
+    expect(customers.body.customers).toEqual([
+      expect.objectContaining({id:customer,name:'Nordlicht GmbH',site_ids:[site]}),
+      expect.objectContaining({id:secondCustomer,name:'Südlicht GmbH',site_ids:[secondSite]}),
+    ]);
+
+    const all=await request(app).get('/api/v1/customer-portal/releases')
+      .set('Cookie','securityops_session=opaque');
+    expect(all.status).toBe(200);
+    expect(all.body.releases.map((item:{id:string})=>item.id)).toEqual([releaseId,
+      '00000000-0000-4000-8000-0000000000f2']);
+    expect(all.body.releases.every((item:{integrity_status:string})=>item.integrity_status==='gueltig')).toBe(true);
+
+    const filtered=await request(app).get(`/api/v1/customer-portal/releases?customer_id=${secondCustomer}`)
+      .set('Cookie','securityops_session=opaque');
+    expect(filtered.status).toBe(200);
+    expect(filtered.body.releases).toHaveLength(1);
+    expect(filtered.body.releases[0].customer_id).toBe(secondCustomer);
+
+    // Der ältere Portalpfad muss denselben Mehrkundenzugang berücksichtigen.
+    const legacy=await request(app).get(`/api/v1/customer-portal/incidents?customer_id=${secondCustomer}`)
+      .set('Cookie','securityops_session=opaque');
+    expect(legacy.status).toBe(200);
+    expect(legacy.body.rows).toEqual([expect.objectContaining({id:'row-2'})]);
+    const legacyForeign=await request(app).get(`/api/v1/customer-portal/incidents?customer_id=${otherCustomer}`)
+      .set('Cookie','securityops_session=opaque');
+    expect(legacyForeign.status).toBe(403);
+
+    const foreign=await request(app).get(`/api/v1/customer-portal/releases?customer_id=${otherCustomer}`)
+      .set('Cookie','securityops_session=opaque');
+    expect(foreign.status).toBe(403);
+  });
+
+  it('blendet Portallösungen bei entkoppelten Objekten vollständig aus',async()=>{
+    activeUser=user({id:portalUser,role:'customer_portal_user',permissions:['customer_portal:read']});
+    activeRelease=release({status:'approved',approved_by:approver,approved_at:'2026-11-28T10:00:00.000Z'});
+    portalLinks=[];
+    portalReleases=[activeRelease];
+    const list=await request(app).get('/api/v1/customer-portal/releases')
+      .set('Cookie','securityops_session=opaque');
+    expect(list.status).toBe(200);
+    expect(list.body.releases).toEqual([]);
+
+    linkedSites=[];
+    const detail=await request(app).get(`/api/v1/customer-portal/releases/${releaseId}`)
+      .set('Cookie','securityops_session=opaque');
+    expect(detail.status).toBe(403);
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO audit_events'))).toBe(false);
+  });
+
+  it('verhindert einen stillschweigend gekürzten Snapshot jenseits von 5.000 Zeilen',async()=>{
+    total=5001;
+    dataRows=Array.from({length:5001},(_,index)=>({...safeRow,id:`row-${index}`}));
+    const response=await request(app).post('/api/v1/customer-reports/releases')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value')
+      .send({title:'Nachweisbericht November',kind:'incidents',customer_id:customer,filters});
+    expect(response.status).toBe(409);
+    expect(response.body.error).toContain('5001');
+    expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO customer_report_releases'))).toBe(false);
+  });
+
+  it('startet und listet die auditierte Integritätsprüfung mit Fortschritt',async()=>{
+    activeRelease=release({status:'approved',approved_by:approver,approved_at:'2026-11-28T10:00:00.000Z'});
+    integrityChecks=[{...activeRelease,release_id:releaseId,check_id:'check-1',status:'pending'}];
+    const started=await request(app).post('/api/v1/customer-reports/management/integrity/check?wait=false')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(started.status).toBe(202);
+    expect(started.body.run).toEqual(expect.objectContaining({status:'running',total:1,unchecked:1}));
+    const lock=queryMock.mock.calls.find(([sql])=>String(sql).includes('pg_advisory_xact_lock'));
+    expect(lock).toBeDefined();
+    const audit=queryMock.mock.calls.find(([sql,values])=>String(sql).includes('INSERT INTO audit_events')
+      &&values?.[2]==='customer_report.integrity_started');
+    expect(audit).toBeDefined();
+
+    integrityRuns=[{
+      id:'00000000-0000-4000-8000-0000000000b3',status:'running',total:1,checked:0,unchecked:1,
+      failed:0,outdated:0,created_by:null,started_at:'2026-11-28T11:00:00.000Z',
+      last_success_at:null,
+    }];
+    const progress=await request(app).get('/api/v1/customer-reports/management/integrity?page=2&page_size=5')
+      .set('Cookie','securityops_session=opaque');
+    expect(progress.status).toBe(200);
+    expect(progress.body).toEqual(expect.objectContaining({page:2,page_size:5,total:1}));
+    expect(progress.body.run).toEqual(expect.objectContaining({status:'running',checked:0,unchecked:1}));
+    expect(progress.body.items).toEqual([expect.objectContaining({id:'check-1',release_id:releaseId})]);
+
+    const invalidPage=await request(app).get('/api/v1/customer-reports/management/integrity?page=abc&page_size=xyz')
+      .set('Cookie','securityops_session=opaque');
+    expect(invalidPage.status).toBe(200);
+    expect(invalidPage.body).toEqual(expect.objectContaining({page:1,page_size:25}));
+
+    const overview=await request(app).get('/api/v1/customer-reports/management/overview')
+      .set('Cookie','securityops_session=opaque');
+    expect(overview.status).toBe(200);
+    expect(overview.body.integrity).toEqual(expect.objectContaining({
+      status:'running',checked:0,unchecked:1,complete:false,
+      run_id:'00000000-0000-4000-8000-0000000000b3',
+    }));
+    expect(overview.body.completeness_label).toContain('Objekt-ID');
+    expect(overview.body.metric_definitions.veraltet).toContain('SHA-256');
+  });
+
+  it('verarbeitet einen Integritätslauf synchron und meldet Fortschritt konsistent',async()=>{
+    activeRelease=release({status:'approved',approved_by:approver,approved_at:'2026-11-28T10:00:00.000Z'});
+    integrityChecks=[{...activeRelease,release_id:releaseId,check_id:'check-1',status:'pending'}];
+    const completed=await request(app).post('/api/v1/customer-reports/management/integrity/check')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(completed.status).toBe(200);
+    expect(completed.body.run).toEqual(expect.objectContaining({
+      status:'completed',total:1,checked:1,unchecked:0,failed:0,outdated:0,
+    }));
+    const audits=queryMock.mock.calls.filter(([sql,values])=>String(sql).includes('INSERT INTO audit_events')
+      &&['customer_report.integrity_started','customer_report.integrity_completed'].includes(String(values?.[2])));
+    expect(audits.map(([,values])=>values?.[2])).toEqual(expect.arrayContaining([
+      'customer_report.integrity_started','customer_report.integrity_completed',
+    ]));
+  });
+
+  it('setzt einen abgebrochenen Integritätslauf zurück',async()=>{
+    integrityRuns=[{id:'old-run',status:'running',created_by:null,
+      started_at:'2026-11-28T08:00:00.000Z'}];
+    const started=await request(app).post('/api/v1/customer-reports/management/integrity/check?wait=false')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(started.status).toBe(202);
+    expect(integrityRuns).toEqual([]);
+    const staleAudit=queryMock.mock.calls.find(([sql,values])=>String(sql).includes('INSERT INTO audit_events')
+      &&values?.[2]==='customer_report.integrity_stale');
+    expect(staleAudit).toBeDefined();
+  });
+
+  it('schränkt Integritätsläufe für eingeschränkte Rollen auf eigene Läufe ein',async()=>{
+    activeUser=user({id:author,permissions:[],
+      permission_grants:[{code:'customer_reports:read',scope:'site'}]});
+    const started=await request(app).post('/api/v1/customer-reports/management/integrity/check?wait=false')
+      .set('Cookie',csrf).set('x-csrf-token','csrf-value').send({});
+    expect(started.status).toBe(202);
+    const insert=queryMock.mock.calls.find(([sql])=>String(sql).includes('INSERT INTO customer_report_integrity_runs'));
+    expect(insert?.[1]?.[1]).toBe(author);
+    const running=queryMock.mock.calls.find(([sql])=>String(sql).includes('SELECT id FROM customer_report_integrity_runs'));
+    expect(running?.[1]?.[1]).toBe(author);
   });
 });

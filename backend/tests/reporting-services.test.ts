@@ -1,7 +1,7 @@
 import {describe,expect,it} from '@jest/globals';
 import {csvCell,parseReportingFilters,reportCsv,reportingDayRange,reportingQuery,safeReportFilename} from '../src/services/reporting-domain.js';
 import {reportingDashboard} from '../src/services/reporting-dashboard.js';
-import {pdfReportLines} from '../src/services/pdf.js';
+import {pdfCustomerReport,pdfReportLines} from '../src/services/pdf.js';
 import {xlsxWorkbook} from '../src/services/xlsx.js';
 
 describe('reporting services',()=>{
@@ -51,6 +51,13 @@ describe('reporting services',()=>{
     expect(csvCell('Zeile\r\n@SUM(A1)')).toBe('"Zeile @SUM(A1)"');
   });
 
+  it('neutralisiert unsichtbare Formelpräfixe auch nach der Bereinigung',()=>{
+    expect(csvCell('\u2060=SUM(A1)')).toBe('"\' =SUM(A1)"');
+    expect(csvCell('\u200B@SUM(A1)')).toBe('"\' @SUM(A1)"');
+    expect(csvCell('\u0000+cmd')).toBe('"\' +cmd"');
+    expect(csvCell('\u200D-2+3')).toBe('"\' -2+3"');
+  });
+
   it('kodiert WinAnsi-Sonderzeichen genau einmal',()=>{
     const pdf=pdfReportLines(['Euro €, Apostroph ’, Gedankenstrich –, Anführungszeichen „ “']).toString('latin1');
     expect(pdf).toContain('\u0080');
@@ -70,6 +77,26 @@ describe('reporting services',()=>{
     expect(buffer.includes(Buffer.from('Ümlauten','latin1'))).toBe(true);
     const offset=Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
     expect(buffer.subarray(offset,offset+4).toString()).toBe('xref');
+  });
+
+  it('setzt Kundenbericht-Metadaten und begrenzt lange Tabellenzellen sichtbar',()=>{
+    const longLabel='A'.repeat(160);
+    const pdf=pdfCustomerReport({
+      title:'Nachweisbericht November',kind_label:'Einsätze und Vorfälle',
+      customer_name:'Nordlicht GmbH',from:'2026-11-01',to:'2026-11-28',
+      rows:[{occurred_at:'2026-11-05T10:00:00Z',site_name:'Nordgebäude',
+        category:'Einsatz',label:longLabel,status:'Abgeschlossen',metric:1}],
+      summary:{total:1,closed:1,open:0,notable:0,by_status:{Abgeschlossen:1},
+        by_category:{Einsatz:1},by_site:{'Nordgebäude':1},completeness_percent:100,completeness_note:null},
+      fingerprint:'a'.repeat(64),report_number:'BER-2026-001',release_status:'approved',
+      report_version:2,snapshot_at:'2026-11-28T09:00:00.000Z',export_version:2,
+    }).toString('latin1');
+    expect(pdf).toContain('Berichtsnummer: BER-2026-001');
+    expect(pdf).toContain('Snapshot-Version: 2');
+    expect(pdf).toContain('Freigegeben');
+    expect(pdf).toContain('Datenstand 2026-11-28');
+    expect(pdf).toContain('\u0085');
+    expect(pdf).not.toContain(longLabel);
   });
 
   it('liefert die Gesamtzahl auch für eine leere Seite',()=>{
@@ -97,6 +124,13 @@ describe('reporting services',()=>{
       return code<=8||code===11||code===12||(code>=14&&code<=31);
     })).toBe(false);
     expect(sheet).toContain('Sauber SB');
+  });
+
+  it('begrenzt XLSX-Zellen auf die Excel-Höchstlänge und markiert den Verlust',()=>{
+    const longLabel='X'.repeat(33000);
+    const container=xlsxWorkbook([['Bezeichnung'],[longLabel]]).toString('utf8');
+    expect(container).toContain(`${'X'.repeat(32766)}…`);
+    expect(container).not.toContain('X'.repeat(32768));
   });
 
   it('liefert definierte Dashboard-KPIs mit Vorperiode und Drilldowns',async()=>{
