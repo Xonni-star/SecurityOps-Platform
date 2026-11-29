@@ -76,7 +76,7 @@ Die fachlichen und technischen Prüfungen sind grün; PDF und XLSX wurden anhand
 
 ## 13. P33 – PDF-Layoutoptimierung
 
-Branch: `feature/customer-reports-pdf-layout-p33` · Basis: `origin/master` `9465861` (Merge von PR #82). P33 baut auf dem gemergten P32-Stand auf, arbeitet nicht im alten P32-Branch und verändert keine Migrationen, kein Datenmodell und keine Abhängigkeiten.
+Branch: `feature/customer-reports-pdf-layout-p33` · Basis: `origin/master` `9465861` (Merge von PR #82) · PR: [#83](https://github.com/Xonni-star/SecurityOps-Platform/pull/83) (offen, nicht gemergt). P33 baut auf dem gemergten P32-Stand auf, arbeitet nicht im alten P32-Branch und verändert keine Migrationen, kein Datenmodell und keine Abhängigkeiten.
 
 ### 13.1 Kopfzeilen und Seitenzahlen
 
