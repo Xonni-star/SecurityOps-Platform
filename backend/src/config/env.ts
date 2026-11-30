@@ -21,7 +21,7 @@ function shannonEntropy(value:string):number{
     return sum-probability*Math.log2(probability);
   },0);
 }
-function assertStrongQrSecret(value:string,label:string,otherSecrets:string[]=[]){
+function assertStrongSecret(value:string,label:string,otherSecrets:string[]=[]){
   const weak=value.length<32||value.length>512
     ||Array.from(value).some(character=>/\s/.test(character)||character.charCodeAt(0)<=31||character.charCodeAt(0)===127)
     ||new Set(value).size<12||/(.)\1{5,}/.test(value)
@@ -38,7 +38,7 @@ const isPersistentRuntime=(nodeEnv:string)=>nodeEnv!=='development'&&nodeEnv!=='
  */
 export function parseKeyQrSecret(nodeEnv:string,configured:string|undefined,otherSecrets:string[]=[]):{secret:string;source:'configured'|'ephemeral'}{
   if(configured!==undefined){
-    assertStrongQrSecret(configured,'KEY_QR_SECRET',otherSecrets);
+    assertStrongSecret(configured,'KEY_QR_SECRET',otherSecrets);
     return {secret:configured,source:'configured'};
   }
   if(isPersistentRuntime(nodeEnv))throw new Error(nodeEnv==='production'
@@ -55,15 +55,51 @@ export function parseKeyQrSecret(nodeEnv:string,configured:string|undefined,othe
 export function parseKeyQrSecrets(
   nodeEnv:string,
   configured:string|undefined,
-  previousConfigured:string|undefined,
+  _previousConfigured:string|undefined,
   otherSecrets:string[]=[],
 ):{secrets:string[];previous:string[];source:'configured'|'ephemeral'}{
   const active=parseKeyQrSecret(nodeEnv,configured,otherSecrets);
-  const previous=(previousConfigured??'').split(',').map(value=>value.trim()).filter(Boolean);
+  const previous=(_previousConfigured??'').split(',').map(value=>value.trim()).filter(Boolean);
   for(const value of previous){
-    assertStrongQrSecret(value,'KEY_QR_SECRET_PREVIOUS',[active.secret,...otherSecrets,...previous.filter(other=>other!==value)]);
+    assertStrongSecret(value,'KEY_QR_SECRET_PREVIOUS',[active.secret,...otherSecrets,...previous.filter(other=>other!==value)]);
   }
   return {secrets:[active.secret,...previous],previous,source:active.source};
+}
+/**
+ * Watchbook-HMAC-Secrets werden nur serverseitig verwendet. In persistenten
+ * Umgebungen ist ein starkes Secret Pflicht; in Entwicklung/Test darf es fehlen.
+ * Dann bleiben SHA-256-Hashketten prüfbar, ein HMAC-Nachweis ist jedoch nicht
+ * verfügbar und wird von der Integritätsprüfung ausdrücklich ausgewiesen.
+ */
+export function parseWatchbookHashSecret(
+  nodeEnv:string,
+  configured:string|undefined,
+  otherSecrets:string[]=[],
+  _previousConfigured:string|undefined=undefined,
+):{secret:string|null;source:'configured'|'unconfigured'}{
+  if(configured!==undefined){
+    assertStrongSecret(configured,'WATCHBOOK_HASH_SECRET',otherSecrets);
+    return {secret:configured,source:'configured'};
+  }
+  if(isPersistentRuntime(nodeEnv))throw new Error(nodeEnv==='production'
+    ?'WATCHBOOK_HASH_SECRET is required in production; generate one with: openssl rand -hex 32'
+    :`WATCHBOOK_HASH_SECRET is required in ${nodeEnv}; generate one with: openssl rand -hex 32`);
+  return {secret:null,source:'unconfigured'};
+}
+
+export function parseWatchbookHashSecrets(
+  nodeEnv:string,
+  configured:string|undefined,
+  _previousConfigured:string|undefined,
+  otherSecrets:string[]=[],
+):{secrets:string[];previous:string[];source:'configured'|'unconfigured'}{
+  const active=parseWatchbookHashSecret(nodeEnv,configured,otherSecrets,_previousConfigured);
+  const previous=(_previousConfigured??'').split(',').map(value=>value.trim()).filter(Boolean);
+  for(const value of previous){
+    assertStrongSecret(value,'WATCHBOOK_HASH_SECRET_PREVIOUS',[active.secret,...otherSecrets,...previous.filter(other=>other!==value)].filter((item):item is string=>Boolean(item)));
+  }
+  const secrets=active.secret?[active.secret,...previous]:[];
+  return {secrets,previous,source:active.source};
 }
 const schema=z.object({
   NODE_ENV:z.string().default('development'),
@@ -92,6 +128,8 @@ const schema=z.object({
   BACKUP_DIRECTORY:z.string().default('./backups'),
   BACKUP_SECRET_KEY:optionalString,
   WATCHBOOK_HASH_SECRET:optionalString,
+  WATCHBOOK_HASH_SECRET_PREVIOUS:optionalString,
+  WATCHBOOK_REMINDER_INTERVAL_MS:z.coerce.number().int().min(60000).max(604800000).default(3600000),
   KEY_QR_SECRET:optionalString,
   KEY_QR_SECRET_PREVIOUS:optionalString,
   KEY_REMINDER_DAYS:reminderDays,
@@ -121,9 +159,16 @@ const schema=z.object({
   LOG_LEVEL:z.string().default('info'),
 });
 const parsedEnv=schema.parse(process.env);
-const otherQrSecrets=[parsedEnv.MFA_ENCRYPTION_KEY,parsedEnv.BACKUP_SECRET_KEY,parsedEnv.WATCHBOOK_HASH_SECRET]
+// Die QR-Konfiguration bleibt die erste harte Produktivprüfung; danach wird das
+// Wachbuch-HMAC-Secret gegen alle bereits feststehenden Secrets validiert.
+const otherQrSecrets=[parsedEnv.MFA_ENCRYPTION_KEY,parsedEnv.BACKUP_SECRET_KEY]
   .filter((value):value is string=>Boolean(value));
 const keyQrConfig=parseKeyQrSecrets(parsedEnv.NODE_ENV,parsedEnv.KEY_QR_SECRET,parsedEnv.KEY_QR_SECRET_PREVIOUS,otherQrSecrets);
+const watchbookSecretConfig=parseWatchbookHashSecrets(parsedEnv.NODE_ENV,parsedEnv.WATCHBOOK_HASH_SECRET,parsedEnv.WATCHBOOK_HASH_SECRET_PREVIOUS,[
+  ...otherQrSecrets,
+  keyQrConfig.secrets[0],
+  parsedEnv.KEY_QR_SECRET_PREVIOUS,
+].filter((value):value is string=>Boolean(value)));
 if(keyQrConfig.source==='ephemeral'){
   console.warn('KEY_QR_SECRET is not configured; an ephemeral development-only QR secret is in use. Issued QR references will be invalid after a restart.');
 }
@@ -131,6 +176,10 @@ export const keyQrSecret=keyQrConfig.secrets[0];
 /** Active secret first, then retired secrets still accepted during rotation. */
 export const keyQrSecrets=keyQrConfig.secrets;
 export const keyQrSecretSource=keyQrConfig.source;
+/** Nur serverseitig; niemals in API-Antworten, Logs oder das Frontend übernehmen. */
+export const watchbookHashSecret=watchbookSecretConfig.secrets[0]??null;
+export const watchbookHashSecrets=watchbookSecretConfig.secrets;
+export const watchbookHashSecretSource=watchbookSecretConfig.source;
 
 export function parseAllowedOrigins(nodeEnv:string,configuredOrigin:string|undefined):string[]{
   if(nodeEnv==='production'&&!configuredOrigin)throw new Error('Production CORS_ORIGIN is required and must list explicit external origins');

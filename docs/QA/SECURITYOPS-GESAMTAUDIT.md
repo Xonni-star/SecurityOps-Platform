@@ -110,3 +110,22 @@ Verbleibendes Risiko:
 
 Verifikation:
 - `npm test -w backend -- --runInBand device-management` → 16/16 Tests grün.
+
+## P0 – Wachbuch-HMAC: Umsetzungsstatus
+
+Status: Teilweise behoben.
+
+Umsetzung:
+- `WATCHBOOK_HASH_SECRET` ist in persistenten Umgebungen verpflichtend; fehlende oder ungültige Secrets verhindern den Start.
+- `docker-compose.production.yml` übergibt `WATCHBOOK_HASH_SECRET` verbindlich.
+- Unterstützung für `WATCHBOOK_HASH_SECRET_PREVIOUS` für Schlüsselrotation ergänzt.
+- Integritätsprüfung akzeptiert HMACs, die mit dem aktiven oder einem konfigurierten Vorgängerschlüssel erstellt wurden.
+- `hmacAvailable`/`authenticated` basieren jetzt auf der Anzahl konfigurierter Schlüssel.
+
+Verbleibend:
+- Explizite persistente Key-ID pro Eintrag/Revision ist noch nicht implementiert.
+- Produktions-Rotation muss in einem isolierten Restore-/Rotationstest nachgewiesen werden.
+
+Verifikation:
+- `npm test -w backend -- --runInBand watchbook-integrity` → 8/8 Tests grün.
+- `npm run typecheck -w backend` und `npm run lint` grün.
