@@ -2,7 +2,7 @@
 
 ## Geprüfter Stand
 - Branch: qa/final-acceptance
-- Commit: bd60549
+- Commit: 99f3142
 - Datum: 2026-12-01
 - Umgebung: lokale Docker-Compose-Testumgebung
 
