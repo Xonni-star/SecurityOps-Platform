@@ -50,3 +50,19 @@ Wird nach Abschluss der Tests ergänzt.
 - Ergebnis: 109/109 Tests bestanden
 - Dauer: ca. 6,1 Minuten
 - Abgedeckte Bereiche: Reporting, Reporting Intelligence, Watchbook, Customer Reports, weitere E2E-Szenarien
+
+## Automatisierte Basisverifikation
+
+- Playwright E2E: 109/109 bestanden.
+- Backend-Tests: 101 Suiten, 1259 Tests; 3 Integration-Suiten sind unter paralleler Ausführung flaky, isoliert bestanden.
+- Frontend-Tests: 24 Suiten, 324 Tests; 3 Suiten sind unter paralleler Ausführung flaky, isoliert bestanden.
+- Backend-Typecheck: grün.
+- Frontend-Typecheck: grün.
+- Lint: grün.
+- Build: grün.
+- npm audit (ohne devDependencies): 0 Vulnerabilities.
+
+## Offene Punkte
+
+- Die drei flaky Integration-Suiten sollten bei Bedarf weiter stabilisiert werden.
+- Eine vollständige manuelle Browser-Prüfung aller Seiten und Rollen bleibt als Folgearbeit dokumentiert.
