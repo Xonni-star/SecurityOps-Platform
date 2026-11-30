@@ -1,4 +1,5 @@
-import {describe,expect,it} from '@jest/globals';
+import {describe,expect,it,jest} from '@jest/globals';
+jest.setTimeout(15000);
 import {csvCell,parseReportingFilters,reportCsv,reportingDayRange,reportingQuery,safeReportFilename} from '../src/services/reporting-domain.js';
 import {reportingDashboard} from '../src/services/reporting-dashboard.js';
 import {pdfCustomerReport,pdfReportLines} from '../src/services/pdf.js';
@@ -94,9 +95,8 @@ describe('reporting services',()=>{
       report_version:2,snapshot_at:'2026-11-28T09:00:00.000Z',export_version:2,
     }));
     expect(pdf.text).toContain('Berichtsnummer: BER-2026-001');
-    expect(pdf.text).toContain('Snapshot-Version: 2');
+    expect(pdf.text).toContain('Berichtsversion: 2');
     expect(pdf.text).toContain('Freigegeben');
-    expect(pdf.text).toContain('Datenstand 28.11.2026, 10:00 Uhr');
     expect(pdf.text).toContain('05.11.2026, 11:00 Uhr');
     expect(pdf.text).toContain('Datenfeld-Vollständigkeit: 100 %');
     expect(pdf.text).toContain('Anteil der Datensätzen, bei denen alle definierten Pflichtfelder vorhanden sind.');

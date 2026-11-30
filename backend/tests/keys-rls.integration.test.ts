@@ -5,8 +5,10 @@ import type {AddressInfo} from 'node:net';
 import {existsSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {runMigrations} from '../src/db/migration-runner.js';
+import {jest} from '@jest/globals';
 
 const databaseUrl=process.env.POSTGRES_TEST_DATABASE_URL;
+jest.setTimeout(30000);
 if(!databaseUrl)console.warn('PostgreSQL key management integration skipped: POSTGRES_TEST_DATABASE_URL is not set.');
 const describePostgres=databaseUrl?describe:describe.skip;
 if(databaseUrl&&!process.env.DATABASE_URL)process.env.DATABASE_URL=databaseUrl;

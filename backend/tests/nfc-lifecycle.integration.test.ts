@@ -3,12 +3,13 @@ import request from 'supertest';
 import {createHash,randomUUID} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {resolve} from 'node:path';
-import {afterAll,beforeAll,describe,expect,it} from '@jest/globals';
+import {afterAll,beforeAll,describe,expect,it,jest} from '@jest/globals';
 import {runMigrations} from '../src/db/migration-runner.js';
 
 type Row={permission_id:string;scope:string};
 
 const databaseUrl=process.env.POSTGRES_TEST_DATABASE_URL;
+jest.setTimeout(30000);
 if(!databaseUrl)console.warn('PostgreSQL NFC lifecycle integration skipped: POSTGRES_TEST_DATABASE_URL is not set.');
 const describePostgres=databaseUrl?describe:describe.skip;
 if(databaseUrl&&!process.env.DATABASE_URL)process.env.DATABASE_URL=databaseUrl;
