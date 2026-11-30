@@ -3,7 +3,7 @@
 ## Ausgangszustand
 
 - Branch: qa/independent-final-audit
-- Commit: $(git rev-parse --short HEAD)
+- Commit: 4065285
 - Umgebung: lokale Docker-Compose-Testumgebung
 
 ## Geprüfte Korrekturen

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import {watchbookHashSecret,watchbookHashSecrets} from '../config/env.js';
+export function watchbookHmacKeyId(secret:string|null):string|null{return secret?crypto.createHash('sha256').update(secret).digest('hex').slice(0,12):null;}
+export function watchbookHmacSecretsForKey(keyId:string|null):string[]{if(keyId===null)return watchbookHashSecrets;if(!keyId)return [];const matching=watchbookHashSecrets.filter(secret=>watchbookHmacKeyId(secret)===keyId);return matching.length?matching:[];}
 
 export type HashInput=Record<string,unknown>;
 export type RevisionHashVersion='sha256-v1'|'sha256-v2';
@@ -32,19 +34,20 @@ function canonical(value:unknown):unknown{
 }
 export function canonicalJson(value:HashInput){return JSON.stringify(canonical(value));}
 export function sha256(value:string){return crypto.createHash('sha256').update(value,'utf8').digest('hex');}
-export function hmacFor(hash:string){return watchbookHashSecret?crypto.createHmac('sha256',watchbookHashSecret).update(hash).digest('hex'):null;}
-export function hashChain(value:HashInput,previous:string|null){
+export function hmacFor(hash:string,keyId:string|null=watchbookHmacKeyId(watchbookHashSecret)){const secrets=watchbookHmacSecretsForKey(keyId);return secrets.length?crypto.createHmac('sha256',secrets[0]).update(hash).digest('hex'):null;}
+export function hashChain(value:HashInput,previous:string|null,keyId:string|null=watchbookHmacKeyId(watchbookHashSecret)){
   const contentHash=sha256(canonicalJson(value));
   const chainHash=sha256(`${contentHash}:${previous??''}`);
-  return {contentHash,chainHash,integrityHmac:hmacFor(chainHash)};
+  return {contentHash,chainHash,integrityHmac:hmacFor(chainHash,keyId)};
 }
-export function verifyHash(value:HashInput,previous:string|null,contentHash:string|null,chainHashValue:string|null,hmac:string|null){
+export function verifyHash(value:HashInput,previous:string|null,contentHash:string|null,chainHashValue:string|null,hmac:string|null,keyId:string|null=null){
   if(!contentHash||!chainHashValue)return false;
-  const expected=hashChain(value,previous);
+  const expected=hashChain(value,previous,keyId);
   if(expected.contentHash!==contentHash||expected.chainHash!==chainHashValue)return false;
-  if(watchbookHashSecrets.length===0)return true;
+  const secrets=keyId===null?watchbookHashSecrets:watchbookHmacSecretsForKey(keyId);
+  if(secrets.length===0)return watchbookHashSecrets.length===0;
   if(hmac===null)return false;
-  return watchbookHashSecrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.chainHash).digest('hex')===hmac);
+  return secrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.chainHash).digest('hex')===hmac);
 }
 
 export type RevisionIntegrityInput={
@@ -56,30 +59,34 @@ function legacyPayload(payload:HashInput){
 }
 /** v1 bleibt für Bestandsrevisionen unverändert. v2 bindet zusätzlich
  *  Betreff und Korrekturbegründung in Nutzlast und Hashmaterial ein. */
-export function computeRevisionIntegrity(input:RevisionIntegrityInput,version:RevisionHashVersion='sha256-v1'){
+export function computeRevisionIntegrity(input:RevisionIntegrityInput,version:RevisionHashVersion='sha256-v1',keyId:string|null=watchbookHmacKeyId(watchbookHashSecret)){
   const payload=version==='sha256-v1'?legacyPayload(input.canonical_payload):input.canonical_payload;
   const canonicalPayload=canonicalJson(payload);
   const canonicalPayloadHash=sha256(canonicalPayload);
   const material=`${version}|${input.tenant_id}|${input.entry_id}|${input.revision_id}|${input.revision_no}|${input.created_at}|${canonicalPayload}|${input.previous_revision_hash??''}`;
   const revisionHash=sha256(material);
-  return {canonicalPayload,canonicalPayloadHash,revisionHash,hmac:hmacFor(revisionHash),hmacVersion:watchbookHashSecret?`hmac-${version}`:null};
+  return {canonicalPayload,canonicalPayloadHash,revisionHash,hmac:hmacFor(revisionHash,keyId),hmacVersion:watchbookHmacSecretsForKey(keyId).length?`hmac-${version}`:null};
 }
 export function verifyRevisionIntegrity(input:RevisionIntegrityInput,stored:{
-  canonical_payload_hash:string|null;revision_hash:string|null;hmac:string|null;hmac_version:string|null;hash_algorithm_version?:string|null;
+  canonical_payload_hash:string|null;revision_hash:string|null;hmac:string|null;hmac_version:string|null;hash_algorithm_version?:string|null;hmac_key_id?:string|null;
 }){
   const version:RevisionHashVersion=stored.hash_algorithm_version==='sha256-v2'?'sha256-v2':'sha256-v1';
   const expected=computeRevisionIntegrity(input,version);
   if(expected.canonicalPayloadHash!==stored.canonical_payload_hash||expected.revisionHash!==stored.revision_hash)return {valid:false,reason:'hash_mismatch' as const,expected,actual:stored.revision_hash};
-  if(watchbookHashSecrets.length>0){
-    const hmacValid=watchbookHashSecrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.revisionHash).digest('hex')===stored.hmac);
+  const keyId=(stored.hmac_key_id??null) as string|null;
+  const secrets=keyId===null?watchbookHashSecrets:watchbookHmacSecretsForKey(keyId);
+  if(secrets.length>0){
+    const hmacValid=secrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.revisionHash).digest('hex')===stored.hmac);
     if(!hmacValid||stored.hmac===null)return {valid:false,reason:'hmac_mismatch' as const,expected,actual:stored.hmac};
+  } else if(keyId!==null){
+    return {valid:false,reason:'hmac_mismatch' as const,expected,actual:stored.hmac};
   }
   return {valid:true,reason:null,expected,actual:stored.revision_hash};
 }
 
 export type IntegrityEntryRow={
   id:string;created_at:string;site_id:string|null;created_by:string;created_session_id:string;
-  previous_entry_hash:string|null;entry_content_hash:string|null;entry_hash:string|null;entry_hmac:string|null;
+  previous_entry_hash:string|null;entry_content_hash:string|null;entry_hash:string|null;entry_hmac:string|null;entry_hmac_key_id?:string|null;
 };
 export type IntegrityRevisionRow={
   id:string;entry_id:string;revision_no:number;created_at:string;canonical_payload_hash:string|null;
@@ -149,7 +156,7 @@ export function checkWatchbookIntegrity(entries:IntegrityEntryRow[],revisions:In
     if(!entry.entry_hash||!entry.entry_content_hash){
       status='missing_hash';reason='missing_entry_hash';
     }else{
-      const expected=hashChain(value,entry.previous_entry_hash??null);
+      const expected=hashChain(value,entry.previous_entry_hash??null,entry.entry_hmac_key_id??null);
       if(expected.contentHash!==entry.entry_content_hash||expected.chainHash!==entry.entry_hash){
         status='invalid';reason='hash_mismatch';
       }else if(options.fullChain&&entry.previous_entry_hash!==previousEntry){
@@ -181,6 +188,7 @@ export function checkWatchbookIntegrity(entries:IntegrityEntryRow[],revisions:In
           hmac:revision.integrity_hmac,
           hmac_version:revision.hmac_version,
           hash_algorithm_version:revision.hash_algorithm_version,
+          hmac_key_id:(revision.integrity_hmac_key_id??null) as string|null,
         });
         const hashesValid=result.expected.canonicalPayloadHash===revision.canonical_payload_hash
           && result.expected.revisionHash===revision.revision_hash;
