@@ -201,8 +201,8 @@ describe('central device management routes',()=>{
     activeUser=baseUser;
     const response=await request(app).delete(`/api/v1/devices/${device}`).set(headers);
     expect(response.status).toBe(204);
-    const call=queryMock.mock.calls.find(([sql])=>String(sql).startsWith('DELETE FROM devices'));
-    expect(String(call?.[0])).toContain("device_kind='operational'");
+    const call=queryMock.mock.calls.find(([sql])=>String(sql).startsWith('UPDATE devices'));
+    expect(String(call?.[0])).toContain("operational_status=$3");
   });
 
   it('lists DMS documents filtered by their device assignment',async()=>{
