@@ -129,3 +129,10 @@ Verbleibend:
 Verifikation:
 - `npm test -w backend -- --runInBand watchbook-integrity` → 8/8 Tests grün.
 - `npm run typecheck -w backend` und `npm run lint` grün.
+
+## Master 2.0 – Umgesetzte Konsolidierung
+
+- P0/P1: Generische CRUD-Mutationen und Audit-Ereignisse atomar; physische Löschungen durch Lebenszyklus-Archivierung ersetzt.
+- Wachbuch-HMAC: produktionspflichtiges Secret, Previous-Secret-Rotation und Integritätsstatus verbessert.
+- Frontend: zentrale Berechtigungsprüfung berücksichtigt jetzt Permission Grants und Scopes.
+- Verifikation: Backend-Typecheck/Lint grün, Frontend-Typecheck/Lint/Tests grün, Build grün.
