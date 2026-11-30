@@ -3,7 +3,7 @@
 ## Ausgangszustand
 
 - Branch: qa/independent-final-audit
-- Commit: 4065285
+- Commit: bd60549
 - Umgebung: lokale Docker-Compose-Testumgebung
 
 ## Geprüfte Korrekturen
