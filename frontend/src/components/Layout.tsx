@@ -63,7 +63,7 @@ export function Layout(){
   const user=storedUser();
   const visible=groups.map(group=>({
     ...group,
-    items:group.items.filter(([path, ,permission])=>(permissionAliases[path]??[permission]).some(hasPermission)),
+    items:group.items.filter(([path, ,permission])=>(permissionAliases[path]??[permission]).some(code=>hasPermission(code))),
   })).filter(group=>group.items.length);
   const currentPath=basePath(location.pathname);
   const meta=pageMeta[currentPath]??pageMeta['/'];
