@@ -74,7 +74,7 @@ const watchbookEntryFrom=`FROM watchbook_entries e
       AND ae.entity_id=e.id AND ae.event_type='watchbook.entry.corrected'
     ORDER BY ae.created_at DESC LIMIT 1) correction ON true`;
 
-export function buildEntryFilter(req:Express.Request,filters:z.infer<typeof entryFilters>){
+export async function buildEntryFilter(req:Express.Request,filters:z.infer<typeof entryFilters>){
   const {user,scope}=resolveWatchbookScope(req,'read');
   if(!scope)throw Object.assign(new Error('Unzureichende Berechtigungen'),{status:403});
   const params:unknown[]=[user.tenantId];
@@ -101,6 +101,27 @@ export function buildEntryFilter(req:Express.Request,filters:z.infer<typeof entr
     else add(p=>`e.site_id=ANY(${p(1)}::uuid[])`,user.siteIds??[]);
   }
   if(scope==='own')add(p=>`e.created_by=${p(1)}`,user.id);
+  // Mitarbeiter sehen nur Einträge von Objekten, denen sie tatsächlich
+  // zugeordnet waren; historische Zuordnungen bleiben zeitbezogen gültig.
+  if(user.role!=='admin'&&user.role!=='superadmin'){
+    const isUuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.tenantId);
+    const employee=isUuid?(await query('SELECT id FROM employees WHERE tenant_id=$1 AND user_id=$2',[user.tenantId,user.id])).rows[0] as {id:string}|undefined:undefined;
+    if(employee){
+      add(p=>`EXISTS (
+        SELECT 1 FROM employee_object_assignments oa
+        WHERE oa.tenant_id=${p(1)} AND oa.employee_id=${p(2)} AND oa.site_id=e.site_id
+          AND oa.starts_on <= (e.created_at AT TIME ZONE 'Europe/Berlin')::date
+          AND (oa.ends_on IS NULL OR oa.ends_on >= (e.created_at AT TIME ZONE 'Europe/Berlin')::date)
+        UNION ALL
+        SELECT 1 FROM schedule_assignments sa
+        JOIN schedule_shifts sh ON sh.tenant_id=sa.tenant_id AND sh.id=sa.shift_id
+        JOIN schedule_periods sp ON sp.tenant_id=sh.tenant_id AND sp.id=sh.period_id
+        WHERE sa.tenant_id=${p(1)} AND sa.employee_id=${p(2)} AND sh.site_id=e.site_id
+          AND sa.status='assigned' AND sp.status IN ('published','closed')
+          AND sh.starts_at <= e.created_at AND sh.ends_at > e.created_at
+      )`,user.tenantId,employee.id);
+    }
+  }
   // Sortierspalten stammen ausschließlich aus der zod-Enum; niemals aus rohen
   // Request-Parametern. e.id ist immer der eindeutige zweite Schlüssel.
   const sortColumns:Record<typeof filters.sort,string>={
@@ -173,7 +194,7 @@ async function createEntry(req:Express.Request,body:CreateEntryBody,client?:impo
 
 watchbookRouter.get('/watchbook/summary',requireWatchbookPermission('read'),async(req,res,next)=>{
   try{
-    const {where,params}=buildEntryFilter(req,entryFilters.parse({}));
+    const {where,params}=await buildEntryFilter(req,entryFilters.parse({}));
     const row=(await query(`SELECT
       COUNT(*)::int AS total_entries,
       COUNT(*) FILTER (WHERE (e.created_at AT TIME ZONE 'Europe/Berlin')::date=(now() AT TIME ZONE 'Europe/Berlin')::date)::int AS entries_today,
@@ -210,7 +231,7 @@ watchbookRouter.get('/watchbook/export',requireWatchbookPermission('read'),async
     const {report,format:_format,...filterInput}=parsed;
     const filters=entryFilters.parse({...range,...filterInput,critical:report==='critical'?'true':filterInput.critical,status:report==='open'?'open':filterInput.status,page:1,pageSize:200,sort:'date',dir:'asc'});
     if(parsed.report==='object'&&!filters.site_id)throw Object.assign(new Error('Für den Objektbericht ist ein Objekt erforderlich.'),{status:400});
-    const {where,params,orderBy}=buildEntryFilter(req,filters);
+    const {where,params,orderBy}=await buildEntryFilter(req,filters);
     const rows=(await query(`SELECT e.id,e.created_at,s.name site_name,c.name category_name,p.name priority_name,r.subject,r.content,r.status,r.revision_no,u.email author_email,
       correction.corrected_at corrected_at
       ${watchbookEntryFrom} ${where} ${orderBy}`,params)).rows;
@@ -401,7 +422,7 @@ watchbookRouter.post('/watchbook/entries/:id/handover-links',requireWatchbookPer
 watchbookRouter.get('/watchbook/entries',requireWatchbookPermission('read'),async(req,res,next)=>{
   try{
     const filters=entryFilters.parse(req.query);
-    const {where,params,orderBy}=buildEntryFilter(req,filters);
+    const {where,params,orderBy}=await buildEntryFilter(req,filters);
     const total=(await query(`SELECT COUNT(*)::int AS total ${watchbookEntryFrom} ${where}`,params)).rows[0].total as number;
     const pages=Math.max(1,Math.ceil(total/filters.pageSize));
     const offset=(filters.page-1)*filters.pageSize;
@@ -420,7 +441,7 @@ watchbookRouter.get('/watchbook/entries/:id',requireWatchbookPermission('read'),
   try{
     const entryId=uuid.parse(String(req.params.id));
     await authorizeWatchbookEntryAccess(req,entryId,'read');
-    const {where,params}=buildEntryFilter(req,entryFilters.parse({}));
+    const {where,params}=await buildEntryFilter(req,entryFilters.parse({}));
     params.push(entryId);
     const rows=(await query(`SELECT e.id,e.site_id,s.name site_name,e.created_by,e.created_at,e.client_entry_id,
       r.id revision_id,r.revision_no,r.subject,r.content,r.status,r.created_at revision_created_at,(r.revision_hash IS NOT NULL) AS hash_present,
