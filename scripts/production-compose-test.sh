@@ -4,6 +4,7 @@ set -euo pipefail
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/securityops-production-compose.XXXXXX")"
@@ -48,6 +49,7 @@ if grep -q '/docker-entrypoint-initdb.d' "$work_dir/docker-compose.production.ym
   echo "Production Compose must not let PostgreSQL execute backend migrations" >&2
   exit 1
 fi
+watchbook_hash_secret="$(openssl rand -hex 32)"
 cat >"$work_dir/.env.production" <<EOF
 POSTGRES_USER=securityops
 POSTGRES_PASSWORD=compose-test-password
@@ -56,8 +58,13 @@ CORS_ORIGIN=https://pi5.example.test
 HTTP_PORT=$http_port
 API_PORT=$api_port
 # Ephemeral CI/integration-test markers only; never use these values in production.
+# The watchbook HMAC secret is generated per run and never committed.
 MFA_ENCRYPTION_KEY=ci-production-compose-test-only-not-a-secret
+WATCHBOOK_HASH_SECRET=$watchbook_hash_secret
+WATCHBOOK_REMINDER_INTERVAL_MS=3600000
 KEY_QR_SECRET=ci-production-compose-test-qr-secret-9f2c7a41e6b8d350
+MINIO_ROOT_USER=ci-compose-test-minio
+MINIO_ROOT_PASSWORD=ci-compose-test-minio-secret-9f2c7a41e6b8d350
 EOF
 
 baseline_migration_count="$(find "$work_dir/backend/migrations" -maxdepth 1 -type f -name '*.sql' | wc -l | tr -d ' ')"
@@ -69,14 +76,14 @@ wait_for() {
     sleep 2
   done
   "${compose[@]}" ps
-  "${compose[@]}" logs --no-color db backend frontend
+  "${compose[@]}" logs --no-color db minio minio-init clamav backend frontend
   return 1
 }
 
 assert_health() {
   for _ in $(seq 1 45); do
     all_healthy=true
-    for service in db backend frontend; do
+    for service in db minio clamav backend frontend; do
       container="$("${compose[@]}" ps -q "$service")"
       status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")"
       if [ "$status" != healthy ]; then all_healthy=false; fi
@@ -84,7 +91,7 @@ assert_health() {
     if [ "$all_healthy" = true ]; then return 0; fi
     sleep 2
   done
-  for service in db backend frontend; do
+  for service in db minio clamav backend frontend; do
     container="$("${compose[@]}" ps -q "$service")"
     status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")"
     echo "$service health is $status" >&2
@@ -100,6 +107,7 @@ echo "Starting fresh production stack"
 "${compose[@]}" up -d --build
 wait_for "http://127.0.0.1:$api_port/ready"
 wait_for "http://127.0.0.1:$http_port/ready"
+wait_for "http://127.0.0.1:$api_port/ready/dms"
 assert_health
 test "$(psql "SELECT count(*) FROM securityops_migrations;")" = "$expected_migrations"
 test "$(psql "SELECT count(*) FROM securityops_migrations WHERE baseline=false;")" = "$expected_migrations"

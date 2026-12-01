@@ -5,6 +5,8 @@ import { env } from "./config/env.js";
 const fixture = process.env.E2E_FIXTURE === "isolated";
 const email = process.env.E2E_EMAIL;
 const password = process.env.E2E_PASSWORD;
+const adminEmail = process.env.E2E_ADMIN_EMAIL ?? "e2e-qm-admin@example.invalid";
+const adminPassword = process.env.E2E_ADMIN_PASSWORD ?? password;
 const tenantName = process.env.E2E_TENANT_NAME ?? "e2e-phase-4";
 
 if (
@@ -35,6 +37,8 @@ const ids = {
   qualification: "00000000-0000-4000-8000-000000000113",
   authorUser: "00000000-0000-4000-8000-000000000114",
   viewerUser: "00000000-0000-4000-8000-000000000118",
+  adminUser: "00000000-0000-4000-8000-000000000119",
+  portalUser: "00000000-0000-4000-8000-000000000120",
   fixtureSession: "00000000-0000-4000-8000-000000000115",
   ruleProfile: "00000000-0000-4000-8000-000000000116",
   operationalDevice: "00000000-0000-4000-8000-000000000117",
@@ -69,6 +73,31 @@ try {
       ON CONFLICT(id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,
         role='viewer',mfa_secret_ciphertext=NULL,mfa_secret_nonce=NULL,mfa_secret_tag=NULL,mfa_enrolled_at=NULL,updated_at=now()`,
     [ids.viewerUser, ids.tenant, "e2e-viewer@example.invalid", hash],
+  );
+  // Der Fixture-Admin besitzt die Katalog-/Erinnerungs-Rechte des admin-Rolle.
+  // MFA ist ausschließlich für diesen isolierten Test-Tenant deaktiviert; die
+  // Produktionspolicy bleibt unberührt.
+  await client.query(
+    `INSERT INTO users(id,tenant_id,email,password_hash,role,mfa_secret_ciphertext,mfa_secret_nonce,mfa_secret_tag,mfa_enrolled_at)
+      VALUES($1,$2,$3,$4,'admin',NULL,NULL,NULL,NULL)
+      ON CONFLICT(id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,
+        role='admin',mfa_secret_ciphertext=NULL,mfa_secret_nonce=NULL,mfa_secret_tag=NULL,mfa_enrolled_at=NULL,updated_at=now()`,
+    [ids.adminUser, ids.tenant, adminEmail, await argon2.hash(adminPassword!, { type: argon2.argon2id })],
+  );
+  // Externer Portalbenutzer ohne interne Berichtsrechte. Die Zuordnung zu einem
+  // Kunden erfolgt ausschließlich über customer_portal_access.
+  await client.query(
+    `INSERT INTO users(id,tenant_id,email,password_hash,role,mfa_secret_ciphertext,mfa_secret_nonce,mfa_secret_tag,mfa_enrolled_at)
+      VALUES($1,$2,$3,$4,'customer_portal_user',NULL,NULL,NULL,NULL)
+      ON CONFLICT(id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,
+        role='customer_portal_user',mfa_secret_ciphertext=NULL,mfa_secret_nonce=NULL,mfa_secret_tag=NULL,mfa_enrolled_at=NULL,updated_at=now()`,
+    [ids.portalUser, ids.tenant, process.env.E2E_PORTAL_EMAIL ?? "e2e-portal@example.invalid", hash],
+  );
+  await client.query(
+    `INSERT INTO tenant_mfa_policies(tenant_id,required_roles,updated_at)
+      VALUES($1,ARRAY[]::text[],now())
+      ON CONFLICT(tenant_id) DO UPDATE SET required_roles=ARRAY[]::text[],updated_at=now()`,
+    [ids.tenant],
   );
   await client.query(
     `INSERT INTO sessions(id,tenant_id,user_id,token_hash,csrf_token,expires_at)
@@ -113,9 +142,10 @@ try {
     [ids.objectAssignment,ids.tenant,ids.employee,ids.site],
   );
   await client.query(
-    `INSERT INTO employee_qualifications(id,tenant_id,employee_id,code,valid_from,valid_until,document_id,status,notes,updated_at)
-     VALUES($1,$2,$3,'erste_hilfe',CURRENT_DATE - interval '700 days',CURRENT_DATE + interval '20 days',NULL,'valid','E2E expiring qualification',now())
-     ON CONFLICT (tenant_id, employee_id, code) DO UPDATE SET valid_from=EXCLUDED.valid_from,valid_until=EXCLUDED.valid_until,
+    `INSERT INTO employee_qualifications(id,tenant_id,employee_id,code,valid_from,valid_until,valid_until_source,document_id,status,notes,updated_at)
+     VALUES($1,$2,$3,'erste_hilfe',CURRENT_DATE - interval '700 days',CURRENT_DATE + interval '20 days','manual',NULL,'valid','E2E expiring qualification',now())
+     ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,employee_id=EXCLUDED.employee_id,code=EXCLUDED.code,
+       valid_from=EXCLUDED.valid_from,valid_until=EXCLUDED.valid_until,valid_until_source='manual',
        document_id=NULL,status='valid',notes=EXCLUDED.notes,revoked_at=NULL,updated_at=now()`,
     [ids.qualification, ids.tenant, ids.employee],
   );
@@ -174,7 +204,10 @@ try {
   console.log(
     JSON.stringify({
       email,
+      adminEmail,
       authorEmail: "e2e-author@example.invalid",
+      portalEmail: process.env.E2E_PORTAL_EMAIL ?? "e2e-portal@example.invalid",
+      portalUserId: ids.portalUser,
       tenantId: ids.tenant,
       siteId: ids.site,
       employeeId: ids.employee,

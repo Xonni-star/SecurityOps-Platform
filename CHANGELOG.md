@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Added migration 079 with the dedicated `watchbook:integrity:read` permission for admin/operator (tenant), superadmin (system) and `watchbook_object_lead` (site), plus a guard for the unique watchbook revision constraint without silently repairing duplicates.
+- Centralized watchbook authorization across read/history/integrity/create/correct/close/attach/link/measure actions, including audited denials with reason, permission, scope, site and entry IDs; entries without a site remain inaccessible to site-only scopes.
+- Made watchbook integrity reporting grouped and deterministic with explicit `valid|invalid|unverifiable|missing_hash|hmac_unavailable` statuses and no hash, HMAC or secret values in API responses or the UI.
+- Made `WATCHBOOK_HASH_SECRET` mandatory in production/staging with strong-random and cross-secret uniqueness validation; local development/test may omit it and then reports `hmac_unavailable`/`authenticated:false` instead of assuming protection.
+- Hardened corrections with a transaction, `FOR UPDATE`, in-transaction authorization, optional `expected_revision_no` and `409 WATCHBOOK_REVISION_CONFLICT`; correction reasons are no longer written verbatim to the audit event.
+- Hardened offline `watchbook.entry` replays with re-authorization and the `SYNC_RECEIPT_OWNER_MISMATCH` and `SYNC_HASH_MISMATCH` conflict codes, both audited as `watchbook.sync.conflict`.
+- Extended the OpenAPI watchbook paths, integrity schemas and reason codes, and updated deployment configuration and operational documentation for the new secret and permission rules.
+- Added migration 080 and the operative watchbook workspace: task/incident/deadline views, structured append-only handover sections, reports, escalation levels and exception-based task closure on the existing operational records.
+- Added central authorization and fresh in-transaction re-authorization for all operative watchbook mutations, including idempotent offline replays with sync conflict reason codes and audited denials.
+- Added a tenant-scoped, lease-guarded watchbook reminder worker with deterministic notification event keys and transaction-local row locks.
+- Added permission-gated watchbook navigation and operative panels plus backend, frontend, PostgreSQL and real-browser E2E coverage for the new workspace.
+- Documented `WATCHBOOK_REMINDER_INTERVAL_MS` in the environment, production Compose, installer and readiness checklist.
+- Added migration 081 and the permission-gated Watchbook Intelligence & Management Center: ten server-side analyses from existing records, narrowest-scope aggregation, explicit incomplete-data states and rule-based security status without invented risk values. Migration 082 makes report-run creators nullable so the existing `ON DELETE SET NULL` foreign key can actually release deleted users; ownerless reports remain inaccessible in site/own scopes.
+- Added central report templates and immutable, already-filtered report snapshots with ten report types; PDF uses the existing PDF generator and CSV is UTF-8 BOM encoded with formula-injection hardening.
+- Added an Intelligence section to the existing watchbook page with deep links, shared filters, preserved drill-down context and permission-derived area availability, using existing CSS components instead of a new chart library.
+- Documented calculation rules and security thresholds and added backend, PostgreSQL/RLS, frontend, OpenAPI and browser coverage for the new reporting center.
+
 ## 1.3.0 - Enterprise key management cockpit
 
 - Extended the existing `/keys` module into a server-side cockpit with six real KPIs, expandable secondary metrics and A/B/C actions that deep-link to the concrete key file.

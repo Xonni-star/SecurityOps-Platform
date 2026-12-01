@@ -19,6 +19,7 @@ enabled target received every artifact.
 
 Targets support local files, SMB/CIFS, SFTP and S3-compatible storage. Unencrypted FTP is not supported; any future FTPS support must remain a separate encrypted adapter and API type. Target secrets are encrypted with `BACKUP_SECRET_KEY` or represented
 by an external `secret_ref`; secrets are never returned by the API or logged.
+`BACKUP_SECRET_KEY` must be distinct from `MFA_ENCRYPTION_KEY`, `KEY_QR_SECRET`/`KEY_QR_SECRET_PREVIOUS` and the server-side `WATCHBOOK_HASH_SECRET`, which is mandatory in production/staging for watchbook integrity evidence.
 Retries and failed target runs remain explicit evidence.
 
 ## Retention and prerequisites

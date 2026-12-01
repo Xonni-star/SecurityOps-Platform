@@ -16,6 +16,7 @@ export function mergeCorrection(
     const error=Object.assign(new Error('Geschlossene Wachbucheinträge können nicht wieder geöffnet werden.'),{
       status:409,
       code:'WATCHBOOK_INVALID_STATE_TRANSITION',
+      reason_code:'WATCHBOOK_INVALID_STATE_TRANSITION',
     });
     throw error;
   }

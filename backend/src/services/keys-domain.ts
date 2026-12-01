@@ -16,7 +16,7 @@ const transitions:Record<KeyMovement,{from:KeyStatus[];to:KeyStatus|'preserve'}>
 export function transitionKeyStatus(status:KeyStatus,movement:KeyMovement):KeyStatus{
   const transition=transitions[movement];
   if(!transition.from.includes(status)){
-    throw Object.assign(new Error(`Invalid key status transition: ${status} -> ${movement}`),{status:409,code:'KEY_INVALID_STATUS_TRANSITION'});
+    throw Object.assign(new Error(`Ungültiger Schlüsselstatuswechsel: ${status} -> ${movement}`),{status:409,code:'KEY_INVALID_STATUS_TRANSITION'});
   }
   return transition.to==='preserve'?status:(transition.to as KeyStatus);
 }
@@ -47,15 +47,15 @@ export function validateBundleReturn(
   actor:{actorUserId:string;operator:boolean},
 ){
   if(new Set(requestedKeyIds).size!==requestedKeyIds.length){
-    throw Object.assign(new Error('Each bundle key may only be returned once'),{status:400,code:'KEY_BUNDLE_DUPLICATE_KEY'});
+    throw Object.assign(new Error('Jeder Bundschlüssel darf nur einmal zurückgegeben werden'),{status:400,code:'KEY_BUNDLE_DUPLICATE_KEY'});
   }
   const byId=new Map(keys.map(key=>[key.id,key]));
   const selected=requestedKeyIds.map(keyId=>{
     const key=byId.get(keyId);
-    if(!key)throw Object.assign(new Error('Every requested key must belong to the bundle'),{status:404,code:'KEY_BUNDLE_MEMBER_NOT_FOUND'});
-    if(key.status!=='issued')throw Object.assign(new Error(`Key ${key.id} is not issued`),{status:409,code:'KEY_BUNDLE_INVALID_KEY_STATUS'});
+    if(!key)throw Object.assign(new Error('Jeder angeforderte Schlüssel muss zum Schlüsselbund gehören'),{status:404,code:'KEY_BUNDLE_MEMBER_NOT_FOUND'});
+    if(key.status!=='issued')throw Object.assign(new Error(`Schlüssel ${key.id} ist nicht ausgegeben`),{status:409,code:'KEY_BUNDLE_INVALID_KEY_STATUS'});
     if(!canReturnKey({actorUserId:actor.actorUserId,holderUserId:key.holder_user_id,operator:actor.operator})){
-      throw Object.assign(new Error(`Actor may not return key ${key.id}`),{status:403,code:'KEY_BUNDLE_RETURN_FORBIDDEN'});
+      throw Object.assign(new Error(`Akteur darf Schlüssel ${key.id} nicht zurückgeben`),{status:403,code:'KEY_BUNDLE_RETURN_FORBIDDEN'});
     }
     return key;
   });
@@ -79,9 +79,11 @@ export type QrTokenVerification=
   {valid:true;tenantId:string;keyId:string;expiresAt:string}
   |{valid:false;reason:'malformed'|'invalid_signature'|'expired'|'tenant_mismatch'|'key_mismatch'};
 
-/** Constant-time HMAC verification with tenant, key and expiry binding. */
+/** Constant-time HMAC verification with tenant, key and expiry binding.
+ *  Several secrets may be passed during a rotation: the active one first,
+ *  followed by retired secrets whose references have not expired yet. */
 export function verifyKeyQrToken(
-  secret:string,
+  secret:string|string[],
   token:string,
   expected:{tenantId:string;keyId?:string},
   now=new Date(),
@@ -97,9 +99,13 @@ export function verifyKeyQrToken(
   if(typeof tid!=='string'||typeof kid!=='string'||typeof exp!=='string')return fail('malformed');
   const expiresAt=new Date(exp);
   if(!Number.isFinite(expiresAt.getTime()))return fail('malformed');
-  const expectedSignature=crypto.createHmac('sha256',secret).update(payloadPart).digest();
+  const secrets=Array.isArray(secret)?secret:[secret];
   const providedSignature=Buffer.from(signaturePart,'base64url');
-  if(expectedSignature.length!==providedSignature.length||!crypto.timingSafeEqual(expectedSignature,providedSignature))return fail('invalid_signature');
+  const signatureValid=secrets.some(candidate=>{
+    const expectedSignature=crypto.createHmac('sha256',candidate).update(payloadPart).digest();
+    return expectedSignature.length===providedSignature.length&&crypto.timingSafeEqual(expectedSignature,providedSignature);
+  });
+  if(!signatureValid)return fail('invalid_signature');
   if(tid!==expected.tenantId)return fail('tenant_mismatch');
   if(expected.keyId&&kid!==expected.keyId)return fail('key_mismatch');
   if(expiresAt.getTime()<=now.getTime())return fail('expired');

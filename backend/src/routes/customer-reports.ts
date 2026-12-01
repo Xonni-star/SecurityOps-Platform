@@ -3,19 +3,29 @@ import {z} from 'zod';
 import {query} from '../db/pool.js';
 import {requireAuth,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
+import {pdfReportLines} from '../services/pdf.js';
+import {customerReportDayRange} from '../services/customer-report-domain.js';
+import {csvCell} from '../services/reporting-domain.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {portalIdentities} from './customer-report-center.js';
 
 const uuid=z.string().uuid();
 const reportKind=z.enum(['control-walks','watchbook','alarms','incidents']);
 type Row=Record<string,unknown>;
 
+function berlinDay(value:Date){
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(value);
+  const part=(type:string)=>parts.find(entry=>entry.type===type)?.value??'';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
 function scopeSite(req:Request,siteId:string|undefined,permission:string){
   const user=req.user!;
   const grants=normalizePermissionGrants(user.permissionGrants,user.permissions);
   const scope=effectivePermissionScope(grants,permission,{role:user.role,isSystemAdmin:user.isSystemAdmin===true});
-  if(!scope)throw Object.assign(new Error('Insufficient permissions'),{status:403});
-  if(siteId&&user.siteIds?.length&&!user.siteIds.includes(siteId))throw Object.assign(new Error('Insufficient permissions for this site'),{status:403});
-  if(scope==='site'&&siteId&&!canAccessResource({userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,siteIds:user.siteIds??[],grants},scope,{tenantId:user.tenantId,siteId}))throw Object.assign(new Error('Insufficient permissions for this site'),{status:403});
+  if(!scope)throw Object.assign(new Error('Unzureichende Berechtigungen'),{status:403});
+  if(siteId&&user.siteIds?.length&&!user.siteIds.includes(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
+  if(scope==='site'&&siteId&&!canAccessResource({userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,siteIds:user.siteIds??[],grants},scope,{tenantId:user.tenantId,siteId}))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
   return scope;
 }
 
@@ -50,27 +60,35 @@ async function rowsFor(req:Request,kind:z.infer<typeof reportKind>,from:Date,to:
 
 function csv(rows:Row[]){
   const headers=rows.length?Object.keys(rows[0]):['result'];
-  return [headers.join(','),...rows.map(row=>headers.map(key=>`"${String(row[key]??'').replaceAll('"','""')}"`).join(','))].join('\n');
+  return `\uFEFF${[headers.map(csvCell).join(','),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(','))].join('\r\n')}\r\n`;
 }
-function pdf(kind:string,rows:Row[]){
-  const text=`SecurityOps customer evidence - ${kind}\nDIN-77200 documentation profile; not a legal or certification statement.\n\n${rows.map(row=>Object.entries(row).map(([key,value])=>`${key}: ${String(value??'')}`).join(' | ')).join('\n')}`.replace(/[()\\]/g,'\\$&').replace(/\n/g,') Tj 0 -14 Td (');
-  const output=`%PDF-1.4
-1 0 obj<< /Type /Catalog /Pages 2 0 R>>endobj
-2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1>>endobj
-3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources<< /Font<< /F1 5 0 R>>>>>>endobj
-4 0 obj<< /Length ${text.length+35}>>stream
-BT /F1 9 Tf 36 756 Td (${text}) Tj ET
-endstream endobj
-5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica>>endobj
-xref
-0 6
-0000000000 65535 f
-trailer<< /Size 6 /Root 1 0 R>>
-startxref
-0
-%%EOF`;
-  return Buffer.from(output);
+async function pdf(kind:string,rows:Row[]){
+  return pdfReportLines([
+    `SecurityOps Kunden-Nachweise – ${kind}`,
+    'DIN-77200-Dokumentationsprofil; keine rechtliche oder Zertifizierungsaussage.',
+    `Nachweise: ${rows.length}`,
+    '',
+    ...rows.map(row=>Object.entries(row).map(([key,value])=>`${key}: ${String(value??'')}`).join(' | ')),
+  ]);
 }
+/** Das Kundenportal liefert ausschließlich freigegebene Schnappschüsse. */
+async function releasedPortalRows(req:Request,kind:string,from:Date,to:Date,customerIds:string[]|null,allowedSiteIds?:string[],siteId?:string){
+  const range=customerReportDayRange({from:from.toISOString().slice(0,10),to:to.toISOString().slice(0,10)});
+  const result=await query<{id:string;rows:Row[]}>(
+    `SELECT id,rows FROM customer_report_releases WHERE tenant_id=$1 AND status='approved' AND kind=$2
+     AND ($3::uuid[] IS NULL OR customer_id=ANY($3))
+     AND (filters->>'from' IS NULL OR filters->>'from' <= $4)
+     AND (filters->>'to' IS NULL OR filters->>'to' >= $5)
+     AND ($6::uuid IS NULL OR filters->>'site_id'=$6::text OR filters->>'site_id' IS NULL)
+     ORDER BY approved_at DESC LIMIT 1`,
+    [req.user!.tenantId,kind,customerIds,range.toDay,range.fromDay,siteId??null]);
+  const release=result.rows[0];
+  if(!release)throw Object.assign(new Error('Für diesen Zeitraum liegt kein freigegebener Kundenbericht vor'),{status:404});
+  // Der legacy-Portalpfad darf keine Nachweise aus Objekten liefern, für die
+  // der Portalbenutzer keine aktive Zuordnung besitzt.
+  const permitted=new Set(allowedSiteIds??[]);
+  return {id:release.id,rows:(Array.isArray(release.rows)?release.rows:[]).filter(row=>
+    (!siteId||row.site_id===siteId)&&(!allowedSiteIds||permitted.has(String(row.site_id))))};}
 
 export const customerReportsRouter=Router();
 customerReportsRouter.use((req,res,next)=>/^\/(customer-reports|customer-portal)/.test(req.path)?requireAuth(req,res,next):next());
@@ -82,28 +100,54 @@ async function reportRequest(req:Request,res:any,next:any,portal=false){
     const to=typeof req.query.to==='string'?new Date(req.query.to):new Date();
     const siteId=typeof req.query.site_id==='string'?uuid.parse(req.query.site_id):undefined;
     const customerId=typeof req.query.customer_id==='string'?uuid.parse(req.query.customer_id):undefined;
-    if(Number.isNaN(from.valueOf())||Number.isNaN(to.valueOf())||from>to)throw Object.assign(new Error('Invalid date range'),{status:400});
+    if(Number.isNaN(from.valueOf())||Number.isNaN(to.valueOf())||from>to)throw Object.assign(new Error('Ungültiger Zeitraum'),{status:400});
+    const identities=portal?await portalIdentities(req,customerId??null):null;
+    const internalPortal=Boolean(identities?.some(identity=>identity.internal));
+    const portalCustomerIds=identities&&!internalPortal
+      ?identities.map(identity=>String(identity.customerId)).filter(Boolean)
+      :null;
+    const portalSiteIds=identities&&!internalPortal
+      ?Array.from(new Set(identities.flatMap(identity=>identity.siteIds)))
+      :undefined;
+    if(identities&&!internalPortal){
+      if(customerId&&!portalCustomerIds?.includes(customerId))
+        throw Object.assign(new Error('Kein Zugriff auf diesen Kunden'),{status:403});
+      if(!portalCustomerIds?.length)throw Object.assign(new Error('Kein aktiver Kundenportalzugang vorhanden'),{status:403});
+    }
     const permission=portal?'customer_portal:read':'customer_reports:export';
     const scope=scopeSite(req,siteId,permission);
     let siteIds:string[]|undefined;
     if(customerId){
-      if(!((await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[req.user!.tenantId,customerId])).rows[0]))throw Object.assign(new Error('Customer not found'),{status:404});
-      const links=(await query(`SELECT site_id FROM customer_sites WHERE tenant_id=$1 AND customer_id=$2 AND relationship_status='active'`,[req.user!.tenantId,customerId])).rows as {site_id:string}[];
+      const asOfDay=berlinDay(to);
+      if(!((await query(`SELECT id FROM customers WHERE tenant_id=$1 AND id=$2
+        AND (started_on IS NULL OR started_on <= $3::date)
+        AND (ended_on IS NULL OR ended_on >= $3::date)`,[req.user!.tenantId,customerId,asOfDay])).rows[0]))throw Object.assign(new Error('Kunde nicht gefunden'),{status:404});
+      const links=(await query(`SELECT cs.site_id FROM customer_sites cs
+        WHERE cs.tenant_id=$1 AND cs.customer_id=$2 AND cs.relationship_status='active'
+          AND (cs.starts_on IS NULL OR cs.starts_on <= $3::date)
+          AND (cs.ends_on IS NULL OR cs.ends_on >= $3::date)`,[req.user!.tenantId,customerId,asOfDay])).rows as {site_id:string}[];
       siteIds=links.map(link=>link.site_id);
-      if(siteId&&!siteIds.includes(siteId))throw Object.assign(new Error('Site is not linked to this customer'),{status:400});
+      if(siteId&&!siteIds.includes(siteId))throw Object.assign(new Error('Objekt ist nicht mit diesem Kunden verknüpft'),{status:400});
     }
     if(scope==='site'){
       const permitted=new Set(req.user!.siteIds??[]);
       siteIds=siteIds?siteIds.filter(id=>permitted.has(id)):(req.user!.siteIds??[]);
-      if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Insufficient permissions for this site'),{status:403});
-      if(customerId&&siteIds.length===0)throw Object.assign(new Error('No accessible customer sites'),{status:403});
+      if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
+      if(customerId&&siteIds.length===0)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
     }
-    const rawRows=await rowsFor(req,kind,from,to,siteId,siteIds);
-    const rows=portal?rawRows.map(row=>Object.fromEntries(Object.entries(row).filter(([key])=>!['content','description','author_email'].includes(key)))):rawRows;
-    await recordAudit(req.user!.tenantId,req.user!.id,portal?'customer.portal.viewed':'customer.report.exported',portal?'customer_portal':'customer_report',undefined,{kind,site_id:siteId??null,customer_id:customerId??null,from:from.toISOString(),to:to.toISOString(),count:rows.length,format:portal?'json':req.query.format==='pdf'?'pdf':'csv',documentation_profile:'DIN-77200'});
-    if(portal)return res.json({kind,documentation_profile:'DIN-77200 documentation profile; not a legal or certification statement.',from,to,rows});
-    if(req.query.format==='pdf')return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-evidence.pdf"`).send(pdf(kind,rows));
-    return res.type('text/csv').set('content-disposition',`attachment; filename="${kind}-evidence.csv"`).send(csv(rows));
+    if(portalSiteIds){
+      const permitted=new Set(portalSiteIds);
+      siteIds=siteIds?siteIds.filter(id=>permitted.has(id)):[...permitted];
+      if(siteId&&!permitted.has(siteId))throw Object.assign(new Error('Kein Zugriff auf Objekt'),{status:403});
+      if(!siteIds.length)throw Object.assign(new Error('Keine zugänglichen Kundenstandorte'),{status:403});
+    }
+    const released=portal?await releasedPortalRows(req,kind,from,to,
+      internalPortal?(customerId?[customerId]:null):portalCustomerIds,siteIds,siteId):null;
+    const rows=released?released.rows:await rowsFor(req,kind,from,to,siteId,siteIds);
+    await recordAudit(req.user!.tenantId,req.user!.id,portal?'customer.portal.viewed':'customer.report.exported',portal?'customer_portal':'customer_report',released?.id,{kind,release_id:released?.id??null,site_id:siteId??null,customer_id:customerId??null,from:from.toISOString(),to:to.toISOString(),count:rows.length,format:portal?'json':req.query.format==='pdf'?'pdf':'csv',documentation_profile:'DIN-77200'});
+    if(portal)return res.json({kind,documentation_profile:'DIN-77200-Dokumentationsprofil; keine rechtliche oder Zertifizierungsaussage.',from,to,rows});
+    if(req.query.format==='pdf')return res.type('application/pdf').set('content-disposition',`attachment; filename="${kind}-nachweise.pdf"`).send(await pdf(kind,rows));
+    return res.type('text/csv').set('content-disposition',`attachment; filename="${kind}-nachweise.csv"`).send(csv(rows));
   }catch(error){next(error);}
 }
 

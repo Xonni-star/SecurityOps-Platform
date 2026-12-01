@@ -138,7 +138,7 @@ describe('object management',()=>{
       }]);
       if(sql.includes('WITH action_source AS'))return result([
         {id:'task-1',site_id:site,site_name:'Headquarters',entity_id:'task-1',employee_id:null,severity:'high',category:'Aufgaben',title:'Überfällige Aufgabe: Report',detail:'Kunde: North Client',due_on:'2026-11-20',tab:'aufgaben',permission:'customers:read',target:`/sites/${site}/aufgaben?task=task-1`},
-        {id:'hazard-1',site_id:site,site_name:'Headquarters',entity_id:'hazard-1',employee_id:null,severity:'critical',category:'Gefährdungen',title:'Kritische Gefährdung: Fire',detail:'Risikoscore 22',due_on:'2026-11-24',tab:'gefaehrdungen',permission:'sites:read',target:`/sites/${site}/gefaehrdungen?hazard=hazard-1`},
+        {id:'hazard-1',site_id:site,site_name:'Headquarters',entity_id:'hazard-1',employee_id:null,severity:'critical',category:'Gefährdungen',title:'Kritische Gefährdung: Fire',detail:'Risikowert 22',due_on:'2026-11-24',tab:'gefaehrdungen',permission:'sites:read',target:`/sites/${site}/gefaehrdungen?hazard=hazard-1`},
         {id:'qualification-1',site_id:site,site_name:'Headquarters',entity_id:'q-1',employee_id:'employee-1',severity:'medium',category:'Personal',title:'Qualifikation prüfen: Mia Guard',detail:'Nachweis fehlt',due_on:'2026-12-20',tab:'personal',permission:'qualifications:read',target:'/employees/employee-1/qualifikationen?qualification=q-1'},
       ]);
       return result([]);
@@ -153,6 +153,12 @@ describe('object management',()=>{
     const priorityCall=queryMock.mock.calls.find(([sql])=>String(sql).includes('WITH action_source AS'));
     expect(priorityCall?.[0]).toContain("WHEN a.tab='gefaehrdungen' THEN '/sites/'||a.site_id||'/gefaehrdungen?hazard='||a.entity_id");
     expect(priorityCall?.[1]).toEqual([tenant,[site],[site],[site],[site],[site],[site],[site],[site]]);
+    expect(priorityCall?.[0]).toContain("(now() AT TIME ZONE 'Europe/Berlin')::date");
+    expect(priorityCall?.[0]).toContain('oa.starts_on<=');
+    expect(priorityCall?.[0]).toContain('c.id=q.catalog_id OR (q.catalog_id IS NULL AND c.code=q.code)');
+    expect(priorityCall?.[0]).toContain('c.active IS FALSE');
+    expect(priorityCall?.[0]).toContain("d.document_status<>'active'");
+    expect(priorityCall?.[0]).toContain("dv.lifecycle_state IS DISTINCT FROM 'available'");
   });
 
   it('does not request customer, contract, employee or DMS aggregates without their read scopes',async()=>{
@@ -400,7 +406,8 @@ describe('object management',()=>{
         {code:'handover:read',scope:'site'},
       ],
     };
-    const qualification={id:'qualification-1',employee_id:'employee-1',employee_name:'Mia Guard',code:'first_aid',computed_status:'expiring'};
+    const qualification={id:'qualification-1',employee_id:'employee-1',employee_name:'Mia Guard',code:'first_aid',
+      status:'valid',valid_until:'2026-12-20',computed_status:'expiring'};
     const handover={id:'handover-1',title:'Night shift transfer',status:'open',participant_count:2,confirmation_count:1};
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([scoped]);
@@ -414,7 +421,7 @@ describe('object management',()=>{
     expect(response.status).toBe(200);
     expect(response.body.qualifications).toEqual([expect.objectContaining({
       ...qualification,
-      days_until_expiry:null,
+      days_until_expiry:expect.any(Number),
       issue:expect.objectContaining({code:'expiring',severity:'medium'}),
       evidence_status:'missing',
       evidence_label:'Kein Nachweis verknüpft',
@@ -441,7 +448,7 @@ describe('object management',()=>{
     };
     const qualifications=[
       {id:'q-revoked',employee_id:'employee-1',employee_name:'Mia Guard',code:'first_aid',qualification_name:'Erste Hilfe',status:'revoked',computed_status:'revoked',valid_until:'2030-01-01',days_until_expiry:1200,document_id:'document-1',revoked_at:'2026-11-01T10:00:00Z',updated_at:'2026-11-20T09:00:00Z'},
-      {id:'q-missing',employee_id:'employee-2',employee_name:'Leo Guard',code:'security',qualification_name:'Sicherheitsdienst',status:'valid',computed_status:'valid',valid_until:'2030-01-01',days_until_expiry:1200,updated_at:'2026-11-21T09:00:00Z'},
+      {id:'q-missing',employee_id:'employee-2',employee_name:'Leo Guard',code:'security',qualification_name:'Sicherheitsdienst',status:'valid',computed_status:'valid',valid_until:'2030-01-01',days_until_expiry:1200,required_document_type:'Sicherheitsdienstausweis',updated_at:'2026-11-21T09:00:00Z'},
       {id:'q-expiring',employee_id:'employee-3',employee_name:'Nora Guard',code:'first_aid',qualification_name:'Erste Hilfe',status:'valid',computed_status:'expiring',valid_until:'2026-12-20',days_until_expiry:25,updated_at:'2026-11-22T09:00:00Z'},
     ];
     const staffing=[
@@ -615,7 +622,7 @@ describe('object management',()=>{
       .set('x-csrf-token','csrf-value')
       .send({site_id:site,starts_on:'2026-11-25',primary_assignment:true,reason:'Coverage requirement'});
     expect(response.status).toBe(403);
-    expect(response.body.error).toContain('tenant-wide');
+    expect(response.body.error).toContain('im gesamten Mandanten');
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('UPDATE employee_object_assignments'))).toBe(false);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO employee_object_assignments'))).toBe(false);
   });
@@ -657,6 +664,10 @@ describe('object management',()=>{
     const scoped={...sessionUser,permissions:[],permission_grants:[{code:'watchbook:write',scope:'site'}]};
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([scoped]);
+      if(sql.includes('FROM users u WHERE u.tenant_id=$1 AND u.id=$2 FOR UPDATE OF u'))return result([{
+        role:scoped.role,is_system_admin:scoped.is_system_admin,
+        permission_grants:scoped.permission_grants,permissions:scoped.permissions,site_ids:scoped.site_ids,
+      }]);
       if(sql.includes('FROM sites WHERE tenant_id=$1 AND id=$2'))return result([{id:site}]);
       if(sql.includes('FROM watchbook_categories'))return result([{id:category}]);
       if(sql.includes('FROM watchbook_priorities'))return result([{id:'priority-id'}]);
@@ -710,7 +721,7 @@ describe('object management',()=>{
       .set('x-csrf-token','csrf-value')
       .send({name:'North building',location_type:'building',parent_id:customer});
     expect(response.status).toBe(400);
-    expect(response.body.error).toContain('Parent location');
+    expect(response.body.error).toContain('Übergeordneter Bereich');
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO object_locations'))).toBe(false);
   });
 
@@ -745,11 +756,11 @@ describe('object management',()=>{
     const wrongParent=await request(app).post(`/api/v1/sites/${site}/locations`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({name:'North area',location_type:'area',parent_id:parent});
     expect(wrongParent.status).toBe(400);
-    expect(wrongParent.body.error).toContain('Parent location must be a building');
+    expect(wrongParent.body.error).toContain('Übergeordneter Bereich muss ein building sein');
     const missingParent=await request(app).post(`/api/v1/sites/${site}/locations`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({name:'North zone',location_type:'zone'});
     expect(missingParent.status).toBe(400);
-    expect(missingParent.body.error).toContain('require a parent location');
+    expect(missingParent.body.error).toContain('erfordern einen übergeordneten Bereich');
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO object_locations'))).toBe(false);
   });
 
@@ -787,11 +798,11 @@ describe('object management',()=>{
     const location=await request(app).post(`/api/v1/sites/${site}/locations`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({name:'North building',location_type:'building',responsible_employee_id:employee});
     expect(location.status).toBe(400);
-    expect(location.body.error).toContain('assigned to this site');
+    expect(location.body.error).toContain('diesem Objekt zugeordnet sein');
     const hazard=await request(app).post(`/api/v1/sites/${site}/hazards`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({title:'Entry risk',category:'unauthorized_access',description:'Unassigned guard',likelihood:2,impact:3,responsible_employee_id:employee});
     expect(hazard.status).toBe(400);
-    expect(hazard.body.error).toContain('assigned to this site');
+    expect(hazard.body.error).toContain('diesem Objekt zugeordnet sein');
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO object_locations'))).toBe(false);
     expect(queryMock.mock.calls.some(([sql])=>String(sql).includes('INSERT INTO object_hazards'))).toBe(false);
   });
@@ -811,7 +822,7 @@ describe('object management',()=>{
     const cycle=await request(app).patch(`/api/v1/sites/${site}/locations/${location}`)
       .set('Cookie',cookie).set('x-csrf-token','csrf-value').send({parent_id:child});
     expect(cycle.status).toBe(400);
-    expect(cycle.body.error).toContain('hierarchy cycle');
+    expect(cycle.body.error).toContain('Hierarchiezyklus');
     const invalidDates=await request(app).patch(`/api/v1/sites/${site}/hazards/${hazard}`)
       .set('Cookie',cookie).set('x-csrf-token','csrf-value').send({review_on:'2026-03-31'});
     expect(invalidDates.status).toBe(400);
@@ -961,7 +972,7 @@ describe('object management',()=>{
     const invalidVersion=await request(app).post(`/api/v1/sites/${site}/instructions`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({title:'Evacuation',content:'Use the marked exit.',version:2,status:'draft'});
     expect(invalidVersion.status).toBe(400);
-    expect(invalidVersion.body.error).toContain('start at version 1');
+    expect(invalidVersion.body.error).toContain('mit Fassung 1 beginnen');
     const changedTitle=await request(app).post(`/api/v1/sites/${site}/instructions`).set('Cookie',cookie).set('x-csrf-token','csrf-value')
       .send({title:'Different title',content:'Use the marked exit.',version:2,status:'draft',supersedes_id:instruction});
     expect(changedTitle.status).toBe(400);

@@ -4,8 +4,15 @@ import {query} from '../db/pool.js';
 import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
 import {classifyDocument,classifyRequirement,documentStatusCounts,documentWarningCounts} from '../services/dms-document-status.js';
+import {classifyQualification,daysUntil,qualificationDayNumber,qualificationLocalDate} from '../services/qualification-status.js';
 import {withMaintenanceStatus} from '../services/maintenance-domain.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants} from '../types/authorization.js';
+import {evaluateShiftAssignment,type QueryFn,type ShiftForVerdict,type Verdict} from '../services/staffing-verdict.js';
+
+/** Einheitlicher Berliner Kalendertag für alle Gültigkeitsvergleiche. */
+const berlinDate=`(now() AT TIME ZONE 'Europe/Berlin')::date`;
+const evidenceRequiredSql=`(c.required_document_type IS NOT NULL OR COALESCE(jsonb_array_length(c.required_documents),0)>0)`;
+const evidenceProblemSql=`(q.document_id IS NULL OR d.document_status<>'active' OR d.approval_status IS DISTINCT FROM 'approved' OR dv.lifecycle_state IS DISTINCT FROM 'available' OR (d.valid_from IS NOT NULL AND d.valid_from>${berlinDate}) OR (d.valid_until IS NOT NULL AND d.valid_until<${berlinDate}))`;
 
 type ClassifiedObjectDocumentRow={
   id:string;title:string;document_type:string|null;document_status:string|null;approval_status:string|null;
@@ -15,10 +22,11 @@ type ClassifiedObjectDocumentRow={
 
 type QualificationRow={
   id:string;employee_id:string;employee_name:string;code:string;qualification_name:string|null;
-  valid_from:string|null;valid_until:string|null;status:string;computed_status:string;
+  valid_from:string|null;valid_until:string|null;status:string;computed_status?:string;status_label?:string;
   days_until_expiry?:number|null;document_id?:string|null;issuing_authority?:string|null;
   notes?:string|null;revoked_at?:string|Date|null;updated_at?:string|Date|null;
-  catalog_active?:boolean|null;evidence_title?:string|null;evidence_document_status?:string|null;
+  catalog_active?:boolean|null;required_document_type?:string|null;required_documents?:string[]|string|null;
+  evidence_title?:string|null;evidence_document_status?:string|null;
   evidence_approval_status?:string|null;evidence_valid_from?:string|Date|null;
   evidence_valid_until?:string|Date|null;evidence_review_on?:string|Date|null;
   evidence_reviewed_at?:string|Date|null;evidence_lifecycle_state?:string|null;
@@ -44,27 +52,18 @@ const evidenceLabels:Record<string,string>={
   fehlend:'Nachweis fehlt',nicht_freigegeben:'Nachweis nicht freigegeben',
   pruefung_ausstehend:'Nachweisprüfung ausstehend',noch_nicht_gueltig:'Nachweis noch nicht gültig',
   missing:'Kein Nachweis verknüpft',not_found:'Verknüpfter Nachweis nicht gefunden',
+  invalid_date:'Nachweis mit ungültigem Datum',
 };
-const blockingIssueCodes=new Set(['revoked','invalid','expired','expired_evidence','unapproved_evidence','missing_evidence']);
-const invalidIssueCodes=new Set(['revoked','invalid','expired','expired_evidence']);
+const blockingIssueCodes=new Set(['revoked','invalid','invalid_date','expired','not_yet_valid','expired_evidence','unapproved_evidence','missing_evidence']);
+const invalidIssueCodes=new Set(['revoked','invalid','invalid_date','expired','expired_evidence']);
 const issueSeverity:Record<string,QualificationIssue['severity']>={
-  revoked:'critical',invalid:'critical',expired:'critical',expired_evidence:'critical',
-  unapproved_evidence:'high',missing_evidence:'high',expiring:'medium',none:'medium',
+  revoked:'critical',invalid:'critical',invalid_date:'critical',expired:'critical',expired_evidence:'critical',
+  not_yet_valid:'high',unapproved_evidence:'high',missing_evidence:'high',expiring:'medium',none:'medium',
 };
 
 function asDateValue(value:unknown):string|Date|null{
   if(value===null||value===undefined)return null;
   return value instanceof Date?value:String(value);
-}
-function utcDayValue(value:unknown,now=new Date()):number{
-  const date=value instanceof Date?value:new Date(`${String(value).slice(0,10)}T00:00:00Z`);
-  const valid=Number.isNaN(date.getTime())?now:date;
-  return Date.UTC(valid.getUTCFullYear(),valid.getUTCMonth(),valid.getUTCDate());
-}
-function daysUntilValue(value:unknown,now=new Date()):number|null{
-  if(value===null||value===undefined||value==='')return null;
-  const today=Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate());
-  return Math.round((utcDayValue(value,now)-today)/86_400_000);
 }
 function timestampValue(value:unknown):string|null{
   if(value===null||value===undefined)return null;
@@ -75,6 +74,10 @@ function timestampValue(value:unknown):string|null{
 function classifyEvidence(row:QualificationRow,now=new Date()):{status:string;label:string}{
   if(!row.document_id)return {status:'missing',label:evidenceLabels.missing};
   if(!row.evidence_document_status&&!row.evidence_lifecycle_state)return {status:'not_found',label:evidenceLabels.not_found};
+  const invalidDate=(value:unknown)=>value!==null&&value!==undefined&&value!==''&&qualificationDayNumber(asDateValue(value))===null;
+  if(invalidDate(row.evidence_valid_from)||invalidDate(row.evidence_valid_until)){
+    return {status:'invalid_date',label:evidenceLabels.invalid_date};
+  }
   const classification=classifyDocument({
     document_status:row.evidence_document_status,
     approval_status:row.evidence_approval_status,
@@ -86,39 +89,52 @@ function classifyEvidence(row:QualificationRow,now=new Date()):{status:string;la
   },now);
   return {status:classification.computed_status,label:evidenceLabels[classification.computed_status]??classification.status_label};
 }
-function qualificationIssue(row:QualificationRow,days:number|null,evidence:{status:string;label:string}):QualificationIssue{
-  const status=String(row.status??'');
-  if(status==='revoked'||row.revoked_at)return {
-    code:'revoked',label:'Widerrufen',detail:row.revoked_at?`Widerrufen am ${timestampValue(row.revoked_at)?.slice(0,10)}`:'Qualifikationsnachweis wurde widerrufen',severity:'critical',
+function qualificationIssue(
+  row:QualificationRow,
+  days:number|null,
+  evidence:{status:string;label:string},
+  classification:{issue_code:string;label:string},
+):QualificationIssue{
+  const code=classification.issue_code;
+  const labels:Record<string,string>={
+    none:'Gültig',expiring:'Läuft bald ab',expired:'Abgelaufen',not_yet_valid:'Noch nicht gültig',
+    revoked:'Widerrufen',invalid:'Ungültig',invalid_date:'Ungültiges Datum',missing_evidence:'Nachweis fehlt',
+    unapproved_evidence:'Nachweis nicht freigegeben',expired_evidence:'Nachweis abgelaufen',
   };
-  if(status==='invalid'||row.catalog_active===false)return {
-    code:'invalid',label:'Ungültig',detail:'Qualifikation ist ungültig oder im Katalog nicht mehr aktiv',severity:'critical',
-  };
-  if(status==='expired'||days!==null&&days<0)return {
-    code:'expired',label:'Abgelaufen',detail:days!==null?`Seit ${Math.abs(days)} Tagen abgelaufen`:'Qualifikation ist abgelaufen',severity:'critical',
-  };
-  if(row.computed_status==='expiring'||days!==null&&days<=90)return {
-    code:'expiring',label:'Läuft bald ab',detail:days!==null?`Noch ${days} Tage gültig`:'Qualifikation läuft in Kürze ab',severity:'medium',
-  };
-  if(evidence.status==='missing'||evidence.status==='not_found')return {
-    code:'missing_evidence',label:'Nachweis fehlt',detail:evidence.label,severity:'high',
-  };
-  if(evidence.status==='abgelaufen'||evidence.status==='noch_nicht_gueltig')return {
-    code:'expired_evidence',label:'Nachweis nicht gültig',detail:evidence.label,severity:'critical',
-  };
-  if(['nicht_freigegeben','pruefung_ausstehend'].includes(evidence.status))return {
-    code:'unapproved_evidence',label:'Nachweis nicht freigegeben',detail:evidence.label,severity:'high',
-  };
-  return {code:'none',label:'Gültig',detail:'Keine offene Qualifikationswarnung',severity:'medium'};
+  let detail:string;
+  if(code==='revoked')detail=row.revoked_at?`Widerrufen am ${timestampValue(row.revoked_at)?.slice(0,10)}`:'Qualifikationsnachweis wurde widerrufen';
+  else if(code==='expired')detail=days!==null?`Seit ${Math.abs(days)} Tagen abgelaufen`:'Qualifikation ist abgelaufen';
+  else if(code==='expiring')detail=days!==null?`Noch ${days} Tage gültig`:'Qualifikation läuft in Kürze ab';
+  else if(code==='not_yet_valid')detail=`Gültig ab ${String(row.valid_from??'').slice(0,10)}`;
+  else if(code==='missing_evidence'||code==='unapproved_evidence')detail=evidence.label;
+  else detail=classification.label;
+  return {code,label:labels[code]??classification.label,detail,severity:issueSeverity[code]??'medium'};
 }
 function enrichQualifications(rows:QualificationRow[],now=new Date()):EnrichedQualification[]{
   return rows.map(row=>{
-    const days=row.days_until_expiry??daysUntilValue(row.valid_until,now);
+    const days=daysUntil(row.valid_until,now);
     const evidence=classifyEvidence(row,now);
+    let requiredDocuments:string[]=[];
+    if(typeof row.required_documents==='string'){
+      try{requiredDocuments=JSON.parse(row.required_documents) as string[];}catch{requiredDocuments=[];}
+    }else requiredDocuments=row.required_documents??[];
+    const requiresEvidence=Boolean(row.required_document_type)||requiredDocuments.length>0;
+    const classification=classifyQualification({
+      storedStatus:row.status,
+      revokedAt:row.revoked_at,
+      catalogActive:row.catalog_active,
+      validFrom:row.valid_from,
+      validUntil:row.valid_until,
+      evidenceStatus:evidence.status,
+      requiresEvidence,
+      now,
+    });
     return {
       ...row,
+      computed_status:classification.status,
+      status_label:classification.label,
       days_until_expiry:days,
-      issue:qualificationIssue(row,days,evidence),
+      issue:qualificationIssue(row,days,evidence,classification),
       evidence_status:evidence.status,
       evidence_label:evidence.label,
       evidence_document_id:row.document_id??null,
@@ -134,6 +150,183 @@ function sortPriorityActions(actions:PriorityAction[],limit=40):PriorityAction[]
   return actions.sort((left,right)=>rank[left.severity]-rank[right.severity]
     ||String(left.due_on??'9999-12-31').localeCompare(String(right.due_on??'9999-12-31'))
     ||left.title.localeCompare(right.title)).slice(0,limit);
+}
+
+/*
+ * Objektabdeckung ist keine Kopfzahl: eine Anforderung gilt nur als gedeckt,
+ * wenn die zentrale Einsatzprüfung für den konkreten Zeitraum ein "eligible"
+ * Urteil liefert. Alle Reason-Codes stammen aus staffing-eligibility bzw.
+ * staffing-verdict; hier wird keine zweite Warnungslogik gepflegt.
+ */
+type CoverageReason=Verdict['reasons'][number];
+type CoverageEmployee={
+  employee_id:string;employee_name:string|null;status:Verdict['status'];
+  reason_codes:string[];reasons:CoverageReason[];
+  required_qualification_codes:string[];
+  matched_qualification_codes:string[];missing_qualification_codes:string[];
+};
+type CoverageRequirement={code:string;requirement_count:number;covered:boolean;reason_codes:string[]};
+type CoverageShiftInput=Omit<ShiftForVerdict,'starts_at'|'ends_at'>&{
+  id:string;starts_at:string;ends_at:string;synthetic:boolean;
+};
+type CoverageShift={
+  shift_id:string;starts_at:string;ends_at:string;synthetic:boolean;
+  required_staff_count:number;eligible_employee_count:number;covered:boolean;
+  required_qualification_codes:string[];reason_codes:string[];
+  requirements:CoverageRequirement[];employees:CoverageEmployee[];
+};
+type SiteCoverage={
+  site_id:string;requirement_count:number;required_staff_count:number;
+  covered:boolean;understaffed:boolean;reason_codes:string[];
+  requirements:CoverageRequirement[];shifts:CoverageShift[];
+};
+const coverageQuery:QueryFn=(text,values)=>query(text,values);
+const uniqueStrings=(values:string[]):string[]=>[...new Set(values)];
+const coverageIso=(value:string|Date):string=>value instanceof Date?value.toISOString():String(value);
+
+async function coverageRequirementCodes(tenantId:string,siteId:string):Promise<string[]>{
+  const rows=(await query<{code:string}>(
+    `SELECT c.code FROM site_qualification_requirements r
+       JOIN qualification_catalog c ON c.tenant_id=r.tenant_id AND c.id=r.catalog_id
+     WHERE r.tenant_id=$1 AND r.site_id=$2 AND r.active=true AND r.required=true
+     ORDER BY c.code`,
+    [tenantId,siteId],
+  )).rows;
+  return uniqueStrings(rows.map(row=>String(row.code)).filter(code=>code.length>0));
+}
+
+async function coverageShifts(tenantId:string,siteId:string,limit:number):Promise<CoverageShiftInput[]>{
+  const rows=(await query<{
+    id:string;site_id:string;starts_at:string|Date;ends_at:string|Date;
+    required_qualification_codes:string[]|string|null;profile_parameters:Record<string,unknown>|string|null;
+  }>(
+    `SELECT sh.id,sh.site_id,sh.starts_at,sh.ends_at,sh.required_qualification_codes,r.parameters AS profile_parameters
+       FROM schedule_shifts sh
+       JOIN schedule_periods p ON p.tenant_id=sh.tenant_id AND p.id=sh.period_id AND p.site_id=sh.site_id
+       LEFT JOIN schedule_rule_profiles r ON r.tenant_id=p.tenant_id AND r.id=p.rule_profile_id
+     WHERE sh.tenant_id=$1 AND sh.site_id=$2 AND p.status='published' AND sh.ends_at>=now()
+     ORDER BY sh.starts_at,sh.id LIMIT $3`,
+    [tenantId,siteId,limit],
+  )).rows;
+  return rows.map(row=>({
+    id:String(row.id),site_id:String(row.site_id??siteId),
+    starts_at:coverageIso(row.starts_at),ends_at:coverageIso(row.ends_at),
+    required_qualification_codes:row.required_qualification_codes,
+    profile_parameters:row.profile_parameters,synthetic:false,
+  }));
+}
+
+/** Ohne veröffentlichte Schicht gilt der laufende Berliner Tag als Prüfzeitraum. */
+function coverageDayShift(siteId:string):CoverageShiftInput{
+  const day=qualificationLocalDate();
+  return {
+    id:`coverage-day:${siteId}`,site_id:siteId,
+    starts_at:`${day}T06:00:00Z`,ends_at:`${day}T14:00:00Z`,
+    required_qualification_codes:null,profile_parameters:null,synthetic:true,
+  };
+}
+
+type CoverageCandidate={employee_id:string;employee_name:string|null;assignment_id:string|null};
+async function coverageAssignedEmployees(tenantId:string,shiftId:string):Promise<CoverageCandidate[]>{
+  const rows=(await query<CoverageCandidate & {assignment_id:string|null}>(
+    `SELECT a.id AS assignment_id,a.employee_id,e.name AS employee_name
+       FROM schedule_assignments a
+       JOIN employees e ON e.tenant_id=a.tenant_id AND e.id=a.employee_id
+     WHERE a.tenant_id=$1 AND a.shift_id=$2 AND a.status='assigned'
+     ORDER BY a.employee_id`,
+    [tenantId,shiftId],
+  )).rows;
+  return rows.map(row=>({
+    employee_id:String(row.employee_id),employee_name:row.employee_name??null,
+    assignment_id:row.assignment_id?String(row.assignment_id):null,
+  }));
+}
+
+async function coverageSiteCandidates(tenantId:string,siteId:string,startsAt:string,endsAt:string,limit:number):Promise<CoverageCandidate[]>{
+  const rows=(await query<CoverageCandidate>(
+    `SELECT DISTINCT ON (e.id) e.id AS employee_id,e.name AS employee_name
+       FROM employee_object_assignments oa
+       JOIN employees e ON e.tenant_id=oa.tenant_id AND e.id=oa.employee_id
+     WHERE oa.tenant_id=$1 AND oa.site_id=$2 AND oa.starts_on<=$3::date
+       AND (oa.ends_on IS NULL OR oa.ends_on>=$4::date)
+     ORDER BY e.id,oa.starts_on DESC LIMIT $5`,
+    [tenantId,siteId,qualificationLocalDate(new Date(startsAt)),qualificationLocalDate(new Date(endsAt)),limit],
+  )).rows;
+  return rows.map(row=>({
+    employee_id:String(row.employee_id),employee_name:row.employee_name??null,assignment_id:null,
+  }));
+}
+
+async function coverageVerdicts(tenantId:string,shift:CoverageShiftInput,candidates:CoverageCandidate[]):Promise<CoverageEmployee[]>{
+  const verdicts:CoverageEmployee[]=[];
+  for(const candidate of candidates){
+    try{
+      // Die eigene Zuordnung darf nicht als Überschneidung mit derselben Schicht gewertet werden.
+      const verdict=await evaluateShiftAssignment(coverageQuery,tenantId,shift,candidate.employee_id,
+        candidate.assignment_id?{exclude_assignment_id:candidate.assignment_id}:{});
+      verdicts.push({
+        employee_id:candidate.employee_id,employee_name:candidate.employee_name,
+        status:verdict.status,reason_codes:verdict.reasons.map(reason=>reason.code),reasons:verdict.reasons,
+        required_qualification_codes:verdict.required_qualification_codes,
+        matched_qualification_codes:verdict.matched_qualification_codes,
+        missing_qualification_codes:verdict.missing_qualification_codes,
+      });
+    }catch(error){
+      // Eine zwischenzeitlich gelöschte Zuordnung darf die Gesamtübersicht nicht abbrechen.
+      if((error as {status?:number}).status===404)continue;
+      throw error;
+    }
+  }
+  return verdicts;
+}
+
+async function evaluateSiteCoverage(
+  tenantId:string,siteId:string,requestedStaffCount:number,shiftLimit=3,candidateLimit=6,
+):Promise<SiteCoverage>{
+  const requirementCodes=await coverageRequirementCodes(tenantId,siteId);
+  const requested=Math.max(0,Math.trunc(Number(requestedStaffCount)||0));
+  const required=Math.max(1,requested);
+  const empty:SiteCoverage={
+    site_id:siteId,requirement_count:requirementCodes.length,required_staff_count:requested,
+    covered:true,understaffed:false,reason_codes:[],requirements:[],shifts:[],
+  };
+  if(!requirementCodes.length&&!requested)return empty;
+  const shifts=await coverageShifts(tenantId,siteId,shiftLimit);
+  if(!shifts.length)shifts.push(coverageDayShift(siteId));
+  const shiftResults:CoverageShift[]=[];
+  for(const shift of shifts){
+    const assigned=shift.synthetic?[]:await coverageAssignedEmployees(tenantId,shift.id);
+    const candidates=assigned.length?assigned:await coverageSiteCandidates(tenantId,shift.site_id,shift.starts_at,shift.ends_at,candidateLimit);
+    const verdicts=await coverageVerdicts(tenantId,shift,candidates);
+    const eligible=verdicts.filter(verdict=>verdict.status==='eligible');
+    const requirements=requirementCodes.map(code=>({
+      code,requirement_count:1,
+      covered:eligible.some(verdict=>verdict.matched_qualification_codes.includes(code)),
+      reason_codes:uniqueStrings(verdicts
+        .filter(verdict=>verdict.missing_qualification_codes.includes(code))
+        .flatMap(verdict=>verdict.reasons.filter(reason=>reason.code.startsWith('qualification_')).map(reason=>reason.code))),
+    }));
+    shiftResults.push({
+      shift_id:shift.id,starts_at:shift.starts_at,ends_at:shift.ends_at,synthetic:shift.synthetic,
+      required_staff_count:required,eligible_employee_count:eligible.length,
+      covered:eligible.length>=required&&requirements.every(requirement=>requirement.covered),
+      required_qualification_codes:verdicts[0]?.required_qualification_codes??requirementCodes,
+      reason_codes:uniqueStrings(verdicts.flatMap(verdict=>verdict.reason_codes)),
+      requirements,employees:verdicts,
+    });
+  }
+  const requirements=requirementCodes.map(code=>({
+    code,requirement_count:1,
+    covered:shiftResults.every(result=>result.requirements.find(requirement=>requirement.code===code)?.covered===true),
+    reason_codes:uniqueStrings(shiftResults.flatMap(result=>result.requirements.find(requirement=>requirement.code===code)?.reason_codes??[])),
+  }));
+  const covered=shiftResults.every(result=>result.covered);
+  return {
+    site_id:siteId,requirement_count:requirementCodes.length,required_staff_count:requested,
+    covered,understaffed:!covered,
+    reason_codes:uniqueStrings(shiftResults.flatMap(result=>result.reason_codes)),
+    requirements,shifts:shiftResults,
+  };
 }
 
 const uuid=z.string().uuid();
@@ -161,7 +354,7 @@ const locationSchema=locationFields.extend({
   security_level:z.enum(['unknown','low','medium','high','critical']).default('unknown'),
   sort_order:z.number().int().min(0).max(100000).default(0),
 }).strict();
-const locationPatchSchema=locationFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'At least one field is required'});
+const locationPatchSchema=locationFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'Mindestens ein Feld ist erforderlich'});
 type LocationType='building'|'area'|'zone';
 const parentTypeFor:Record<LocationType,LocationType|null>={building:null,area:'building',zone:'area'};
 const hazardFields=z.object({
@@ -178,8 +371,8 @@ const hazardFields=z.object({
   status:z.enum(['open','mitigated','accepted','closed']),
 }).strict();
 const hazardSchema=hazardFields.extend({status:z.enum(['open','mitigated','accepted','closed']).default('open')}).strict()
-  .refine(value=>!value.due_on||!value.review_on||value.review_on>=value.due_on,{message:'review_on must be on or after due_on'});
-const hazardPatchSchema=hazardFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'At least one field is required'});
+  .refine(value=>!value.due_on||!value.review_on||value.review_on>=value.due_on,{message:'review_on muss gleich oder nach due_on liegen'});
+const hazardPatchSchema=hazardFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'Mindestens ein Feld ist erforderlich'});
 const hazardMeasureFields=z.object({
   title:nonempty.max(160),
   description:z.string().trim().max(4000).nullable().optional(),
@@ -188,7 +381,7 @@ const hazardMeasureFields=z.object({
   status:z.enum(['open','in_progress','completed','cancelled']),
 }).strict();
 const hazardMeasureSchema=hazardMeasureFields.extend({status:z.enum(['open','in_progress','completed','cancelled']).default('open')}).strict();
-const hazardMeasurePatchSchema=hazardMeasureFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'At least one field is required'});
+const hazardMeasurePatchSchema=hazardMeasureFields.partial().strict().refine(value=>Object.keys(value).length>0,{message:'Mindestens ein Feld ist erforderlich'});
 const instructionSchema=z.object({
   location_id:uuid.nullable().optional(),
   title:nonempty.max(200),
@@ -199,7 +392,7 @@ const instructionSchema=z.object({
   valid_from:z.string().date().nullable().optional(),
   valid_until:z.string().date().nullable().optional(),
   supersedes_id:uuid.nullable().optional(),
-}).strict().refine(value=>!value.valid_from||!value.valid_until||value.valid_until>=value.valid_from,{message:'valid_until must be on or after valid_from'});
+}).strict().refine(value=>!value.valid_from||!value.valid_until||value.valid_until>=value.valid_from,{message:'valid_until muss gleich oder nach valid_from liegen'});
 
 function patchAssignments<T extends object>(body:T,columns:Record<keyof T,string>,firstParameter:number){
   const entries=Object.entries(body);
@@ -260,7 +453,7 @@ objectManagementRouter.get(
         expiring_7d_document_count:number|null;expiring_30d_document_count:number|null;review_due_document_count:number|null;
         missing_requirement_count:number|null;open_maintenance_count:number|null;overdue_maintenance_count:number|null;last_activity:string|null;
       };
-      const sites=(await query<OverviewSite>(
+      const dashboardSites=(await query<OverviewSite>(
         `WITH customer_summary AS (
            SELECT cs.site_id,array_agg(DISTINCT c.name ORDER BY c.name) AS customer_names
            FROM customer_sites cs JOIN customers c ON c.tenant_id=cs.tenant_id AND c.id=cs.customer_id
@@ -268,8 +461,8 @@ objectManagementRouter.get(
            GROUP BY cs.site_id
          ), contract_summary AS (
            SELECT cts.site_id,
-             count(*) FILTER (WHERE con.status IN ('active','expiring') AND con.starts_on<=CURRENT_DATE AND (con.ends_on IS NULL OR con.ends_on>=CURRENT_DATE))::int AS active_contract_count,
-               count(*) FILTER (WHERE con.status IN ('active','expiring') AND con.ends_on BETWEEN CURRENT_DATE AND CURRENT_DATE+30)::int AS expiring_contract_count,
+             count(*) FILTER (WHERE con.status IN ('active','expiring') AND con.starts_on<=${berlinDate} AND (con.ends_on IS NULL OR con.ends_on>=${berlinDate}))::int AS active_contract_count,
+               count(*) FILTER (WHERE con.status IN ('active','expiring') AND con.ends_on BETWEEN ${berlinDate} AND ${berlinDate}+30)::int AS expiring_contract_count,
                array_agg(DISTINCT con.status ORDER BY con.status) AS contract_statuses
            FROM contract_sites cts JOIN contracts con ON con.tenant_id=cts.tenant_id AND con.id=cts.contract_id
            WHERE cts.tenant_id=$1 AND cts.site_id=ANY($4::uuid[])
@@ -277,13 +470,13 @@ objectManagementRouter.get(
          ), staffing_summary AS (
            SELECT oa.site_id,count(*)::int AS assigned_employee_count
            FROM employee_object_assignments oa
-           WHERE oa.tenant_id=$1 AND oa.site_id=ANY($5::uuid[]) AND oa.starts_on<=CURRENT_DATE AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)
+           WHERE oa.tenant_id=$1 AND oa.site_id=ANY($5::uuid[]) AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})
            GROUP BY oa.site_id
          ), hazard_summary AS (
            SELECT h.site_id,count(*) FILTER (WHERE h.status='open')::int AS open_hazard_count,
                count(*) FILTER (WHERE h.status='open' AND h.risk_score>=15)::int AS critical_hazard_count,
              (SELECT count(*)::int FROM object_hazard_measures m
-              WHERE m.tenant_id=h.tenant_id AND m.site_id=h.site_id AND m.status IN ('open','in_progress') AND m.due_on<CURRENT_DATE) AS overdue_measure_count
+              WHERE m.tenant_id=h.tenant_id AND m.site_id=h.site_id AND m.status IN ('open','in_progress') AND m.due_on<${berlinDate}) AS overdue_measure_count
            FROM object_hazards h
            WHERE h.tenant_id=$1 AND h.site_id=ANY($6::uuid[])
            GROUP BY h.tenant_id,h.site_id
@@ -307,7 +500,7 @@ objectManagementRouter.get(
          ), maintenance_summary AS (
            SELECT m.site_id,
              count(*) FILTER (WHERE m.status IN ('planned','open','in_progress'))::int AS open_maintenance_count,
-             count(*) FILTER (WHERE m.status IN ('planned','open','in_progress') AND m.due_on<CURRENT_DATE)::int AS overdue_maintenance_count
+             count(*) FILTER (WHERE m.status IN ('planned','open','in_progress') AND m.due_on<${berlinDate})::int AS overdue_maintenance_count
            FROM maintenance_orders m
            WHERE m.tenant_id=$1 AND m.site_id=ANY($11::uuid[])
            GROUP BY m.site_id
@@ -320,23 +513,23 @@ objectManagementRouter.get(
            SELECT d.site_id,
              count(*) FILTER (WHERE latest.lifecycle_state='available')::int AS available_document_count,
              count(*) FILTER (WHERE latest.lifecycle_state='available' AND d.approval_status='approved'
-               AND (d.valid_from IS NULL OR d.valid_from<=CURRENT_DATE)
-               AND (d.valid_until IS NULL OR d.valid_until>=CURRENT_DATE))::int AS valid_document_count,
+               AND (d.valid_from IS NULL OR d.valid_from<=${berlinDate})
+               AND (d.valid_until IS NULL OR d.valid_until>=${berlinDate}))::int AS valid_document_count,
              count(*) FILTER (WHERE latest.lifecycle_state IS DISTINCT FROM 'available' OR d.approval_status<>'approved')::int AS unapproved_document_count,
-             count(*) FILTER (WHERE latest.lifecycle_state='available' AND d.approval_status='approved' AND d.valid_until<CURRENT_DATE)::int AS expired_document_count,
+             count(*) FILTER (WHERE latest.lifecycle_state='available' AND d.approval_status='approved' AND d.valid_until<${berlinDate})::int AS expired_document_count,
              count(*) FILTER (WHERE latest.lifecycle_state='available' AND d.approval_status='approved'
-               AND d.valid_until>=CURRENT_DATE AND d.valid_until<=CURRENT_DATE+7)::int AS expiring_7d_document_count,
+               AND d.valid_until>=${berlinDate} AND d.valid_until<=${berlinDate}+7)::int AS expiring_7d_document_count,
              count(*) FILTER (WHERE latest.lifecycle_state='available' AND d.approval_status='approved'
-               AND d.valid_until>CURRENT_DATE+7 AND d.valid_until<=CURRENT_DATE+30)::int AS expiring_30d_document_count,
-             count(*) FILTER (WHERE d.review_on IS NOT NULL AND d.review_on<=CURRENT_DATE+30)::int AS review_due_document_count,
+               AND d.valid_until>${berlinDate}+7 AND d.valid_until<=${berlinDate}+30)::int AS expiring_30d_document_count,
+             count(*) FILTER (WHERE d.review_on IS NOT NULL AND d.review_on<=${berlinDate}+30)::int AS review_due_document_count,
              (SELECT count(*)::int FROM dms_document_requirements r
                WHERE r.tenant_id=d.tenant_id AND r.site_id=d.site_id AND r.required
                  AND NOT EXISTS (
                    SELECT 1 FROM dms_documents doc JOIN latest_document_versions lv ON lv.document_id=doc.id
                    WHERE doc.tenant_id=r.tenant_id AND doc.site_id=r.site_id AND doc.document_type=r.document_type
                      AND doc.document_status='active' AND doc.approval_status='approved' AND lv.lifecycle_state='available'
-                     AND (doc.valid_from IS NULL OR doc.valid_from<=CURRENT_DATE)
-                     AND (doc.valid_until IS NULL OR doc.valid_until>=CURRENT_DATE)
+                     AND (doc.valid_from IS NULL OR doc.valid_from<=${berlinDate})
+                     AND (doc.valid_until IS NULL OR doc.valid_until>=${berlinDate})
                  ))::int AS missing_requirement_count
            FROM dms_documents d LEFT JOIN latest_document_versions latest ON latest.document_id=d.id
            WHERE d.tenant_id=$1 AND d.site_id=ANY($7::uuid[]) AND d.document_status='active'
@@ -394,6 +587,29 @@ objectManagementRouter.get(
          ORDER BY s.name,s.id`,
         [user.tenantId,visibleSiteIds,customerSiteIds,contractSiteIds,employeeSiteIds,visibleSiteIds,documentSiteIds,watchbookSiteIds,taskSiteIds,scheduleSiteIds,deviceSiteIds],
       )).rows;
+      // "Abgedeckt" folgt dem verbindlichen Einsatzurteil, nicht der reinen Kopfzahl.
+      const coverageBySite=new Map<string,SiteCoverage>();
+      const coverageCandidates=dashboardSites
+        .filter(site=>employeeSiteIds.includes(site.id)&&scheduleSiteIds.includes(site.id)&&qualificationSiteIds.includes(site.id))
+        .slice(0,12);
+      for(const site of coverageCandidates){
+        const coverage=await evaluateSiteCoverage(user.tenantId,site.id,Number(site.required_staff_count??0),1,6);
+        if(coverage.requirement_count>0||coverage.required_staff_count>0)coverageBySite.set(site.id,coverage);
+      }
+      const sites=dashboardSites.map(site=>{
+        const coverage=coverageBySite.get(site.id);
+        if(!coverage)return site;
+        return {
+          ...site,understaffed:coverage.understaffed,
+          staffing_coverage:{
+            covered:coverage.covered,requirement_count:coverage.requirement_count,
+            required_staff_count:coverage.required_staff_count,
+            eligible_employee_count:Math.max(0,...coverage.shifts.map(shift=>shift.eligible_employee_count)),
+            undercovered_shift_count:coverage.shifts.filter(shift=>!shift.covered).length,
+            reason_codes:coverage.reason_codes,
+          },
+        };
+      });
       const sum=(field:'active_contract_count'|'expiring_contract_count'|'assigned_employee_count'|'open_hazard_count'|'critical_hazard_count'|'overdue_measure_count'|'open_task_count'|'overdue_task_count'|'open_shift_count'|'undercovered_shift_count'|'available_document_count'|'valid_document_count'|'unapproved_document_count'|'expired_document_count'|'expiring_7d_document_count'|'expiring_30d_document_count'|'review_due_document_count'|'missing_requirement_count'|'open_maintenance_count'|'overdue_maintenance_count',authorized:boolean)=>
         authorized?sites.reduce((total,site)=>total+(site[field]??0),0):null;
       const metrics={
@@ -452,7 +668,7 @@ objectManagementRouter.get(
             CASE WHEN h.risk_score>=20 THEN 'critical'::text ELSE 'high'::text END AS severity,
             'Gefährdungen'::text AS category,
             'Kritische Gefährdung: '||h.title AS title,
-            'Risikoscore '||h.risk_score||COALESCE(' · '||l.name,'') AS detail,
+            'Risikowert '||h.risk_score||COALESCE(' · '||l.name,'') AS detail,
             h.due_on::date AS due_on,'gefaehrdungen'::text AS tab,'sites:read'::text AS permission,
             h.id::text AS entity_id,NULL::text AS employee_id
           FROM object_hazards h
@@ -466,26 +682,26 @@ objectManagementRouter.get(
           FROM object_hazard_measures m
           LEFT JOIN object_hazards h ON h.tenant_id=m.tenant_id AND h.id=m.hazard_id
           WHERE m.tenant_id=$1 AND m.site_id=ANY($2::uuid[])
-            AND m.status IN ('open','in_progress') AND m.due_on<CURRENT_DATE
+            AND m.status IN ('open','in_progress') AND m.due_on<${berlinDate}
           UNION ALL
           SELECT i.site_id,'high'::text,'Dienstanweisungen',
-            'Freigabe ausstehend: '||i.title,'Version '||i.version,i.valid_until,'anweisungen','watchbook:read',i.id::text,NULL::text
+            'Freigabe ausstehend: '||i.title,'Fassung '||i.version,i.valid_until,'anweisungen','watchbook:read',i.id::text,NULL::text
           FROM site_instructions i
           WHERE i.tenant_id=$1 AND i.site_id=ANY($3::uuid[]) AND i.status='pending_approval'
           UNION ALL
           SELECT i.site_id,'high'::text,'Dienstanweisungen',
-            'Dienstanweisung abgelaufen: '||i.title,'Version '||i.version,i.valid_until,'anweisungen','watchbook:read',i.id::text,NULL::text
+            'Dienstanweisung abgelaufen: '||i.title,'Fassung '||i.version,i.valid_until,'anweisungen','watchbook:read',i.id::text,NULL::text
           FROM site_instructions i
           WHERE i.tenant_id=$1 AND i.site_id=ANY($3::uuid[]) AND i.status='approved'
-            AND i.valid_until IS NOT NULL AND i.valid_until<CURRENT_DATE
+            AND i.valid_until IS NOT NULL AND i.valid_until<${berlinDate}
           UNION ALL
           SELECT i.site_id,'medium'::text,'Dienstanweisungen',
-            'Kenntnisnahme ausstehend: '||i.title,
+            'Bestätigung ausstehend: '||i.title,
             count(DISTINCT oa.employee_id)||' zugeordnete Mitarbeitende ohne Bestätigung',
             i.valid_until,'anweisungen','watchbook:read',i.id::text,NULL::text
           FROM site_instructions i
           JOIN employee_object_assignments oa ON oa.tenant_id=i.tenant_id AND oa.site_id=i.site_id
-            AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)
+            AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})
           WHERE i.tenant_id=$1 AND i.site_id=ANY($9::uuid[]) AND i.status='approved' AND i.requires_acknowledgement
             AND NOT EXISTS (
               SELECT 1 FROM instruction_acknowledgements ia
@@ -505,19 +721,19 @@ objectManagementRouter.get(
               JOIN dms_versions v ON v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available'
               WHERE d.tenant_id=r.tenant_id AND d.site_id=r.site_id AND d.document_type=r.document_type
                 AND d.document_status='active' AND d.approval_status='approved'
-                AND (d.valid_from IS NULL OR d.valid_from<=CURRENT_DATE)
-                AND (d.valid_until IS NULL OR d.valid_until>=CURRENT_DATE)
+                AND (d.valid_from IS NULL OR d.valid_from<=${berlinDate})
+                AND (d.valid_until IS NULL OR d.valid_until>=${berlinDate})
             )
           UNION ALL
           SELECT d.site_id,'high'::text,'Dokumente',
             'Dokument abgelaufen: '||d.title,'Ablaufdatum '||d.valid_until::text,d.valid_until::date,'dokumente','dms:read',d.id::text,NULL::text
           FROM dms_documents d
           WHERE d.tenant_id=$1 AND d.site_id=ANY($4::uuid[]) AND d.document_status='active'
-            AND d.approval_status='approved' AND d.valid_until<CURRENT_DATE
+            AND d.approval_status='approved' AND d.valid_until<${berlinDate}
             AND EXISTS (SELECT 1 FROM dms_versions v WHERE v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available')
           UNION ALL
           SELECT d.site_id,'high'::text,'Dokumente',
-            'Dokumentfreigabe ausstehend: '||d.title,'Freigabe und/oder verfügbare Version prüfen',d.valid_until::date,'dokumente','dms:read',d.id::text,NULL::text
+            'Dokumentfreigabe ausstehend: '||d.title,'Freigabe und/oder verfügbare Fassung prüfen',d.valid_until::date,'dokumente','dms:read',d.id::text,NULL::text
           FROM dms_documents d
           WHERE d.tenant_id=$1 AND d.site_id=ANY($4::uuid[]) AND d.document_status='active'
             AND (d.approval_status<>'approved' OR NOT EXISTS (
@@ -528,7 +744,7 @@ objectManagementRouter.get(
             'Dokumentprüfung fällig: '||d.title,'Prüffrist '||d.review_on::text,d.review_on,'dokumente','dms:read',d.id::text,NULL::text
           FROM dms_documents d
           WHERE d.tenant_id=$1 AND d.site_id=ANY($4::uuid[]) AND d.document_status='active'
-            AND d.review_on<CURRENT_DATE
+            AND d.review_on<${berlinDate}
             AND (d.reviewed_at IS NULL OR d.reviewed_at::date<d.review_on)
           UNION ALL
           SELECT o.site_id,'high'::text,'Technik & Wartung',
@@ -537,7 +753,7 @@ objectManagementRouter.get(
           FROM maintenance_orders o
           LEFT JOIN devices d ON d.tenant_id=o.tenant_id AND d.id=o.device_id
           WHERE o.tenant_id=$1 AND o.site_id=ANY($5::uuid[])
-            AND o.status IN ('planned','open','in_progress') AND o.due_on<CURRENT_DATE
+            AND o.status IN ('planned','open','in_progress') AND o.due_on<${berlinDate}
           UNION ALL
           SELECT cs.site_id,'high'::text,'Aufgaben',
             'Überfällige Aufgabe: '||ct.title,'Kunde: '||c.name,ct.due_at::date,'aufgaben','customers:read',ct.id::text,NULL::text
@@ -556,23 +772,40 @@ objectManagementRouter.get(
             )
           UNION ALL
           SELECT oa.site_id,
-            CASE WHEN q.status IN ('revoked','invalid','expired') OR q.valid_until<CURRENT_DATE THEN 'critical'::text
-                 WHEN q.document_id IS NULL THEN 'high'::text ELSE 'medium'::text END,
+            CASE WHEN q.status='revoked' OR q.revoked_at IS NOT NULL THEN 'critical'::text
+                 WHEN q.status='invalid' OR c.active IS FALSE THEN 'critical'::text
+                 WHEN q.status='expired' OR q.valid_until<${berlinDate} THEN 'critical'::text
+                 WHEN q.valid_from>${berlinDate} THEN 'high'::text
+                 WHEN ${evidenceRequiredSql} AND ${evidenceProblemSql} THEN 'high'::text
+                 ELSE 'medium'::text END,
             'Personal','Qualifikation prüfen: '||e.name||' · '||COALESCE(c.name,q.code),
-            CASE WHEN q.status='revoked' THEN 'Qualifikation widerrufen'
-                 WHEN q.status='invalid' OR c.active=false THEN 'Qualifikation ungültig oder Katalogeintrag inaktiv'
-                 WHEN q.valid_until<CURRENT_DATE THEN 'Qualifikation abgelaufen'
-                 WHEN q.document_id IS NULL THEN 'Kein Nachweis verknüpft'
+            CASE WHEN q.status='revoked' OR q.revoked_at IS NOT NULL THEN 'Qualifikation widerrufen'
+                 WHEN q.status='invalid' OR c.active IS FALSE THEN 'Qualifikation ungültig oder Katalogeintrag inaktiv'
+                 WHEN q.status='expired' OR q.valid_until<${berlinDate} THEN 'Qualifikation abgelaufen'
+                 WHEN q.valid_from>${berlinDate} THEN 'Qualifikation noch nicht gültig'
+                 WHEN ${evidenceRequiredSql} AND q.document_id IS NULL THEN 'Kein Nachweis verknüpft'
+                 WHEN ${evidenceRequiredSql} AND (d.document_status IS DISTINCT FROM 'active'
+                      OR d.approval_status IS DISTINCT FROM 'approved' OR dv.lifecycle_state IS DISTINCT FROM 'available'
+                      OR (d.valid_until IS NOT NULL AND d.valid_until<${berlinDate})
+                      OR (d.valid_from IS NOT NULL AND d.valid_from>${berlinDate})) THEN 'Nachweis nicht freigegeben oder abgelaufen'
                  ELSE 'Qualifikation läuft bald ab' END,
             q.valid_until,'personal','qualifications:read',q.id::text,q.employee_id::text
           FROM employee_qualifications q
           JOIN employee_object_assignments oa ON oa.tenant_id=q.tenant_id AND oa.employee_id=q.employee_id
-            AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)
+            AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})
           JOIN employees e ON e.tenant_id=q.tenant_id AND e.id=q.employee_id
-          LEFT JOIN qualification_catalog c ON c.tenant_id=q.tenant_id AND c.code=q.code
+          LEFT JOIN qualification_catalog c ON c.tenant_id=q.tenant_id
+            AND (c.id=q.catalog_id OR (q.catalog_id IS NULL AND c.code=q.code))
+          LEFT JOIN dms_documents d ON d.tenant_id=q.tenant_id AND d.id=q.document_id
+          LEFT JOIN LATERAL (
+            SELECT v.lifecycle_state FROM dms_versions v
+            WHERE v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available'
+            ORDER BY v.version_no DESC LIMIT 1
+          ) dv ON TRUE
           WHERE q.tenant_id=$1 AND oa.site_id=ANY($8::uuid[])
-            AND (q.status IN ('revoked','invalid','expired') OR q.valid_until<CURRENT_DATE
-              OR q.valid_until<=CURRENT_DATE+INTERVAL '90 days' OR q.document_id IS NULL)
+            AND (q.status IN ('revoked','invalid','expired') OR q.revoked_at IS NOT NULL OR q.valid_until<${berlinDate}
+              OR q.valid_from>${berlinDate} OR q.valid_until<=${berlinDate}+INTERVAL '90 days' OR c.active IS FALSE
+              OR (${evidenceRequiredSql} AND ${evidenceProblemSql}))
         )
         SELECT a.*,s.name AS site_name,
           CASE WHEN a.severity='critical' THEN 'A' WHEN a.severity='high' THEN 'B' ELSE 'C' END AS priority,
@@ -606,7 +839,7 @@ objectManagementRouter.get(
           :row.status==='blocked'?'Schlüssel technisch gesperrt'
           :missingHolder?'Ausgegebener Schlüssel ohne Halter'
           :row.due_at!==null?`Rückgabe fällig am ${row.due_at.slice(0,10)}`
-          :'Kein Standort hinterlegt';
+          :'Kein Objekt hinterlegt';
         return {
           id:`key:${row.id}`,site_id:row.site_id,site_name:siteNames.get(row.site_id)??null,entity_id:row.id,
           employee_id:null,severity,priority:priorityForSeverity(severity),category:'Schlüssel',
@@ -626,15 +859,15 @@ function requireSiteScope(permission:string):RequestHandler{
       const user=req.user!;
       const grants=normalizePermissionGrants(user.permissionGrants,user.permissions);
       const scope=effectivePermissionScope(grants,permission,{role:user.role,isSystemAdmin:user.isSystemAdmin===true});
-      if(!scope)return res.status(403).json({error:'Insufficient permissions'});
+      if(!scope)return res.status(403).json({error:'Unzureichende Berechtigungen'});
       if(scope==='own'){
         const owner=await query('SELECT 1 FROM resource_owners WHERE tenant_id=$1 AND resource=$2 AND resource_id=$3 AND user_id=$4',[user.tenantId,'sites',siteId,user.id]);
-        if(!owner.rowCount)return res.status(403).json({error:'Permission scope does not include this site'});
+        if(!owner.rowCount)return res.status(403).json({error:'Kein Zugriff auf Objekt'});
       }else if(!canAccessResource({userId:user.id,tenantId:user.tenantId,role:user.role,isSystemAdmin:user.isSystemAdmin===true,siteIds:user.siteIds??[],grants},scope,{tenantId:user.tenantId,siteId})){
-        return res.status(403).json({error:'Permission scope does not include this site'});
+        return res.status(403).json({error:'Kein Zugriff auf Objekt'});
       }
       next();
-    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid site id'});next(error);}
+    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Objektkennung'});next(error);}
   };
 }
 
@@ -642,7 +875,7 @@ async function employeeAssignedToSite(tenantId:string,siteId:string,employeeId:s
   return Boolean((await query(
     `SELECT 1 FROM employee_object_assignments oa
      WHERE oa.tenant_id=$1 AND oa.site_id=$2 AND oa.employee_id=$3
-       AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)`,
+       AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})`,
     [tenantId,siteId,employeeId],
   )).rows[0]);
 }
@@ -680,7 +913,7 @@ objectManagementRouter.get(
          WHERE s.tenant_id=$1 AND s.id=$2`,
         [user.tenantId,id,canReadStaffing],
       )).rows[0];
-      if(!siteRow)return res.status(404).json({error:'Not found'});
+      if(!siteRow)return res.status(404).json({error:'Nicht gefunden'});
       const site=canReadStaffing?siteRow:{...siteRow,object_manager_employee_id:null,operations_manager_employee_id:null};
       const customers=canReadTenantData('customers:read')?(await query(
         `SELECT cs.*,c.name AS customer_name,c.customer_number
@@ -769,8 +1002,8 @@ objectManagementRouter.get(
          FROM employee_object_assignments oa
          JOIN employees e ON e.tenant_id=oa.tenant_id AND e.id=oa.employee_id
          WHERE oa.tenant_id=$1 AND oa.site_id=$2
-           AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)
-         ORDER BY oa.starts_on<=CURRENT_DATE DESC,oa.primary_assignment DESC,oa.starts_on, e.name`,
+           AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})
+         ORDER BY oa.starts_on<=${berlinDate} DESC,oa.primary_assignment DESC,oa.starts_on, e.name`,
         [user.tenantId,id],
       )).rows:null;
       const assignmentHistory=canReadStaffing?(await query(
@@ -944,31 +1177,25 @@ objectManagementRouter.get(
       const qualifications=canReadStaffing&&canReadSiteData('qualifications:read')?(await query<QualificationRow>(
         `SELECT q.id,q.employee_id,e.name AS employee_name,q.code,c.name AS qualification_name,
           q.valid_from,q.valid_until,q.status,q.document_id,q.issuing_authority,q.notes,q.revoked_at,q.updated_at,
-          c.active AS catalog_active,
+          c.active AS catalog_active,c.required_document_type,c.required_documents,
           d.title AS evidence_title,d.document_status AS evidence_document_status,
           d.approval_status AS evidence_approval_status,d.valid_from AS evidence_valid_from,
           d.valid_until AS evidence_valid_until,d.review_on AS evidence_review_on,d.reviewed_at AS evidence_reviewed_at,
-          latest.lifecycle_state AS evidence_lifecycle_state,
-          CASE WHEN q.status IN ('revoked','invalid') THEN q.status
-            WHEN q.valid_until IS NULL THEN 'valid'
-            WHEN q.valid_until<CURRENT_DATE THEN 'expired'
-            WHEN q.valid_until<=CURRENT_DATE+INTERVAL '90 days' THEN 'expiring'
-            ELSE 'valid' END AS computed_status,
-           CASE WHEN q.status IN ('revoked','invalid') OR q.valid_until IS NULL THEN NULL
-             ELSE (q.valid_until::date - CURRENT_DATE)::int END AS days_until_expiry
+          latest.lifecycle_state AS evidence_lifecycle_state
          FROM employee_qualifications q
          JOIN employees e ON e.tenant_id=q.tenant_id AND e.id=q.employee_id
-         LEFT JOIN qualification_catalog c ON c.tenant_id=q.tenant_id AND c.code=q.code
-          LEFT JOIN dms_documents d ON d.tenant_id=q.tenant_id AND d.id=q.document_id
-          LEFT JOIN LATERAL (
-            SELECT v.lifecycle_state FROM dms_versions v
-            WHERE v.tenant_id=q.tenant_id AND v.document_id=q.document_id
-            ORDER BY v.version_no DESC LIMIT 1
-          ) latest ON true
+         LEFT JOIN qualification_catalog c ON c.tenant_id=q.tenant_id
+           AND (c.id=q.catalog_id OR (q.catalog_id IS NULL AND c.code=q.code))
+         LEFT JOIN dms_documents d ON d.tenant_id=q.tenant_id AND d.id=q.document_id
+         LEFT JOIN LATERAL (
+           SELECT v.lifecycle_state FROM dms_versions v
+           WHERE v.tenant_id=d.tenant_id AND v.document_id=d.id AND v.lifecycle_state='available'
+           ORDER BY v.version_no DESC LIMIT 1
+         ) latest ON true
          WHERE q.tenant_id=$1 AND EXISTS (
            SELECT 1 FROM employee_object_assignments oa
            WHERE oa.tenant_id=q.tenant_id AND oa.employee_id=q.employee_id AND oa.site_id=$2
-             AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE)
+             AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate})
          )
          ORDER BY e.name,c.name,q.valid_until NULLS LAST LIMIT 200`,
         [user.tenantId,id],
@@ -1082,7 +1309,7 @@ objectManagementRouter.get(
                 AND oa.employee_id::text=a.details->>'employee_id'))
             AND a.event_type IN ('employee.object_assignment.created','employee.object_assignment.ended',
               'employee.profile.updated','employee.absence.created','employee.absence.updated',
-              'employee.absence.cancelled','qualification.employee.updated','qualification.employee.deleted')
+              'employee.absence.cancelled','qualification.employee.updated','qualification.employee.removed')
           ORDER BY a.created_at DESC LIMIT 20`,
         [user.tenantId,id,id],
       )).rows:null;
@@ -1094,10 +1321,10 @@ objectManagementRouter.get(
         return counts;
       },{planned:0,open:0,in_progress:0,overdue:0,completed:0,cancelled:0}):null;
       const now=new Date();
-      const today=now.toISOString().slice(0,10);
+      const today=qualificationLocalDate(now);
       const day=(value:unknown):string|null=>{
         if(value===null||value===undefined||value==='')return null;
-        return value instanceof Date?value.toISOString().slice(0,10):String(value).slice(0,10);
+        return value instanceof Date?qualificationLocalDate(value):String(value).slice(0,10);
       };
       const sectionTarget=(tab:string,param?:string,recordId?:string|null)=>`/sites/${id}/${tab}${param&&recordId?`?${param}=${recordId}`:''}`;
       const action=(input:Omit<PriorityAction,'priority'>):PriorityAction=>({...input,priority:priorityForSeverity(input.severity)});
@@ -1107,7 +1334,7 @@ objectManagementRouter.get(
           id:`hazard-${hazard.id}`,site_id:id,entity_id:hazard.id,
           severity:hazard.risk_score>=20?'critical':'high',category:'Gefährdungen',
           title:`Kritische Gefährdung: ${hazard.title}`,
-          detail:`Risikoscore ${hazard.risk_score}${hazard.location_name?` · ${hazard.location_name}`:''}`,
+          detail:`Risikowert ${hazard.risk_score}${hazard.location_name?` · ${hazard.location_name}`:''}`,
           due_on:day(hazard.due_on),tab:'gefaehrdungen',permission:'sites:read',target:sectionTarget('gefaehrdungen','hazard',hazard.id),
         }));
         for(const measure of hazard.measures??[]){
@@ -1122,19 +1349,19 @@ objectManagementRouter.get(
         const instructionTarget=sectionTarget('anweisungen','instruction',instruction.id);
         if(instruction.status==='pending_approval')actions.push(action({
           id:`instruction-approval-${instruction.id}`,site_id:id,entity_id:instruction.id,severity:'high',category:'Dienstanweisungen',
-          title:`Freigabe ausstehend: ${instruction.title}`,detail:`Version ${instruction.version}`,
+          title:`Freigabe ausstehend: ${instruction.title}`,detail:`Fassung ${instruction.version}`,
           due_on:day(instruction.valid_until),tab:'anweisungen',permission:'watchbook:read',target:instructionTarget,
         }));
         if(instruction.status==='approved'&&instruction.valid_until&&day(instruction.valid_until)!<today)actions.push(action({
           id:`instruction-expired-${instruction.id}`,site_id:id,entity_id:instruction.id,severity:'high',category:'Dienstanweisungen',
-          title:`Dienstanweisung abgelaufen: ${instruction.title}`,detail:`Version ${instruction.version}`,
+          title:`Dienstanweisung abgelaufen: ${instruction.title}`,detail:`Fassung ${instruction.version}`,
           due_on:day(instruction.valid_until),tab:'anweisungen',permission:'watchbook:read',target:instructionTarget,
         }));
       }
       for(const acknowledgement of missingAcknowledgements)actions.push(action({
         id:`acknowledgement-${acknowledgement.instruction_id}`,site_id:id,entity_id:acknowledgement.instruction_id,
         severity:'medium',category:'Dienstanweisungen',
-        title:`Kenntnisnahme ausstehend: ${acknowledgement.title}`,
+        title:`Bestätigung ausstehend: ${acknowledgement.title}`,
         detail:acknowledgement.missing_employees.map(employee=>employee.employee_name).join(', '),
         due_on:null,tab:'anweisungen',permission:'watchbook:read',target:sectionTarget('anweisungen','instruction',acknowledgement.instruction_id),
       }));
@@ -1156,7 +1383,7 @@ objectManagementRouter.get(
         }));
         if(document.computed_status==='nicht_freigegeben')actions.push(action({
           id:`document-unapproved-${document.id}`,site_id:id,entity_id:document.id,severity:'high',category:'Dokumente',
-          title:`Dokumentfreigabe ausstehend: ${document.title}`,detail:'Freigabe und/oder verfügbare Version prüfen',
+          title:`Dokumentfreigabe ausstehend: ${document.title}`,detail:'Freigabe und/oder verfügbare Fassung prüfen',
           due_on:day(document.valid_until),tab:'dokumente',permission:'dms:read',target:documentTarget,
         }));
         if(document.review_state==='overdue')actions.push(action({
@@ -1199,8 +1426,12 @@ objectManagementRouter.get(
         due_on:day(qualification.valid_until),tab:'personal',permission:'qualifications:read',
         target:`${qualification.employee_url}?qualification=${qualification.id}${qualification.evidence_document_id&&!['missing','not_found'].includes(qualification.evidence_status)?`&document=${qualification.evidence_document_id}`:''}`,
       }));
-      res.json({site,customers,contracts,locations,hazards,instructions,journal,staffing,assignmentHistory,shifts,patrols,keys,keyBundles,documents,documentStatusCounts:statusCounts,documentWarningCounts:warningCounts,documentRequirements,alarms,incidents,customerTasks,maintenance,maintenanceOrders,maintenanceStatusCounts,qualifications:enrichedQualifications,personnelSummary,recentPersonnelChanges,handovers,devices,priorityActions:sortPriorityActions(actions,12)});
-    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid site id'});next(error);}
+      const canReadCoverage=canReadStaffing&&canReadSchedule&&canReadSiteData('qualifications:read');
+      const staffingCoverage=canReadCoverage
+        ?await evaluateSiteCoverage(user.tenantId,id,Number(site.required_staff_count??0),10,8)
+        :null;
+      res.json({site,customers,contracts,locations,hazards,instructions,journal,staffing,assignmentHistory,shifts,patrols,keys,keyBundles,documents,documentStatusCounts:statusCounts,documentWarningCounts:warningCounts,documentRequirements,alarms,incidents,customerTasks,maintenance,maintenanceOrders,maintenanceStatusCounts,qualifications:enrichedQualifications,personnelSummary,recentPersonnelChanges,handovers,devices,staffing_coverage:staffingCoverage,priorityActions:sortPriorityActions(actions,12)});
+    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Objektkennung'});next(error);}
   },
 );
 
@@ -1208,7 +1439,7 @@ objectManagementRouter.post('/sites/:id/document-requirements',requireAuth,requi
   try{
     const siteId=uuid.parse(String(req.params.id));
     const body=z.object({document_type:nonempty.max(160),required:z.boolean().default(true),responsible_employee_id:uuid.nullable().optional()}).strict().parse(req.body);
-    if(body.responsible_employee_id&&!await employeeAssignedToSite(req.user!.tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+    if(body.responsible_employee_id&&!await employeeAssignedToSite(req.user!.tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     const row=(await query(
       `INSERT INTO dms_document_requirements(tenant_id,site_id,document_type,required,responsible_employee_id,created_by)
        VALUES($1,$2,$3,$4,$5,$6)
@@ -1218,7 +1449,7 @@ objectManagementRouter.post('/sites/:id/document-requirements',requireAuth,requi
     )).rows[0];
     await recordAudit(req.user!.tenantId,req.user!.id,'site.document_requirement.saved','dms_document_requirement',row.id,{site_id:siteId,document_type:body.document_type,required:body.required});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid document requirement'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dokumentanforderung'});next(error);}
 });
 
 objectManagementRouter.patch('/sites/:id/document-requirements/:requirementId',requireAuth,requireCsrf,requirePermission('dms:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('dms:write'),async(req,res,next)=>{
@@ -1226,16 +1457,16 @@ objectManagementRouter.patch('/sites/:id/document-requirements/:requirementId',r
     const siteId=uuid.parse(String(req.params.id));
     const requirementId=uuid.parse(String(req.params.requirementId));
     const body=z.object({required:z.boolean(),responsible_employee_id:uuid.nullable().optional()}).strict().parse(req.body);
-    if(body.responsible_employee_id&&!await employeeAssignedToSite(req.user!.tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+    if(body.responsible_employee_id&&!await employeeAssignedToSite(req.user!.tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     const row=(await query(
       `UPDATE dms_document_requirements SET required=$4,responsible_employee_id=$5,updated_at=now()
        WHERE tenant_id=$1 AND site_id=$2 AND id=$3 RETURNING *`,
       [req.user!.tenantId,siteId,requirementId,body.required,body.responsible_employee_id??null],
     )).rows[0];
-    if(!row)return res.status(404).json({error:'Document requirement not found'});
+    if(!row)return res.status(404).json({error:'Dokumentanforderung nicht gefunden'});
     await recordAudit(req.user!.tenantId,req.user!.id,'site.document_requirement.updated','dms_document_requirement',requirementId,{site_id:siteId,required:body.required});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid document requirement'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dokumentanforderung'});next(error);}
 });
 
 objectManagementRouter.delete('/sites/:id/document-requirements/:requirementId',requireAuth,requireCsrf,requirePermission('dms:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('dms:write'),async(req,res,next)=>{
@@ -1243,7 +1474,7 @@ objectManagementRouter.delete('/sites/:id/document-requirements/:requirementId',
     const siteId=uuid.parse(String(req.params.id));
     const requirementId=uuid.parse(String(req.params.requirementId));
     const row=(await query('DELETE FROM dms_document_requirements WHERE tenant_id=$1 AND site_id=$2 AND id=$3 RETURNING id',[req.user!.tenantId,siteId,requirementId])).rows[0];
-    if(!row)return res.status(404).json({error:'Document requirement not found'});
+    if(!row)return res.status(404).json({error:'Dokumentanforderung nicht gefunden'});
     await recordAudit(req.user!.tenantId,req.user!.id,'site.document_requirement.deleted','dms_document_requirement',requirementId,{site_id:siteId});
     res.status(204).send();
   }catch(error){next(error);}
@@ -1253,33 +1484,33 @@ objectManagementRouter.post('/sites/:id/locations',requireAuth,requireCsrf,requi
   try{
     const siteId=uuid.parse(String(req.params.id)); const body=locationSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[tenantId,siteId])).rows[0];
-    if(!site)return res.status(404).json({error:'Site not found'});
+    if(!site)return res.status(404).json({error:'Objekt nicht gefunden'});
     if(body.parent_id){
       const parent=(await query('SELECT id,location_type FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.parent_id])).rows[0];
-      if(!parent)return res.status(400).json({error:'Parent location not found in site'});
-      if(parent.location_type!==parentTypeFor[body.location_type])return res.status(400).json({error:`Parent location must be a ${parentTypeFor[body.location_type]??'root location'}`});
+      if(!parent)return res.status(400).json({error:'Übergeordneter Bereich nicht im Objekt gefunden'});
+      if(parent.location_type!==parentTypeFor[body.location_type])return res.status(400).json({error:`Übergeordneter Bereich muss ein ${parentTypeFor[body.location_type]??'Wurzelbereich'} sein`});
     }else if(parentTypeFor[body.location_type]){
-      return res.status(400).json({error:`${body.location_type} locations require a parent location`});
+      return res.status(400).json({error:`${body.location_type}-Bereiche erfordern einen übergeordneten Bereich`});
     }
     if(body.responsible_employee_id){
-      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     }
     const row=(await query(`INSERT INTO object_locations(tenant_id,site_id,parent_id,code,name,location_type,description,security_level,hazard_notes,access_rules,responsible_employee_id,sort_order)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
       [tenantId,siteId,body.parent_id??null,body.code??null,body.name,body.location_type,body.description??null,body.security_level,body.hazard_notes??null,body.access_rules??null,body.responsible_employee_id??null,body.sort_order])).rows[0];
     await recordAudit(tenantId,req.user!.id,'site.location.created','object_locations',row.id,{site_id:siteId,location_type:body.location_type});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid location'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültiger Bereich'});next(error);}
 });
 
 objectManagementRouter.patch('/sites/:id/locations/:locationId',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const locationId=uuid.parse(String(req.params.locationId)); const body=locationPatchSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const current=(await query('SELECT id,location_type,parent_id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,locationId])).rows[0];
-    if(!current)return res.status(404).json({error:'Location not found'});
+    if(!current)return res.status(404).json({error:'Bereich nicht gefunden'});
     if(body.parent_id){
       const parent=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.parent_id])).rows[0];
-      if(!parent)return res.status(400).json({error:'Parent location not found in site'});
+      if(!parent)return res.status(400).json({error:'Übergeordneter Bereich nicht im Objekt gefunden'});
       const cycle=(await query(
         `WITH RECURSIVE descendants AS (
            SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND parent_id=$3
@@ -1290,26 +1521,26 @@ objectManagementRouter.patch('/sites/:id/locations/:locationId',requireAuth,requ
          SELECT 1 FROM descendants WHERE id=$4`,
         [tenantId,siteId,locationId,body.parent_id],
       )).rows[0];
-      if(body.parent_id===locationId||cycle)return res.status(400).json({error:'Parent location would create a hierarchy cycle'});
+      if(body.parent_id===locationId||cycle)return res.status(400).json({error:'Der übergeordnete Bereich würde einen Hierarchiezyklus erzeugen'});
     }
     if(body.parent_id!==undefined||body.location_type!==undefined){
       const locationType=(body.location_type??current.location_type) as LocationType;
       const parentId=body.parent_id===undefined?current.parent_id:body.parent_id;
-      if(locationType==='building'&&parentId)return res.status(400).json({error:'Building locations cannot have a parent location'});
-      if(locationType!=='building'&&!parentId)return res.status(400).json({error:`${locationType} locations require a parent location`});
+      if(locationType==='building'&&parentId)return res.status(400).json({error:'Gebäudebereiche können keinen übergeordneten Bereich haben'});
+      if(locationType!=='building'&&!parentId)return res.status(400).json({error:`${locationType}-Bereiche erfordern einen übergeordneten Bereich`});
       if(parentId){
         const parent=(await query('SELECT location_type FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,parentId])).rows[0];
-        if(!parent)return res.status(400).json({error:'Parent location not found in site'});
-        if(parent.location_type!==parentTypeFor[locationType])return res.status(400).json({error:`Parent location must be a ${parentTypeFor[locationType]??'root location'}`});
+        if(!parent)return res.status(400).json({error:'Übergeordneter Bereich nicht im Objekt gefunden'});
+        if(parent.location_type!==parentTypeFor[locationType])return res.status(400).json({error:`Übergeordneter Bereich muss ein ${parentTypeFor[locationType]??'Wurzelbereich'} sein`});
       }
       if(body.location_type&&body.location_type!==current.location_type){
         const children=(await query('SELECT location_type FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND parent_id=$3',[tenantId,siteId,locationId])).rows;
         const expectedChildType=locationType==='building'?'area':locationType==='area'?'zone':null;
-        if(children.some(child=>child.location_type!==expectedChildType))return res.status(400).json({error:'Location type is incompatible with its existing child locations'});
+        if(children.some(child=>child.location_type!==expectedChildType))return res.status(400).json({error:'Der Bereichstyp ist mit den vorhandenen untergeordneten Bereichen nicht vereinbar'});
       }
     }
     if(body.responsible_employee_id){
-      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     }
     const columns:Record<keyof typeof body,string>={parent_id:'parent_id',code:'code',name:'name',location_type:'location_type',description:'description',security_level:'security_level',hazard_notes:'hazard_notes',access_rules:'access_rules',responsible_employee_id:'responsible_employee_id',sort_order:'sort_order'};
     const patch=patchAssignments(body,columns,4);
@@ -1318,47 +1549,47 @@ objectManagementRouter.patch('/sites/:id/locations/:locationId',requireAuth,requ
        WHERE tenant_id=$1 AND site_id=$2 AND id=$3 RETURNING *`,
       [tenantId,siteId,locationId,...patch.values],
     )).rows[0];
-    if(!row)return res.status(404).json({error:'Location not found'});
+    if(!row)return res.status(404).json({error:'Bereich nicht gefunden'});
     await recordAudit(tenantId,req.user!.id,'site.location.updated','object_locations',locationId,{site_id:siteId,changed_fields:Object.keys(body)});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid location'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültiger Bereich'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/hazards',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const body=hazardSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[tenantId,siteId])).rows[0];
-    if(!site)return res.status(404).json({error:'Site not found'});
+    if(!site)return res.status(404).json({error:'Objekt nicht gefunden'});
     if(body.location_id){
       const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.location_id])).rows[0];
-      if(!location)return res.status(400).json({error:'Location not found in site'});
+      if(!location)return res.status(400).json({error:'Bereich nicht im Objekt gefunden'});
     }
     if(body.responsible_employee_id){
-      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     }
     const row=(await query(`INSERT INTO object_hazards(tenant_id,site_id,location_id,title,category,description,likelihood,impact,protective_measures,responsible_employee_id,due_on,review_on,status,created_by)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
       [tenantId,siteId,body.location_id??null,body.title,body.category,body.description,body.likelihood,body.impact,body.protective_measures??null,body.responsible_employee_id??null,body.due_on??null,body.review_on??null,body.status,req.user!.id])).rows[0];
     await recordAudit(tenantId,req.user!.id,'site.hazard.created','object_hazards',row.id,{site_id:siteId,risk_score:body.likelihood*body.impact});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid hazard'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Gefährdung'});next(error);}
 });
 
 objectManagementRouter.patch('/sites/:id/hazards/:hazardId',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const hazardId=uuid.parse(String(req.params.hazardId)); const body=hazardPatchSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const current=(await query('SELECT id,due_on,review_on,likelihood,impact FROM object_hazards WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,hazardId])).rows[0];
-    if(!current)return res.status(404).json({error:'Hazard not found'});
+    if(!current)return res.status(404).json({error:'Gefährdung nicht gefunden'});
     if(body.location_id){
       const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.location_id])).rows[0];
-      if(!location)return res.status(400).json({error:'Location not found in site'});
+      if(!location)return res.status(400).json({error:'Bereich nicht im Objekt gefunden'});
     }
     if(body.responsible_employee_id){
-      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+      if(!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     }
     const dueOn=body.due_on===undefined?(current.due_on?String(current.due_on).slice(0,10):null):body.due_on;
     const reviewOn=body.review_on===undefined?(current.review_on?String(current.review_on).slice(0,10):null):body.review_on;
-    if(dueOn&&reviewOn&&reviewOn<dueOn)return res.status(400).json({error:'review_on must be on or after due_on'});
+    if(dueOn&&reviewOn&&reviewOn<dueOn)return res.status(400).json({error:'review_on muss gleich oder nach due_on liegen'});
     const columns:Record<keyof typeof body,string>={location_id:'location_id',title:'title',category:'category',description:'description',likelihood:'likelihood',impact:'impact',protective_measures:'protective_measures',responsible_employee_id:'responsible_employee_id',due_on:'due_on',review_on:'review_on',status:'status'};
     const patch=patchAssignments(body,columns,4);
     const row=(await query(
@@ -1366,32 +1597,32 @@ objectManagementRouter.patch('/sites/:id/hazards/:hazardId',requireAuth,requireC
        WHERE tenant_id=$1 AND site_id=$2 AND id=$3 RETURNING *`,
       [tenantId,siteId,hazardId,...patch.values],
     )).rows[0];
-    if(!row)return res.status(404).json({error:'Hazard not found'});
+    if(!row)return res.status(404).json({error:'Gefährdung nicht gefunden'});
     await recordAudit(tenantId,req.user!.id,'site.hazard.updated','object_hazards',hazardId,{site_id:siteId,changed_fields:Object.keys(body),risk_score:(body.likelihood??Number(current.likelihood))*(body.impact??Number(current.impact))});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid hazard'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Gefährdung'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/hazards/:hazardId/measures',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const hazardId=uuid.parse(String(req.params.hazardId)); const body=hazardMeasureSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const hazard=(await query('SELECT id FROM object_hazards WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,hazardId])).rows[0];
-    if(!hazard)return res.status(404).json({error:'Hazard not found'});
-    if(body.responsible_employee_id&&!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+    if(!hazard)return res.status(404).json({error:'Gefährdung nicht gefunden'});
+    if(body.responsible_employee_id&&!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     const row=(await query(`INSERT INTO object_hazard_measures(tenant_id,site_id,hazard_id,title,description,responsible_employee_id,due_on,status,completed_at,created_by)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $8='completed' THEN now() ELSE NULL END,$9) RETURNING *`,
       [tenantId,siteId,hazardId,body.title,body.description??null,body.responsible_employee_id??null,body.due_on??null,body.status,req.user!.id])).rows[0];
     await recordAudit(tenantId,req.user!.id,'site.hazard_measure.created','object_hazard_measures',row.id,{site_id:siteId,hazard_id:hazardId,status:body.status,due_on:body.due_on??null});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid hazard measure'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Gefährdungsmaßnahme'});next(error);}
 });
 
 objectManagementRouter.patch('/sites/:id/hazards/:hazardId/measures/:measureId',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const hazardId=uuid.parse(String(req.params.hazardId)); const measureId=uuid.parse(String(req.params.measureId)); const body=hazardMeasurePatchSchema.parse(req.body); const tenantId=req.user!.tenantId;
     const current=(await query('SELECT id,status FROM object_hazard_measures WHERE tenant_id=$1 AND site_id=$2 AND hazard_id=$3 AND id=$4',[tenantId,siteId,hazardId,measureId])).rows[0];
-    if(!current)return res.status(404).json({error:'Hazard measure not found'});
-    if(body.responsible_employee_id&&!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Responsible employee must be assigned to this site'});
+    if(!current)return res.status(404).json({error:'Gefährdungsmaßnahme nicht gefunden'});
+    if(body.responsible_employee_id&&!await employeeAssignedToSite(tenantId,siteId,body.responsible_employee_id))return res.status(400).json({error:'Verantwortlicher Mitarbeiter muss diesem Objekt zugeordnet sein'});
     const columns:Record<keyof typeof body,string>={title:'title',description:'description',responsible_employee_id:'responsible_employee_id',due_on:'due_on',status:'status'};
     const patch=patchAssignments(body,columns,6);
     const status=body.status??current.status;
@@ -1400,79 +1631,79 @@ objectManagementRouter.patch('/sites/:id/hazards/:hazardId/measures/:measureId',
        WHERE tenant_id=$1 AND site_id=$2 AND hazard_id=$3 AND id=$5 RETURNING *`,
       [tenantId,siteId,hazardId,status,measureId,...patch.values],
     )).rows[0];
-    if(!row)return res.status(404).json({error:'Hazard measure not found'});
+    if(!row)return res.status(404).json({error:'Gefährdungsmaßnahme nicht gefunden'});
     await recordAudit(tenantId,req.user!.id,'site.hazard_measure.updated','object_hazard_measures',measureId,{site_id:siteId,hazard_id:hazardId,changed_fields:Object.keys(body),status});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid hazard measure'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Gefährdungsmaßnahme'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/instructions',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const body=instructionSchema.parse(req.body); const tenantId=req.user!.tenantId;
-    if(body.status==='approved'||body.status==='archived')return res.status(400).json({error:'Instructions must be submitted for approval and cannot be created as approved or archived'});
+    if(body.status==='approved'||body.status==='archived')return res.status(400).json({error:'Dienstanweisungen müssen zur Freigabe eingereicht werden und dürfen nicht als genehmigt oder archiviert erstellt werden'});
     const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[tenantId,siteId])).rows[0];
-    if(!site)return res.status(404).json({error:'Site not found'});
+    if(!site)return res.status(404).json({error:'Objekt nicht gefunden'});
     if(body.location_id){
       const location=(await query('SELECT id FROM object_locations WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.location_id])).rows[0];
-      if(!location)return res.status(400).json({error:'Location not found in site'});
+      if(!location)return res.status(400).json({error:'Bereich nicht im Objekt gefunden'});
     }
     if(body.supersedes_id){
       const previous=(await query('SELECT id,version,title FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,body.supersedes_id])).rows[0];
-      if(!previous)return res.status(400).json({error:'Superseded instruction not found in site'});
-      if(body.title!==previous.title||body.version!==Number(previous.version)+1)return res.status(400).json({error:'A new instruction version must retain its title and increment the version by one'});
+      if(!previous)return res.status(400).json({error:'Zu ersetzende Dienstanweisung nicht im Objekt gefunden'});
+      if(body.title!==previous.title||body.version!==Number(previous.version)+1)return res.status(400).json({error:'Eine neue Fassung einer Dienstanweisung muss den Titel beibehalten und die Fassungsnummer um eins erhöhen'});
       const latest=(await query('SELECT id FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND title=$3 ORDER BY version DESC LIMIT 1',[tenantId,siteId,previous.title])).rows[0];
-      if(latest?.id!==previous.id)return res.status(409).json({error:'Only the latest instruction version can be superseded'});
+      if(latest?.id!==previous.id)return res.status(409).json({error:'Nur die neueste Fassung einer Dienstanweisung kann ersetzt werden'});
     }else{
-      if(body.version!==1)return res.status(400).json({error:'A new instruction must start at version 1'});
+      if(body.version!==1)return res.status(400).json({error:'Eine neue Dienstanweisung muss mit Fassung 1 beginnen'});
       const existing=(await query('SELECT id FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND title=$3 ORDER BY version DESC LIMIT 1',[tenantId,siteId,body.title])).rows[0];
-      if(existing)return res.status(409).json({error:'An existing instruction with this title must be superseded'});
+      if(existing)return res.status(409).json({error:'Eine bestehende Dienstanweisung mit diesem Titel muss ersetzt werden'});
     }
     const row=(await query(`INSERT INTO site_instructions(tenant_id,site_id,location_id,title,content,version,status,requires_acknowledgement,valid_from,valid_until,created_by,approved_by,approved_at,supersedes_id)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12) RETURNING *`,
       [tenantId,siteId,body.location_id??null,body.title,body.content,body.version,body.status,body.requires_acknowledgement,body.valid_from??null,body.valid_until??null,req.user!.id,body.supersedes_id??null])).rows[0];
     await recordAudit(tenantId,req.user!.id,'site.instruction.created','site_instructions',row.id,{site_id:siteId,version:body.version,status:body.status});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid instruction'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dienstanweisung'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/instructions/:instructionId/approve',requireAuth,requireCsrf,requirePermission('site_instructions:approve',{allowedScopes:['tenant','site','system']}),requireSiteScope('site_instructions:approve'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const instructionId=uuid.parse(String(req.params.instructionId)); const tenantId=req.user!.tenantId;
     const current=(await query('SELECT id,status,created_by,version,title FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,instructionId])).rows[0];
-    if(!current)return res.status(404).json({error:'Instruction not found'});
-    if(current.created_by===req.user!.id)return res.status(403).json({error:'Instruction authors cannot approve their own instruction'});
-    if(current.status!=='pending_approval')return res.status(409).json({error:'Only pending instructions can be approved'});
+    if(!current)return res.status(404).json({error:'Dienstanweisung nicht gefunden'});
+    if(current.created_by===req.user!.id)return res.status(403).json({error:'Erstellende dürfen eigene Dienstanweisungen nicht freigeben'});
+    if(current.status!=='pending_approval')return res.status(409).json({error:'Nur ausstehende Dienstanweisungen können freigegeben werden'});
     const latest=(await query('SELECT id FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND title=$3 ORDER BY version DESC LIMIT 1',[tenantId,siteId,current.title])).rows[0];
-    if(latest?.id!==current.id)return res.status(409).json({error:'Only the latest instruction version can be approved'});
+    if(latest?.id!==current.id)return res.status(409).json({error:'Nur die neueste Dienstanweisungsversion kann freigegeben werden'});
     const row=(await query(`UPDATE site_instructions SET status='approved',approved_by=$4,approved_at=now(),updated_at=now()
       WHERE tenant_id=$1 AND site_id=$2 AND id=$3 AND status='pending_approval' AND created_by<>$4
         AND NOT EXISTS(SELECT 1 FROM site_instructions newer WHERE newer.tenant_id=site_instructions.tenant_id AND newer.site_id=site_instructions.site_id AND newer.title=site_instructions.title AND newer.version>site_instructions.version)
       RETURNING *`,
       [tenantId,siteId,instructionId,req.user!.id])).rows[0];
-    if(!row)return res.status(409).json({error:'Instruction status changed before approval'});
+    if(!row)return res.status(409).json({error:'Der Status der Dienstanweisung wurde vor der Freigabe geändert'});
     await recordAudit(tenantId,req.user!.id,'site.instruction.approved','site_instructions',instructionId,{site_id:siteId,version:current.version});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid instruction id'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Dienstanweisungs-ID'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/instructions/:instructionId/return-for-revision',requireAuth,requireCsrf,requirePermission('site_instructions:approve',{allowedScopes:['tenant','site','system']}),requireSiteScope('site_instructions:approve'),async(req,res,next)=>{
   try{
     const siteId=uuid.parse(String(req.params.id)); const instructionId=uuid.parse(String(req.params.instructionId)); const body=z.object({reason:nonempty.max(4000)}).strict().parse(req.body); const tenantId=req.user!.tenantId;
     const current=(await query('SELECT id,status,created_by,version,title FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND id=$3',[tenantId,siteId,instructionId])).rows[0];
-    if(!current)return res.status(404).json({error:'Instruction not found'});
-    if(current.created_by===req.user!.id)return res.status(403).json({error:'Instruction authors cannot return their own instruction'});
-    if(current.status!=='pending_approval')return res.status(409).json({error:'Only pending instructions can be returned for revision'});
+    if(!current)return res.status(404).json({error:'Dienstanweisung nicht gefunden'});
+    if(current.created_by===req.user!.id)return res.status(403).json({error:'Erstellende dürfen eigene Dienstanweisungen nicht zurückgeben'});
+    if(current.status!=='pending_approval')return res.status(409).json({error:'Nur ausstehende Dienstanweisungen können zur Überarbeitung zurückgegeben werden'});
     const latest=(await query('SELECT id FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND title=$3 ORDER BY version DESC LIMIT 1',[tenantId,siteId,current.title])).rows[0];
-    if(latest?.id!==current.id)return res.status(409).json({error:'Only the latest instruction version can be returned for revision'});
+    if(latest?.id!==current.id)return res.status(409).json({error:'Nur die neueste Dienstanweisungsversion kann zur Überarbeitung zurückgegeben werden'});
     const row=(await query(`UPDATE site_instructions SET status='draft',approved_by=NULL,approved_at=NULL,updated_at=now()
       WHERE tenant_id=$1 AND site_id=$2 AND id=$3 AND status='pending_approval' AND created_by<>$4
         AND NOT EXISTS(SELECT 1 FROM site_instructions newer WHERE newer.tenant_id=site_instructions.tenant_id AND newer.site_id=site_instructions.site_id AND newer.title=site_instructions.title AND newer.version>site_instructions.version)
       RETURNING *`,
       [tenantId,siteId,instructionId,req.user!.id])).rows[0];
-    if(!row)return res.status(409).json({error:'Instruction status changed before it could be returned'});
+    if(!row)return res.status(409).json({error:'Der Status der Dienstanweisung wurde vor der Rückgabe geändert'});
     await recordAudit(tenantId,req.user!.id,'site.instruction.returned_for_revision','site_instructions',instructionId,{site_id:siteId,version:current.version,reason:body.reason});
     res.json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid return for revision'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Rückgabe zur Überarbeitung'});next(error);}
 });
 
 objectManagementRouter.post('/sites/:id/instructions/:instructionId/acknowledgements',requireAuth,requireCsrf,requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),requireSiteScope('sites:write'),requirePermission('employees:read',{allowedScopes:['tenant','site','system']}),requireSiteScope('employees:read'),async(req,res,next)=>{
@@ -1484,12 +1715,12 @@ objectManagementRouter.post('/sites/:id/instructions/:instructionId/acknowledgem
       WHERE e.tenant_id=$1 AND e.id=$2
         AND EXISTS(SELECT 1 FROM employee_object_assignments oa
           WHERE oa.tenant_id=e.tenant_id AND oa.site_id=$3 AND oa.employee_id=e.id
-            AND (oa.ends_on IS NULL OR oa.ends_on>=CURRENT_DATE))`,[tenantId,body.employee_id,siteId])).rows[0];
-    if(!instruction||!employee)return res.status(404).json({error:'Instruction or employee not found'});
-    if(instruction.status!=='approved')return res.status(409).json({error:'Only approved instructions can be acknowledged'});
-    if(!instruction.requires_acknowledgement)return res.status(409).json({error:'This instruction does not require acknowledgement'});
+            AND oa.starts_on<=${berlinDate} AND (oa.ends_on IS NULL OR oa.ends_on>=${berlinDate}))`,[tenantId,body.employee_id,siteId])).rows[0];
+    if(!instruction||!employee)return res.status(404).json({error:'Dienstanweisung oder Mitarbeiter nicht gefunden'});
+    if(instruction.status!=='approved')return res.status(409).json({error:'Nur freigegebene Dienstanweisungen können bestätigt werden'});
+    if(!instruction.requires_acknowledgement)return res.status(409).json({error:'Für diese Dienstanweisung ist keine Bestätigung erforderlich'});
     const latestApproved=(await query("SELECT id FROM site_instructions WHERE tenant_id=$1 AND site_id=$2 AND title=$3 AND status='approved' ORDER BY version DESC LIMIT 1",[tenantId,siteId,instruction.title])).rows[0];
-    if(latestApproved?.id!==instruction.id)return res.status(409).json({error:'Only the current approved version can be acknowledged'});
+    if(latestApproved?.id!==instruction.id)return res.status(409).json({error:'Nur die aktuelle freigegebene Fassung kann bestätigt werden'});
     const row=(await query(`INSERT INTO instruction_acknowledgements(tenant_id,instruction_id,employee_id,acknowledged_version)
       SELECT $1,$2,$3,$4
       WHERE EXISTS(
@@ -1502,11 +1733,11 @@ objectManagementRouter.post('/sites/:id/instructions/:instructionId/acknowledgem
     if(!row){
       const existing=(await query('SELECT 1 FROM instruction_acknowledgements WHERE tenant_id=$1 AND instruction_id=$2 AND employee_id=$3 AND acknowledged_version=$4',[tenantId,instructionId,body.employee_id,instruction.version])).rows[0];
       if(existing)return res.status(200).json({acknowledged:true,version:instruction.version});
-      return res.status(409).json({error:'Instruction version is no longer current'});
+      return res.status(409).json({error:'Dienstanweisungsversion ist nicht mehr aktuell'});
     }
     await recordAudit(tenantId,req.user!.id,'site.instruction.acknowledged','instruction_acknowledgements',instructionId,{site_id:siteId,employee_id:body.employee_id,version:instruction.version});
     res.status(201).json(row);
-  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid acknowledgement'});next(error);}
+  }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Bestätigung'});next(error);}
 });
 
 objectManagementRouter.post(
@@ -1514,7 +1745,7 @@ objectManagementRouter.post(
   requireAuth,
   requireCsrf,
   requirePermission('sites:write',{allowedScopes:['tenant','site','system']}),
-  requirePermission('customers:write'),
+  requirePermission('customers:write',{allowedScopes:['tenant','site','system']}),
   requireSiteScope('sites:write'),
   async(req,res,next)=>{
     try{
@@ -1523,8 +1754,8 @@ objectManagementRouter.post(
       const tenantId=req.user!.tenantId;
       const site=(await query('SELECT id FROM sites WHERE tenant_id=$1 AND id=$2',[tenantId,siteId])).rows[0];
       const customer=(await query('SELECT id FROM customers WHERE tenant_id=$1 AND id=$2',[tenantId,body.customer_id])).rows[0];
-      if(!site||!customer)return res.status(404).json({error:'Site or customer not found'});
-      if(body.ends_on&&body.starts_on&&body.ends_on<body.starts_on)return res.status(400).json({error:'Invalid relationship dates'});
+      if(!site||!customer)return res.status(404).json({error:'Objekt oder Kunde nicht gefunden'});
+      if(body.ends_on&&body.starts_on&&body.ends_on<body.starts_on)return res.status(400).json({error:'Ungültige Zeiträume der Beziehung'});
       const link=(await query(
         `INSERT INTO customer_sites(tenant_id,customer_id,site_id,relationship_type,starts_on,ends_on,notes)
          VALUES($1,$2,$3,$4,$5,$6,$7)
@@ -1536,7 +1767,7 @@ objectManagementRouter.post(
       )).rows[0];
       await recordAudit(tenantId,req.user!.id,'site.customer_linked','customer_sites',link.id,{site_id:siteId,customer_id:body.customer_id});
       res.status(201).json(link);
-    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid customer relationship'});next(error);}
+    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Kundenbeziehung'});next(error);}
   },
 );
 
@@ -1557,9 +1788,9 @@ objectManagementRouter.delete(
          RETURNING id`,
         [req.user!.tenantId,siteId,customerId],
       );
-      if(!result.rowCount)return res.status(404).json({error:'Relationship not found'});
+      if(!result.rowCount)return res.status(404).json({error:'Beziehung nicht gefunden'});
       await recordAudit(req.user!.tenantId,req.user!.id,'site.customer_link_archived','customer_sites',result.rows[0].id,{site_id:siteId,customer_id:customerId});
       res.status(204).send();
-    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Invalid relationship id'});next(error);}
+    }catch(error){if(error instanceof z.ZodError)return res.status(400).json({error:'Ungültige Beziehungs-ID'});next(error);}
   },
 );
