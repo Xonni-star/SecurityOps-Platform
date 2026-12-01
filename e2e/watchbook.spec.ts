@@ -16,8 +16,8 @@ test.skip(!email||!password,'Set E2E_EMAIL and E2E_PASSWORD to run the watchbook
 
 const runId=`${Date.now().toString(36)}${randomUUID().slice(0,6)}`;
 const subject=`E2E Wachbuch ${runId}`;
-const auditAdminEmail=process.env.E2E_ADMIN_EMAIL??'reporting-audit-admin@example.invalid';
-const auditAdminPassword=process.env.E2E_ADMIN_PASSWORD??'reporting-audit-2026-secure';
+const auditAdminEmail=process.env.E2E_ADMIN_EMAIL??'e2e-qm-admin@example.invalid';
+const auditAdminPassword=process.env.E2E_ADMIN_PASSWORD??password;
 const viewerEmail='e2e-viewer@example.invalid';
 let admin:Session;
 let siteId='';
