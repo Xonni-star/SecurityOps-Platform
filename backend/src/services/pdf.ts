@@ -371,7 +371,7 @@ function cover(input:CustomerReportPdfInput,layout:PdfLayout){
     {font:layout.bold,size:15,leading:19,color:COLORS.dark});
   layout.space(8);
   layout.text(`Berichtsnummer: ${input.report_number??'–'}`,{size:9,color:COLORS.muted});
-  layout.text(`Snapshot-Version: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
+  layout.text(`Berichtsversion: ${input.report_version??1} · Exportversion: ${input.export_version??2}`,
     {size:9,color:COLORS.muted});
   layout.space(14);
   kpiCards(layout,[
@@ -460,11 +460,11 @@ function details(input:CustomerReportPdfInput,layout:PdfLayout){
     row.category,row.label,row.status,String(row.metric),
   ]);
   if(!rows.length){
-    layout.newPage('Nachweisdetails');
+    layout.newPage('Nachweise und Vorfälle');
     layout.text('Keine Nachweise im gewählten Zeitraum.',{size:9,color:COLORS.muted});
     return;
   }
-  drawTable(layout,'Nachweisdetails',columns,rows);
+  drawTable(layout,'Nachweise und Vorfälle',columns,rows);
 }
 
 /**
