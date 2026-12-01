@@ -2,7 +2,7 @@
 
 ## Geprüfter Stand
 - Branch: ops/preproduction-deployment-acceptance
-- Commit: 88355a2
+- Commit: 9e7e105
 - Datum: 2026-12-01
 
 ## Nachgewiesen bereit
