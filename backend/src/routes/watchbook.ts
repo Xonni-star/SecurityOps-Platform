@@ -278,7 +278,7 @@ const measurePatch=z.object({
   priority:priorityCode.optional(),status:measureStatus.optional(),completion_comment:z.string().trim().max(2000).optional(),
 }).strict();
 
-export function measureScopeWhere(req:Express.Request,alias='m'){
+export async function measureScopeWhere(req:Express.Request,alias='m'){
   const {user,scope}=resolveWatchbookScope(req,'read');
   const params:unknown[]=[user.tenantId];const conditions:string[]=[`${alias}.tenant_id=$1`,`${alias}.source_type='watchbook'`];
   if(scope==='site'){
@@ -286,13 +286,34 @@ export function measureScopeWhere(req:Express.Request,alias='m'){
     else{params.push(user.siteIds??[]);conditions.push(`e.site_id=ANY($${params.length}::uuid[])`);}
   }
   if(scope==='own'){params.push(user.id);conditions.push(`e.created_by=$${params.length}`);}
+  const isUuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.tenantId);
+  if(isUuid && user.role!=='admin' && user.role!=='superadmin'){
+    const employee=(await query('SELECT id FROM employees WHERE tenant_id=$1 AND user_id=$2',[user.tenantId,user.id])).rows[0] as {id:string}|undefined;
+    if(employee){
+      params.push(user.tenantId,employee.id);
+      const tenantParam=params.length-1; const employeeParam=params.length;
+      conditions.push(`EXISTS (
+        SELECT 1 FROM employee_object_assignments oa
+        WHERE oa.tenant_id=$${tenantParam} AND oa.employee_id=$${employeeParam} AND oa.site_id=e.site_id
+          AND oa.starts_on <= (e.created_at AT TIME ZONE 'Europe/Berlin')::date
+          AND (oa.ends_on IS NULL OR oa.ends_on >= (e.created_at AT TIME ZONE 'Europe/Berlin')::date)
+        UNION ALL
+        SELECT 1 FROM schedule_assignments sa
+        JOIN schedule_shifts sh ON sh.tenant_id=sa.tenant_id AND sh.id=sa.shift_id
+        JOIN schedule_periods sp ON sp.tenant_id=sh.tenant_id AND sp.id=sh.period_id
+        WHERE sa.tenant_id=$${tenantParam} AND sa.employee_id=$${employeeParam} AND sh.site_id=e.site_id
+          AND sa.status='assigned' AND sp.status IN ('published','closed')
+          AND sh.starts_at <= e.created_at AND sh.ends_at > e.created_at
+      )`);
+    }
+  }
   return {where:conditions.join(' AND '),params};
 }
 
 watchbookRouter.get('/watchbook/measures',requireWatchbookPermission('read'),async(req,res,next)=>{
   try{
     const filters=z.object({entry_id:uuid.optional(),site_id:uuid.optional(),status:measureStatus.optional(),assigned_user_id:uuid.optional(),overdue:z.enum(['true','false']).optional(),q:z.string().trim().max(200).optional()}).strict().parse(req.query);
-    const {where,params}=measureScopeWhere(req);
+    const {where,params}=await measureScopeWhere(req);
     const conditions:string[]=[where];const add=(sql:(p:(offset:number)=>string)=>string,...values:unknown[])=>{const start=params.length;values.forEach(value=>params.push(value));conditions.push(sql(offset=>`$${start+offset}`));};
     if(filters.entry_id)add(p=>`m.source_id=${p(1)}`,filters.entry_id);
     if(filters.site_id)add(p=>`e.site_id=${p(1)}`,filters.site_id);
