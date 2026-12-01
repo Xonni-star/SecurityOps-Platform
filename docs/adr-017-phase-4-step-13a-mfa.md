@@ -14,4 +14,4 @@ Enrollment generates a random TOTP secret, encrypts it with AES-256-GCM using th
 
 ## Operational prerequisite
 
-Production must provide a strong, rotated `MFA_ENCRYPTION_KEY` outside the repository. PostgreSQL integration is not marked complete unless migrations and RLS/RBAC tests are run against a real PostgreSQL instance.
+Production must provide a strong, rotated `MFA_ENCRYPTION_KEY` outside the repository. It must be distinct from `BACKUP_SECRET_KEY`, `KEY_QR_SECRET`/`KEY_QR_SECRET_PREVIOUS` and `WATCHBOOK_HASH_SECRET`; the backend rejects reuse between these secrets. PostgreSQL integration is not marked complete unless migrations and RLS/RBAC tests are run against a real PostgreSQL instance.

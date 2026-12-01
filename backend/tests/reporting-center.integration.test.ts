@@ -62,8 +62,8 @@ describePostgres('PostgreSQL Reporting-Zentrum Fachkorrektheit',()=>{
           SELECT id,(SELECT id FROM shift),(SELECT id FROM eb),(SELECT id FROM ua),(SELECT id FROM sess) FROM a RETURNING id),
         alarm AS (INSERT INTO alarms(tenant_id,site_id,employee_id,severity,status,message,description,triggered_at)
           SELECT id,(SELECT id FROM sa),(SELECT id FROM ea),'high','open','Alarm',$7,'2026-11-10T10:00:00Z' FROM a RETURNING id),
-        incident AS (INSERT INTO incidents(tenant_id,site_id,customer_id,employee_id,description,status)
-          SELECT id,(SELECT id FROM sb),(SELECT id FROM cb),(SELECT id FROM eb),'Vorfall','initiated' FROM a RETURNING id)
+        incident AS (INSERT INTO incidents(tenant_id,site_id,customer_id,employee_id,description,status,created_at)
+          SELECT id,(SELECT id FROM sb),(SELECT id FROM cb),(SELECT id FROM eb),'Vorfall','initiated','2026-11-10T10:00:00Z' FROM a RETURNING id)
         SELECT (SELECT id FROM a) AS tenant_a,(SELECT id FROM b) AS tenant_b,
           (SELECT id FROM sa) AS site_a,(SELECT id FROM sb) AS site_b,
           (SELECT id FROM ea) AS employee_a,(SELECT id FROM eb) AS employee_b,

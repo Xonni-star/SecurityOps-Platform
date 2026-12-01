@@ -16,6 +16,9 @@ item complete only with the evidence named in the row.
 | Load/stability | Isolated load test reports `PASS` for configured error, latency, throughput and WS fan-out thresholds | Harness implemented; isolated fixture and running backend are required |
 | Supply chain | `npm ci`, high-severity audit, dependency review, secret scan, code scan and container scan are retained as CI evidence | `npm ci` and `npm audit` are CI-enforced; organization-approved secret/code/container scanners remain external prerequisites |
 | TLS and secrets | TLS/reverse proxy, secret manager, rotation (see `docs/key-qr-rotation.md`), backups-at-rest and alerting are configured | External deployment prerequisite |
+| Watchbook integrity | Migration 079 applied, `watchbook:integrity:read` granted only to admin/operator (tenant), superadmin (system) and `watchbook_object_lead` (site), strong distinct `WATCHBOOK_HASH_SECRET` present in production/staging, integrity responses expose no hash/HMAC values and denials are audited | Implemented; secret and grant verification are deployment prerequisites |
+| Watchbook operations | Migration 080 applied, `watchbook_incident_links` and `watchbook_handover_sections` RLS-enabled and forced, append-only handover revisions, task closure exceptions without free text in audit, central re-authorization of all mutations and replays | Implemented; verify the granted `watchbook:*`, `incidents:*` and `operations_measures:write` scopes per role |
+| Watchbook reminders | `WATCHBOOK_REMINDER_INTERVAL_MS` configured (default 3600000), worker lease takeover observed, notifications deduplicated by event key | Implemented; verify lease takeover and notification delivery in the deployment topology |
 | Recovery operations | Restore promotion, rollback, incident contacts and retention/legal approvals are documented and rehearsed | External operational prerequisite |
 
 Never use development credentials or production data in fixtures, restore

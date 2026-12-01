@@ -126,7 +126,7 @@ beforeEach(()=>{
       fingerprint,snapshot_at:'2026-11-28T09:00:00.000Z',created_at:'2026-11-28T09:00:00.000Z',
     }]);
     if(sql.includes('SELECT r.*,c.name AS customer_name FROM customer_report_releases r')){
-      if(sql.includes("r.status='approved'")){
+      if(sql.includes("r.status IN ('approved','sent')")){
         if(portalReleases){
           const customerIds=values?.[1] as string[]|null|undefined;
           return result(customerIds
@@ -166,13 +166,13 @@ beforeEach(()=>{
 });
 
 describe('Kundenberichtswesen – API',()=>{
-  it('listet die vier Nachweisarten mit deutscher Beschreibung und Berliner Zeitzone',async()=>{
+  it('listet die Nachweisarten mit deutscher Beschreibung und Berliner Zeitzone',async()=>{
     const response=await request(app).get('/api/v1/customer-reports/kinds')
       .set('Cookie','securityops_session=opaque');
     expect(response.status).toBe(200);
     expect(response.body.timezone).toBe('Europe/Berlin');
     expect(response.body.kinds.map((kind:{slug:string})=>kind.slug)).toEqual([
-      'control-walks','watchbook','alarms','incidents',
+      'control-walks','watchbook','alarms','incidents','measures','handovers','combined',
     ]);
     expect(response.body.kinds[0].label).toBe('Kontrollgänge');
   });
@@ -463,8 +463,9 @@ describe('Kundenberichtswesen – API',()=>{
     expect(pdf.text).toContain('KUNDENBERICHT');
     expect(pdf.text).toContain('Management-Zusammenfassung');
     expect(pdf.text).toContain('Statusverteilung');
-    expect(pdf.text).toContain('Nachweisdetails');
-    expect(pdf.text).toContain(`SHA-256: ${fingerprint}`);
+    expect(pdf.text).toContain('Nachweise und Vorfälle');
+    expect(pdf.text).not.toContain('SHA-256');
+    expect(pdf.text).not.toContain(fingerprint);
     expect(pdf.text).toContain('Datenfeld-Vollständigkeit');
     expect(pdf.text).toContain('Uhr');
     expect(pdf.pageCount).toBeGreaterThanOrEqual(3);
@@ -668,7 +669,7 @@ describe('Kundenberichtswesen – API',()=>{
     expect(all.status).toBe(200);
     expect(all.body.releases.map((item:{id:string})=>item.id)).toEqual([releaseId,
       '00000000-0000-4000-8000-0000000000f2']);
-    expect(all.body.releases.every((item:{integrity_status:string})=>item.integrity_status==='gueltig')).toBe(true);
+    expect(all.body.releases.every((item:Record<string,unknown>)=>!('fingerprint' in item)&&!('integrity_status' in item))).toBe(true);
 
     const filtered=await request(app).get(`/api/v1/customer-portal/releases?customer_id=${secondCustomer}`)
       .set('Cookie','securityops_session=opaque');

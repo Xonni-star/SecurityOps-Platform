@@ -70,10 +70,12 @@ export function Pagination({page,pages,total,onChange,label='Einträge'}:{
 }){
   const current=Math.max(1,page);
   const last=Math.max(current,pages);
+  const visiblePages=Array.from(new Set([1,current-1,current,current+1,last].filter(candidate=>candidate>=1&&candidate<=last))).sort((a,b)=>a-b);
   return <div className="ops-pagination" aria-label="Seitennavigation">
     <span aria-live="polite">{total===null?`Seite ${current} von ${last}`:`${total} ${label} · Seite ${current} von ${last}`}</span>
     <div className="ops-pagination-buttons">
       <button type="button" className="ops-secondary" disabled={current<=1} onClick={()=>onChange(current-1)}>Zurück</button>
+      {visiblePages.map(candidate=><button type="button" key={candidate} className="ops-secondary" aria-label={`Seite ${candidate}`} aria-current={candidate===current?'page':undefined} onClick={()=>onChange(candidate)}>{candidate}</button>)}
       <button type="button" className="ops-secondary" disabled={current>=last} onClick={()=>onChange(current+1)}>Weiter</button>
     </div>
   </div>;

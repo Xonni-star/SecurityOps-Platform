@@ -33,6 +33,33 @@ Prüfumfang: reale Backend-Routen, Datenbankmigrationen, Frontend-Anbindung, Ber
 
 Quittierung und Abschluss eines Alarms änderten den Datensatz und schrieben den Historieneintrag in getrennten Datenbankoperationen. Ein Fehler beim Historieneintrag konnte dadurch einen neuen Alarmstatus ohne nachvollziehbare Historie hinterlassen. Beide Übergänge verwenden jetzt `withTransaction`; der Abschluss sperrt den aktuellen Datensatz zusätzlich mit `FOR UPDATE`. Ein Regressionstest deckt den Fehlerpfad ab.
 
+## Wachbuch-Sicherheitshärtung (P1)
+
+Für das Leitstellenjournal sind die eintragsbezogenen Aktionen jetzt zentral
+autorisiert (`read`, `history`, `integrity`, `create`, `correct`, `close`,
+`attach:read`, `attach:write`, `link:read`, `link:write`, `measure`); abgelehnte
+Zugriffe werden mit Reason, Permission, Scope, `site_id`, `entry_id` und
+Zeitstempel auditiert. Einträge ohne Objekt sind für reine Site-Scopes gesperrt,
+`own` sieht nur eigene Einträge. Migrationsseitig ergänzt 079 die Berechtigung
+`watchbook:integrity:read` und prüft die Eindeutigkeit der Revisionsnummern,
+ohne historische Dubletten stillschweigend zu bereinigen.
+
+Die Integritätsantworten sind gruppiert und deterministisch und enthalten
+ausschließlich Statuswerte, Zähler und Ursachen – keine Hash-, HMAC- oder
+Secret-Werte. `WATCHBOOK_HASH_SECRET` ist in Produktion und Staging Pflicht,
+muss serverseitig bleiben und darf nicht mit anderen Secrets gleich sein; in
+Entwicklung/Test meldet die Prüfung `hmac_unavailable` und
+`authenticated: false`, statt einen HMAC-Schutz anzunehmen. Korrekturen laufen
+transaktional mit `FOR UPDATE`, optionalem `expected_revision_no` und
+`409 WATCHBOOK_REVISION_CONFLICT`; das Audit speichert nur
+`reason_provided=true`. Replays der Offline-Mutation `watchbook.entry` werden
+neu autorisiert und melden `SYNC_RECEIPT_OWNER_MISMATCH` beziehungsweise
+`SYNC_HASH_MISMATCH`.
+
+Die NSL-spezifische Verknüpfung von Journal, Alarm- und Einsatzvorgängen bleibt
+wie in der Matrix beschrieben offen; dieser Abschnitt ersetzt keinen Live-IDOR-,
+PostgreSQL-Integrations- oder Browser-E2E-Nachweis.
+
 ## Priorisierte offene Punkte
 
 ### P0 – kritisch

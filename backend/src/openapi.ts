@@ -112,6 +112,225 @@ const dmsStage2ReportFilters=[
   {name:'deadline',in:'query',schema:{type:'string',enum:dmsStage2DeadlineValues}},
   {name:'quality',in:'query',schema:{type:'string',enum:dmsStage2QualityValues}},
 ];
+// Wachbuch-Härtung:ReasonCodes, Aktionen und Antwortschemas spiegeln die
+// zentrale Autorisierung und die deterministische Integritätsprüfung.
+const watchbookReasonCodes=['WATCHBOOK_UNAUTHENTICATED','WATCHBOOK_FORBIDDEN','WATCHBOOK_ENTRY_NOT_FOUND','WATCHBOOK_REVISION_CONFLICT','WATCHBOOK_TASK_NOT_FOUND','WATCHBOOK_MUTATION_ID_REQUIRED','WATCHBOOK_MUTATION_ID_MISMATCH','WATCHBOOK_SOURCE_OPEN','WATCHBOOK_INCIDENT_NOT_FOUND','WATCHBOOK_HANDOVER_NOT_FOUND','WATCHBOOK_HANDOVER_SECTION_NOT_FOUND','WATCHBOOK_HANDOVER_OFFER_INVALID','SYNC_RECEIPT_OWNER_MISMATCH','SYNC_ACTION_MISMATCH','SYNC_HASH_MISMATCH','SYNC_IN_PROGRESS','SYNC_INVALID_CONFLICT_STRATEGY'] as const;
+const watchbookActions=['read','history','integrity','create','correct','close','category:write','priority:write','attach:read','attach:write','link:read','link:write','measure','task:read','task:write','incident:read','incident:write','handover:read','handover:write','escalation:write'] as const;
+const watchbookIntegrityStatuses=['valid','invalid','unverifiable','missing_hash','hmac_unavailable'] as const;
+const watchbookErrorRef={$ref:'#/components/schemas/WatchbookError'};
+const watchbookDenialResponses={
+  '401':{description:'Nicht angemeldet; reason_code=WATCHBOOK_UNAUTHENTICATED bei eintragsbezogener Prüfung',content:{'application/json':{schema:watchbookErrorRef}}},
+  '403':{description:'Aktion oder Objekt-Scope verweigert; reason_code=WATCHBOOK_FORBIDDEN bei eintragsbezogener Ablehnung; Audit watchbook.access.denied',content:{'application/json':{schema:watchbookErrorRef}}},
+};
+const watchbookCreateSchema={type:'object',additionalProperties:false,required:['category_id','priority_code','content'],properties:{
+  category_id:{type:'string',format:'uuid'},priority_code:{type:'string',enum:['critical','high','medium','low']},
+  subject:{type:'string',minLength:1,maxLength:200},content:{type:'string',minLength:1,maxLength:10000},
+  status:{type:'string',enum:['open','closed']},site_id:{type:'string',format:'uuid',nullable:true},
+  client_entry_id:{type:'string',format:'uuid'},conflict_strategy:{type:'string',enum:['USE_LOCAL','USE_SERVER','RECORD_AS_EXCEPTION']},
+}};
+const watchbookCorrectionSchema={type:'object',additionalProperties:false,required:['reason'],description:'reason ist pflicht; der Klartext erscheint nicht im Audit, nur reason_provided=true. expected_revision_no ist ein optionaler Optimistic-Lock.',properties:{
+  category_id:{type:'string',format:'uuid'},priority_code:{type:'string',enum:['critical','high','medium','low']},
+  subject:{type:'string',minLength:1,maxLength:200},content:{type:'string',minLength:1,maxLength:10000},
+  status:{type:'string',enum:['open','closed']},reason:{type:'string',minLength:1,maxLength:2000},
+  expected_revision_no:{type:'integer',minimum:1},
+}};
+const watchbookIntegrityIssueSchema={type:'object',required:['kind','id','status','reason'],properties:{
+  kind:{type:'string',enum:['entry','revision']},id:{type:'string',format:'uuid'},
+  status:{type:'string',enum:['invalid','unverifiable','missing_hash']},reason:{type:'string'},
+}};
+const watchbookStatusCountsSchema={type:'object',required:[...watchbookIntegrityStatuses],properties:Object.fromEntries(
+  watchbookIntegrityStatuses.map(status=>[status,{type:'integer',minimum:0}]),
+)};
+const watchbookIntegritySummarySchema={type:'object',required:['valid','hashChainValid','authenticated','hmacAvailable','checked_entries','checked_revisions','invalid','issues','status_counts','scope'],properties:{
+  valid:{type:'boolean'},hashChainValid:{type:'boolean'},authenticated:{type:'boolean'},hmacAvailable:{type:'boolean'},
+  checked_entries:{type:'integer',minimum:0},checked_revisions:{type:'integer',minimum:0},
+  invalid:{type:'array',items:{type:'string'}},issues:{type:'array',items:watchbookIntegrityIssueSchema},
+  status_counts:watchbookStatusCountsSchema,scope:{type:'string',enum:['tenant','restricted']},
+},description:'Keine Hash-, HMAC- oder Secret-Werte. scope=restricted bedeutet Kettenprüfung nur im sichtbaren Bereich.'};
+const watchbookEntryIntegritySchema={type:'object',required:['valid','checked_revisions','first_failure','status_counts','hmac_available','authenticated'],properties:{
+  valid:{type:'boolean'},checked_revisions:{type:'integer',minimum:0},
+  first_failure:{type:'object',nullable:true,required:['kind','revision_id','revision_no','status','reason','expected_hash','actual_hash'],properties:{
+    kind:{type:'string',enum:['entry','revision']},revision_id:{type:'string',format:'uuid',nullable:true},
+    revision_no:{type:'integer',nullable:true},status:{type:'string',enum:['invalid','unverifiable','missing_hash']},
+    reason:{type:'string'},expected_hash:{type:'string',nullable:true,enum:[null]},actual_hash:{type:'string',nullable:true,enum:[null]},
+  }},
+  status_counts:watchbookStatusCountsSchema,hmac_available:{type:'boolean'},authenticated:{type:'boolean'},
+},description:'first_failure enthält ausschließlich Ursachenmetadaten; expected_hash und actual_hash sind immer null.'};
+
+// Operativer Wachbuch-Arbeitsbereich (P3): dieselben Fachobjekte, dieselbe
+// zentrale Autorisierung und dieselben Idempotenz-/Syncconflikt-Regeln wie das
+// bestehende Wachbuch. Frontend-Rechte steuern nur grobe Sichtbarkeit.
+const watchbookTaskStatuses=['open','in_progress','on_hold','waiting_document','waiting_approval','done','cancelled'] as const;
+const watchbookIncidentStatuses=['initiated','en_route','on_site','completed','cancelled'] as const;
+const watchbookSectionCodes=['situation','measures','incidents','open_points','questions','decisions','exceptions'] as const;
+const watchbookSectionStates=['draft','confirmed','supplemented','answered','exception'] as const;
+const watchbookPager=[
+  {name:'page',in:'query',schema:{type:'integer',minimum:1,default:1}},
+  {name:'pageSize',in:'query',schema:{type:'integer',minimum:1,maximum:200,default:25}},
+];
+const watchbookIdParameter={name:'id',in:'path',required:true,schema:{type:'string',format:'uuid'}};
+const watchbookMutationKeyParameter={name:'Idempotency-Key',in:'header',schema:{type:'string',format:'uuid'},description:'Optionaler Idempotenzschlüssel; muss mit client_mutation_id übereinstimmen, sofern beide angegeben sind'};
+const watchbookCentralAuthorization='Zentrale Autorisierung über die bestehenden Rechte watchbook:read/watchbook:write, incidents:read/incidents:write, operations_measures:write und watchbook:link:read; Frontend-Berechtigungen steuern nur die grobe Sichtbarkeit und ersetzen keine serverseitige Prüfung. Ablehnungen werden als watchbook.access.denied auditiert.';
+const watchbookNullSiteRule='site_id=NULL: tenant und system dürfen, reine site-Scopes nie, own nur eigene Einträge.';
+const watchbookIdempotencyRule='Idempotenz über Idempotency-Key (Header) oder client_mutation_id (Body, UUID). Bei gleichzeitiger Angabe müssen beide übereinstimmen. Replays werden frisch reautorisiert; Syncconflicts liefern reason_code und ein watchbook.sync.conflict-Audit.';
+const watchbookSyncCodes='SYNC_RECEIPT_OWNER_MISMATCH, SYNC_ACTION_MISMATCH, SYNC_HASH_MISMATCH, SYNC_IN_PROGRESS';
+const watchbookPagedHeaders='X-Total-Count, X-Page-Count, X-Page und X-Page-Size';
+const watchbookAuditRedaction='Das Audit enthält nur exception=true beziehungsweise reason_provided=true, niemals den Klartext der Begründung.';
+const watchbookDenials={
+  '401':{description:'Nicht angemeldet; reason_code=WATCHBOOK_UNAUTHENTICATED',content:{'application/json':{schema:watchbookErrorRef}}},
+  '403':{description:'Berechtigung oder Objekt-Scope verweigert; reason_code=WATCHBOOK_FORBIDDEN; Audit watchbook.access.denied',content:{'application/json':{schema:watchbookErrorRef}}},
+};
+const watchbookMutation400={description:'Ungültige Eingabe; reason_code=WATCHBOOK_MUTATION_ID_REQUIRED, WATCHBOOK_MUTATION_ID_MISMATCH oder SYNC_INVALID_CONFLICT_STRATEGY',content:{'application/json':{schema:watchbookErrorRef}}};
+const watchbookMutation409={description:`Idempotenz- oder Syncconflict; reason_code=${watchbookSyncCodes}`,content:{'application/json':{schema:watchbookErrorRef}}};
+const watchbookTaskSchema={type:'object',required:['id','title','status','priority','escalation_level'],properties:{
+  id:{type:'string',format:'uuid'},title:{type:'string'},description:{type:'string',nullable:true},
+  status:{type:'string',enum:[...watchbookTaskStatuses]},priority:{type:'string',enum:['critical','high','medium','low']},
+  due_at:{type:'string',format:'date-time',nullable:true},assigned_user_id:{type:'string',format:'uuid',nullable:true},
+  site_id:{type:'string',format:'uuid',nullable:true},site_name:{type:'string',nullable:true},assignee_email:{type:'string',format:'email',nullable:true},
+  entry_id:{type:'string',format:'uuid'},entry_subject:{type:'string',nullable:true},
+  escalation_level:{type:'integer',minimum:0},escalated_at:{type:'string',format:'date-time',nullable:true},
+  reminder_count:{type:'integer',minimum:0},next_reminder_at:{type:'string',format:'date-time',nullable:true},
+  exception_reason:{type:'string',nullable:true},completed_at:{type:'string',format:'date-time',nullable:true},
+}};
+const watchbookTaskPatchSchema={type:'object',additionalProperties:false,minProperties:1,description:'Mindestens eine Änderung; Abschluss (done/cancelled) nur bei geschlossenem Quelleintrag oder exception_reason mit mindestens 10 Zeichen.',properties:{
+  status:{type:'string',enum:[...watchbookTaskStatuses]},assigned_user_id:{type:'string',format:'uuid',nullable:true},
+  due_at:{type:'string',format:'date-time',nullable:true},completion_comment:{type:'string',maxLength:2000},
+  exception_reason:{type:'string',minLength:10,maxLength:2000},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookTaskEscalationSchema={type:'object',additionalProperties:false,required:['level','reason'],description:'Eskalationsstufen 1 bis 3 verkürzen die Erinnerungsintervalle auf 12 Stunden, 4 Stunden und 1 Stunde.',properties:{
+  level:{type:'integer',enum:[1,2,3]},reason:{type:'string',minLength:10,maxLength:2000},
+  notify:{type:'boolean',default:true},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookIncidentSchema={type:'object',required:['id','incident_number','status'],properties:{
+  id:{type:'string',format:'uuid'},incident_number:{type:'string'},description:{type:'string'},
+  status:{type:'string',enum:[...watchbookIncidentStatuses]},due_at:{type:'string',format:'date-time',nullable:true},
+  escalation_level:{type:'integer',minimum:0},site_id:{type:'string',format:'uuid',nullable:true},site_name:{type:'string',nullable:true},
+  incident_type_code:{type:'string',nullable:true},incident_type_name:{type:'string',nullable:true},
+  priority_code:{type:'string',nullable:true},priority_name:{type:'string',nullable:true},created_at:{type:'string',format:'date-time'},
+}};
+const watchbookIncidentOptionsSchema={type:'object',required:['types','priorities'],properties:{
+  types:{type:'array',items:{type:'object',required:['id','code','name'],properties:{id:{type:'string',format:'uuid'},code:{type:'string'},name:{type:'string'}}}},
+  priorities:{type:'array',items:{type:'object',required:['id','code','name','rank'],properties:{id:{type:'string',format:'uuid'},code:{type:'string'},name:{type:'string'},rank:{type:'integer'}}}},
+}};
+const watchbookIncidentLinkSchema={type:'object',additionalProperties:false,required:['incident_id'],properties:{
+  incident_id:{type:'string',format:'uuid'},
+  category:{type:'string',enum:['related','caused','resulted_in','evidence'],default:'related'},
+  note:{type:'string',maxLength:2000},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookIncidentCreateSchema={type:'object',additionalProperties:false,required:['entry_id','incident_type_code','priority_id','description'],properties:{
+  entry_id:{type:'string',format:'uuid'},incident_type_code:{type:'string',minLength:1,maxLength:120},
+  priority_id:{type:'string',format:'uuid'},description:{type:'string',minLength:1,maxLength:5000},
+  site_id:{type:'string',format:'uuid',nullable:true},employee_id:{type:'string',format:'uuid',nullable:true},
+  due_at:{type:'string',format:'date-time'},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookHandoverSectionSchema={type:'object',additionalProperties:false,required:['handover_id','section_code'],properties:{
+  handover_id:{type:'string',format:'uuid'},section_code:{type:'string',enum:[...watchbookSectionCodes]},
+  state:{type:'string',enum:[...watchbookSectionStates],default:'draft'},content:{type:'object'},
+  offered_measure_ids:{type:'array',items:{type:'string',format:'uuid'},maxItems:200,default:[]},
+  offered_incident_ids:{type:'array',items:{type:'string',format:'uuid'},maxItems:200,default:[]},
+  question:{type:'string',minLength:1,maxLength:2000},answer:{type:'string',minLength:1,maxLength:4000},
+  exception_reason:{type:'string',minLength:10,maxLength:2000},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookHandoverConfirmationSchema={type:'object',additionalProperties:false,required:['state'],properties:{
+  state:{type:'string',enum:['confirmed','answered','supplemented']},
+  question:{type:'string',minLength:1,maxLength:2000},answer:{type:'string',minLength:1,maxLength:4000},
+  exception_reason:{type:'string',minLength:10,maxLength:2000},client_mutation_id:{type:'string',format:'uuid'},
+}};
+const watchbookDueItemSchema={type:'object',required:['type','id','title','status','escalation_level'],properties:{
+  type:{type:'string',enum:['measure','incident']},id:{type:'string',format:'uuid'},title:{type:'string'},
+  due_at:{type:'string',format:'date-time',nullable:true},status:{type:'string'},
+  escalation_level:{type:'integer',minimum:0},entry_id:{type:'string',format:'uuid',nullable:true},
+  site_name:{type:'string',nullable:true},assignee_email:{type:'string',format:'email',nullable:true},
+  exception_reason:{type:'string',nullable:true},reminder_count:{type:'integer',minimum:0},
+  next_reminder_at:{type:'string',format:'date-time',nullable:true},
+}};
+const watchbookReportsSchema={type:'object',required:['entries','tasks','incidents','handovers','by_site'],description:'Ausschließlich echte, berechtigungsgefilterte Fachdaten ohne Demo- oder Beispielwerte.',properties:{
+  entries:{type:'object',properties:{total:{type:'integer'},open_entries:{type:'integer'},critical_entries:{type:'integer'},corrected_entries:{type:'integer'}}},
+  tasks:{type:'object',properties:{total:{type:'integer'},open:{type:'integer'},overdue:{type:'integer'},escalated:{type:'integer'},exceptions:{type:'integer'}}},
+  incidents:{type:'object',properties:{total:{type:'integer'},open:{type:'integer'},escalated:{type:'integer'}}},
+  handovers:{type:'object',properties:{total:{type:'integer'},open:{type:'integer'},open_questions:{type:'integer'},exceptions:{type:'integer'}}},
+  by_site:{type:'array',items:{type:'object',properties:{site_name:{type:'string',nullable:true},entries:{type:'integer'}}}},
+}};
+
+// P4: Wachbuch Intelligence & Management Center. Liest ausschließlich bestehende
+// Fachobjekte; neue Persistenz nur für Berichtsvorlagen und berechtigungsgefilterte
+// Snapshots. Scope/Aktionen werden serverseitig aus den kanonischen Wachbuch-Helfern
+// abgeleitet; Query-Parameter gewähren keine Rechte.
+const watchbookIntelligenceReportTypes=['day','week','month','object','incident','actions','handover','escalation','integrity','management'] as const;
+const watchbookIntelligenceSections=['summary','kpis','incidents','actions','open_items','overdue','handovers','anomalies','integrity','sites'] as const;
+const watchbookIntelligenceAuthorization='Zentrale serverseitige Autorisierung über die kanonischen Wachbuch-Aktionen (read, incident:read, task:read, handover:read, integrity) und die bestehenden Report-Rechte reports:read/reporting_intelligence:read. Frontend-Rechte steuern nur grobe Sichtbarkeit. Objekt-Scope und Tenant-Isolation werden in jeder Abfrage erneut als SQL-Bedingung erzwungen; site_id=NULL ist für reine Site-Scopes nie sichtbar, Own-Scopes nur für eigene/zugewiesene Datensätze.';
+const watchbookIntelligenceDataQuality='Nicht freigegebene oder nicht verfügbare Quellen werden ausgeblendet, nicht als Nullwerte vermischt. Bei fehlenden, veralteten oder unvollständigen Quellen liefert die Sicherheitslage „Datenlage unvollständig“ mit Begründung; Kennzahlen ohne Vergleichszeitraum werden explizit als nicht verfügbar markiert.';
+const watchbookIntelligenceFilterParameters=[
+  {name:'preset',in:'query',schema:{type:'string',enum:['7d','30d','90d','year','custom'],default:'30d'},description:'Zeitraumvorgabe; custom erfordert from und to.'},
+  {name:'from',in:'query',schema:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'},description:'Startdatum JJJJ-MM-TT (Europe/Berlin-Kontext), für custom erforderlich.'},
+  {name:'to',in:'query',schema:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'},description:'Enddatum JJJJ-MM-TT (Europe/Berlin-Kontext), für custom erforderlich.'},
+  {name:'site_id',in:'query',schema:{type:'string',format:'uuid'},description:'Objektfilter; wird gegen Tenant-/Site-Scope geprüft.'},
+  {name:'category',in:'query',schema:{type:'string',maxLength:80},description:'Kategoriecode/Modulfilter aus sichtbaren Mandantendaten.'},
+  {name:'priority',in:'query',schema:{type:'string',enum:['critical','high','medium','low']},description:'Prioritätsfilter.'},
+  {name:'status',in:'query',schema:{type:'string',maxLength:40},description:'Statusfilter der jeweiligen Quelle.'},
+  {name:'granularity',in:'query',schema:{type:'string',enum:['day','week','month','quarter','year','hour','weekday'],default:'day'},description:'Aggregationsgranularität für Trends/Zeitreihen.'},
+  {name:'compare',in:'query',schema:{type:'string',enum:['true','false'],default:'true'},description:'Vorzeitraumvergleich mit gleich langem vorherigem Zeitraum.'},
+  {name:'page',in:'query',schema:{type:'integer',minimum:1,default:1},description:'Seite für listenbasierte Auswertungen (z. B. Eskalationsmonitor).'},
+  {name:'pageSize',in:'query',schema:{type:'integer',minimum:1,maximum:200,default:25},description:'Seitengröße für listenbasierte Auswertungen.'},
+];
+const watchbookIntelligence400={description:'Ungültige Filter, Parameter oder Payload; reason_code z. B. WATCHBOOK_INTELLIGENCE_FILTER_INVALID, WATCHBOOK_SITE_INVALID, WATCHBOOK_TEMPLATE_EMPTY, WATCHBOOK_EXPORT_FORMAT_INVALID',content:{'application/json':{schema:watchbookErrorRef}}};
+const watchbookIntelligence404={description:'Vorlage oder Bericht nicht gefunden; reason_code WATCHBOOK_TEMPLATE_NOT_FOUND oder WATCHBOOK_REPORT_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}};
+const watchbookIntelligenceTemplateSchema={type:'object',additionalProperties:false,required:['id','name','report_type','sections','filters','options','created_at','updated_at'],properties:{
+  id:{type:'string',format:'uuid'},name:{type:'string',minLength:2,maxLength:120},
+  report_type:{type:'string',enum:[...watchbookIntelligenceReportTypes]},
+  sections:{type:'array',items:{type:'string',enum:[...watchbookIntelligenceSections]},minItems:1,maxItems:20},
+  filters:{type:'object',additionalProperties:true,description:'Gespeicherte Filter als Objekt; beim Berichtslauf mit Request-Filtern zusammengeführt.'},
+  options:{type:'object',additionalProperties:true},
+  created_at:{type:'string',format:'date-time'},updated_at:{type:'string',format:'date-time'},
+}};
+const watchbookIntelligenceTemplateCreateSchema={type:'object',additionalProperties:false,required:['name','report_type','sections'],properties:{
+  name:{type:'string',minLength:2,maxLength:120},
+  report_type:{type:'string',enum:[...watchbookIntelligenceReportTypes]},
+  sections:{type:'array',items:{type:'string',enum:[...watchbookIntelligenceSections]},minItems:1,maxItems:20},
+  filters:{type:'object',additionalProperties:true,default:{}},
+  options:{type:'object',additionalProperties:true,default:{}},
+}};
+const watchbookIntelligenceTemplatePatchSchema={type:'object',additionalProperties:false,minProperties:1,properties:{
+  name:{type:'string',minLength:2,maxLength:120},
+  report_type:{type:'string',enum:[...watchbookIntelligenceReportTypes]},
+  sections:{type:'array',items:{type:'string',enum:[...watchbookIntelligenceSections]},minItems:1,maxItems:20},
+  filters:{type:'object',additionalProperties:true},
+  options:{type:'object',additionalProperties:true},
+}};
+const watchbookIntelligenceReportSummarySchema={type:'object',additionalProperties:false,required:['id','template_id','report_type','title','filters','status','file_name','created_at','completed_at'],properties:{
+  id:{type:'string',format:'uuid'},template_id:{type:'string',format:'uuid',nullable:true},
+  report_type:{type:'string',enum:[...watchbookIntelligenceReportTypes]},
+  title:{type:'string',minLength:2,maxLength:160},filters:{type:'object',additionalProperties:true},
+  status:{type:'string',enum:['ready','failed']},file_name:{type:'string',nullable:true},
+  created_at:{type:'string',format:'date-time'},completed_at:{type:'string',format:'date-time',nullable:true},
+}};
+const watchbookIntelligenceReportRunSchema={type:'object',additionalProperties:false,required:['report_type'],properties:{
+  template_id:{type:'string',format:'uuid'},report_type:{type:'string',enum:[...watchbookIntelligenceReportTypes]},
+  title:{type:'string',minLength:2,maxLength:160},filters:{type:'object',additionalProperties:true,default:{}},
+}};
+const watchbookIntelligenceReportSchema={allOf:[watchbookIntelligenceReportSummarySchema,{type:'object',properties:{snapshot:{type:'object',additionalProperties:true,description:'Berechtigungsgefilterter, unveränderlicher Snapshot; PDF/CSV werden beim Export aus diesem Snapshot erzeugt.'}}}]};
+const watchbookIntelligenceKpiSchema={type:'object',additionalProperties:true,properties:{
+  current:{type:'number'},previous:{type:'number',nullable:true},delta:{type:'number',nullable:true},
+  percent:{type:'number',nullable:true},direction:{type:'string',enum:['up','down','flat']},
+  trend:{type:'string',enum:['positive','negative','neutral']},available:{type:'boolean'},
+}};
+const watchbookIntelligenceSourcesSchema={type:'object',additionalProperties:true,properties:{
+  entries:{type:'boolean'},incidents:{type:'boolean'},measures:{type:'boolean'},handovers:{type:'boolean'},integrity:{type:'boolean'},complete:{type:'boolean'},stale:{type:'boolean'},last_data_at:{type:'string',format:'date-time',nullable:true},
+}};
+const watchbookIntelligenceSecuritySchema={type:'object',additionalProperties:true,properties:{
+  status:{type:'string',enum:['Normal','Erhöhte Aufmerksamkeit','Kritische Lage','Akuter Handlungsbedarf','Datenlage unvollständig']},
+  reasons:{type:'array',items:{type:'string'}},thresholds:{type:'object',additionalProperties:true},complete:{type:'boolean'},
+}};
+const watchbookIntelligenceOverviewSchema={type:'object',additionalProperties:true,required:['generated_at','period','scope','sources','kpis','security','drilldown'],properties:{
+  generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},
+  site_id:{type:'string',format:'uuid',nullable:true},scope:{type:'string',enum:['own','site','tenant','system']},
+  sources:watchbookIntelligenceSourcesSchema,kpis:{type:'object',additionalProperties:watchbookIntelligenceKpiSchema},
+  entries:{type:'object',additionalProperties:true},measures:{type:'object',additionalProperties:true},
+  incidents:{type:'object',additionalProperties:true},handovers:{type:'object',additionalProperties:true},
+  integrity:{type:'object',additionalProperties:true},security:watchbookIntelligenceSecuritySchema,
+  drilldown:{type:'object',additionalProperties:{type:'string'},description:'Drilldown-Ziele für Frontend-Navigation (Einträge/Vorfälle/Maßnahmen/Übergaben/Integrität/Eskalationen).'},
+}};
+
 export const openapi={
   openapi:'3.0.3',info:{title:'SecurityOps Platform API',version:'1.0.0'},servers:[{url:'/api/v1'}],
   paths:{
@@ -278,6 +497,27 @@ export const openapi={
     '/customer-reports/releases/{id}/reject':{post:{summary:'Kundenbericht mit Begründung an den Entwurf zurückgeben',security:[{sessionCookie:[],csrfToken:[]}] }},
     '/customer-reports/releases/{id}/revoke':{post:{summary:'Freigabe eines Kundenberichts mit Begründung widerrufen',security:[{sessionCookie:[],csrfToken:[]}] }},
     '/customer-reports/releases/{id}/export':{get:{summary:'Freigegebenen Kundenbericht als CSV, professionelles PDF oder XLSX mit Audit exportieren',description:'Nur bei gültiger Snapshot-Integrität; Antwortheader X-Report-Row-Count, X-Report-Truncated und X-Report-Export-Version.',security:[{sessionCookie:[]}] }},
+    '/customer-reports/types':{get:{summary:'Berichtstypen A–H des Reporting Centers mit Zeitraum- und Vorlagenvorgabe auflisten',description:'Reine Konfigurationsliste; belegte Datenquelle bleibt die bestehende Nachweisart (kind). Keine Berichtsinhalte.',security:[{sessionCookie:[]}] }},
+    '/customer-reports/dashboard':{get:{summary:'KPI-Dashboard des Reporting Centers aus echten Freigaben und Läufen lesen',description:'Kennzahlen ausschließlich aus vorhandenen Berichten, Freigaben, Versand- und Zeitplanläufen; keine erfundenen Werte. Interne Integritätskennzahlen bleiben außerhalb der Kundenansicht.',security:[{sessionCookie:[]}] }},
+    '/customer-reports/templates':{get:{summary:'Kundenindividuelle Berichtsvorlagen des Mandanten auflisten',security:[{sessionCookie:[]}]},post:{summary:'Kundenindividuelle Berichtsvorlage anlegen',description:'Vorlage speichert Branding, Abschnitte und Einstellungen; bestehende Berichte bleiben über ihren Vorlagen-Snapshot unverändert.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/templates/{id}':{get:{summary:'Berichtsvorlage inklusive Abschnittskonfiguration lesen',security:[{sessionCookie:[]}]},patch:{summary:'Berichtsvorlage ändern, ohne bestehende Berichte zu verändern',description:'Änderungen wirken nur auf neue Berichte; bereits erzeugte Berichte behalten ihren eingefrorenen Snapshot.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/templates/{id}/duplicate':{post:{summary:'Berichtsvorlage als neue, unabhängige Vorlage duplizieren',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/templates/{id}/archive':{post:{summary:'Berichtsvorlage archivieren',description:'Archivierte Vorlagen können nicht mehr für neue Berichte gewählt werden; bestehende Berichte bleiben unberührt.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/templates/{id}/default':{post:{summary:'Berichtsvorlage als Mandantenstandard markieren',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/templates/{id}/preview':{post:{summary:'Berichtsvorlage mit echten, berechtigten Daten als PDF-Vorschau testen',description:'Vorschau nutzt ausschließlich kundenrelevante, serverseitig gefilterte Daten und erzeugt keinen gespeicherten Bericht.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/pdf-preview':{post:{summary:'Geführten Bericht vor dem Speichern als realistisches PDF prüfen',description:'Baut das Kunden-PDF aus denselben serverseitig gefilterten Daten wie der spätere Bericht, ohne einen Bericht oder eine Datei zu speichern. Keine Hashes, Audit- oder internen Integritätsdetails.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/generate':{post:{summary:'Kundenbericht im geführten Generator erzeugen und als Entwurf mit Version archivieren',description:'Erzeugt ausschließlich einen unveränderlichen Snapshot-Entwurf; Freigabe und Versand bleiben getrennte, berechtigte Schritte. Interne Kommentare, Bewertungen und Integritätsdetails werden serverseitig ausgeschlossen.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/{id}/new-version':{post:{summary:'Neue, unveränderliche Berichtsversion aus einem bestehenden Bericht erzeugen',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/{id}/archive':{post:{summary:'Bericht archivieren, ohne freigegebene Snapshots zu verändern',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/{id}/send':{post:{summary:'Freigegebenen Bericht über Portal, Download, vorhandene E-Mail-Integration oder interne Bereitstellung versenden',description:'Nur freigegebene und integritätsgeprüfte Berichte; jeder Versand wird mit Empfänger, Kanal, Status, Fehler und Verantwortlichem in der Versandhistorie auditiert. Kein erfundener Empfänger, keine öffentliche URL.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/releases/{id}/pdf':{get:{summary:'Kunden-PDF eines freigegebenen Berichts serverseitig autorisiert herunterladen',description:'Download ist an Mandant, Kunde, Objekt und Freigabe gebunden. Das Kunden-PDF enthält keine Hashes, HMACs, Audit- oder internen Integritätsdetails.',security:[{sessionCookie:[]}] }},
+    '/customer-reports/releases/{id}/deliveries':{get:{summary:'Versandhistorie eines Berichts mit Empfänger, Kanal, Status und Fehler lesen',security:[{sessionCookie:[]}] }},
+    '/customer-reports/deliveries':{get:{summary:'Mandantenweite Versandhistorie filterbar und seitig lesen',security:[{sessionCookie:[]}] }},
+    '/customer-reports/archive':{get:{summary:'Archivierte Berichte mit Version, Zeitraum und DMS-Referenz lesen',security:[{sessionCookie:[]}] }},
+    '/customer-reports/schedules':{get:{summary:'Kundenbezogene automatisierte Berichte auflisten',security:[{sessionCookie:[]}]},post:{summary:'Automatisierten Kundenbericht anlegen, der ausschließlich Entwürfe erzeugt',description:'Zeitpläne sind idempotent, DST-korrekt und deaktivierbar. Ohne Freigabepflicht kein Auto-Versand; Versand erst nach manueller Freigabe.',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/schedules/{id}':{patch:{summary:'Automatisierten Kundenbericht ändern oder deaktivieren',security:[{sessionCookie:[],csrfToken:[]}]},delete:{summary:'Automatisierten Kundenbericht löschen',security:[{sessionCookie:[],csrfToken:[]}] }},
+    '/customer-reports/schedules/{id}/runs':{get:{summary:'Lauf-, Retry- und Fehlerhistorie eines automatisierten Berichts lesen',security:[{sessionCookie:[]}] }},
+    '/customer-reports/schedules/{id}/run':{post:{summary:'Automatisierten Berichtslauf jetzt idempotent anstoßen',description:'Erzeugt höchstens einen Entwurf je Zeitraum; Wiederholung liefert den bestehenden Lauf.',security:[{sessionCookie:[],csrfToken:[]}] }},
     '/customer-portal/customers':{get:{summary:'Eigene aktive Kunden mit freigegebenen Objekten für Portalbenutzer auflisten',description:'Die Auswahl stammt ausschließlich aus aktiven Datenbankzuordnungen; ein clientseitiger Parameter erweitert sie nicht.',security:[{sessionCookie:[]}] }},
     '/customer-portal/releases':{get:{summary:'Ausschließlich freigegebene eigene Kundenberichte schreibgeschützt auflisten',description:'Kundenidentität und Objektumfang werden serverseitig aus allen aktiven Portalzuordnungen gelesen; ein customer_id-Parameter ist nur Auswahlfilter, kein Berechtigungsnachweis.',security:[{sessionCookie:[]}] }},
     '/customer-portal/releases/{id}':{get:{summary:'Freigegebenen eigenen Kundenbericht ohne interne Daten schreibgeschützt lesen',description:'Alle Objekte des Berichts müssen aktuell mit dem Kunden verknüpft und für die Portalidentität freigegeben sein.',security:[{sessionCookie:[]}] }},
@@ -310,19 +550,90 @@ export const openapi={
     '/nfc-devices/{id}/archive':{post:{summary:'NFC-Gerät logisch archivieren ohne historische Nachweise zu verändern',security:[{sessionCookie:[],csrfToken:[]}] }},
     '/nfc-devices/{id}/replace':{post:{summary:'NFC-Gerät transaktional ersetzen (nur verloren oder gesperrt); Übernahme und eingeschränkte Kandidaten erfordern ausdrückliche, an die Ersatzgeräte-ID gebundene Bestätigung',security:[{sessionCookie:[],csrfToken:[]}] }},
     '/watchbook/categories':crudPath('watchbook-categories'),'/watchbook/priorities':crudPath('watchbook-priorities'),
-    '/watchbook/entries':{get:{summary:'Wachbuch-Einträge mit Suche, Filtern, Sortierung und serverseitiger Pagination auflisten',description:'Liefert X-Total-Count, X-Page-Count, X-Page und X-Page-Size. Filter: from, to, site_id, category_id, priority_code, status, critical, created_by, q, sort, dir, page, pageSize. Objekt-, eigenen- und mandantenbezogene Berechtigungen werden serverseitig durchgesetzt.',security:[{sessionCookie:[]}]},post:{summary:'Idempotenten, unveränderlichen Wachbuch-Eintrag erstellen',security:[{sessionCookie:[],csrfToken:[]}]}},
-    '/watchbook/summary':{get:{summary:'Echte Wachbuch-Kennzahlen des sichtbaren Bereichs',description:'Enthält Einträge heute/Woche, offene und kritische Einträge, hohe Priorität, Korrekturen, letzte Änderung, fehlende Hashes, offene Maßnahmen, ausstehende Übergaben und den Zeitpunkt der letzten Integritätsprüfung. Alle Werte stammen aus dem berechtigten Datenbestand.',security:[{sessionCookie:[]}] }},
-    '/watchbook/export':{get:{summary:'Berechtigungsgefilterten Wachbuchbericht als PDF oder CSV exportieren',description:'Reporttypen: day, week, month, object, shift, critical, open, history. Der Objektbericht erfordert site_id. Es gelten dieselben serverseitigen Scope-Prüfungen wie für die Eintragsliste; der Export wird mit watchbook.report.exported auditiert und ist auf 200 Zeilen begrenzt.',security:[{sessionCookie:[]}],parameters:[{name:'format',in:'query',schema:{type:'string',enum:['pdf','csv']},description:'Standard: pdf'},{name:'report',in:'query',schema:{type:'string',enum:['day','week','month','object','shift','critical','open','history']},description:'Standard: day'},{name:'from',in:'query',schema:{type:'string',format:'date'}},{name:'to',in:'query',schema:{type:'string',format:'date'}},{name:'site_id',in:'query',schema:{type:'string',format:'uuid'}},{name:'category_id',in:'query',schema:{type:'string',format:'uuid'}},{name:'priority_code',in:'query',schema:{type:'string',enum:['critical','high','medium','low']}},{name:'status',in:'query',schema:{type:'string',enum:['open','closed']}},{name:'critical',in:'query',schema:{type:'string',enum:['true','false']}},{name:'created_by',in:'query',schema:{type:'string',format:'uuid'}},{name:'q',in:'query',schema:{type:'string',maxLength:200}}],responses:{'200':{description:'Datei-Download mit Content-Disposition'},'400':{description:'Ungültiger Reporttyp oder fehlendes Objekt'},'403':{description:'Unzureichender Wachbuch-Scope'}}}},
-    '/watchbook/users':{get:{summary:'Im Wachbuch-Scope zulässige Bearbeiter für Maßnahmen auflisten',description:'Tenant- und System-Scopes sehen alle Konten des Mandanten; Objekt-Scopes nur die dem Objekt zugeordneten Konten, Eigene-Scopes nur das eigene Konto.',security:[{sessionCookie:[]}]}},
-    '/watchbook/measures':{get:{summary:'Wachbuchmaßnahmen aus dem bestehenden Maßnahmenmodell auflisten',description:'Filter: entry_id, site_id, status, assigned_user_id, overdue, q. source_type=watchbook und die Objekt-/Eigene-Berechtigung werden serverseitig erzwungen.',security:[{sessionCookie:[]}]},post:{summary:'Maßnahme aus einem berechtigten Wachbucheintrag anlegen',description:'Schreibt ausschließlich in operations_measures mit source_type=watchbook und protokolliert die Zuordnung in Historie und Audit.',security:[{sessionCookie:[],csrfToken:[]}]}},
-    '/watchbook/measures/{id}':{patch:{summary:'Wachbuchmaßnahme einschließlich Status ändern',description:'Statuswechsel werden in operations_measure_history und audit_events protokolliert; Abschluss setzt completed_at.',security:[{sessionCookie:[],csrfToken:[]}]}},
-    '/watchbook/measures/{id}/history':{get:{summary:'Unveränderliche Statushistorie einer berechtigten Wachbuchmaßnahme lesen',security:[{sessionCookie:[]}]}},
-    '/watchbook/entries/{id}/documents':{get:{summary:'Freigegebene DMS-Dokumente eines berechtigten Wachbucheintrags auflisten',security:[{sessionCookie:[]}]},post:{summary:'Freigegebenes DMS-Dokument als Anhang mit dem Wachbucheintrag verknüpfen',description:'Es werden keine Dokumentbytes in Wachbuchtabellen gespeichert. Nur Dokumente mit einer verfügbaren Fassung im selben Mandanten können verknüpft werden.',security:[{sessionCookie:[],csrfToken:[]}]}},
-    '/watchbook/entries/{id}/handover-links':{get:{summary:'Verknüpfte Schichtübergaben eines berechtigten Wachbucheintrags auflisten',security:[{sessionCookie:[]}]},post:{summary:'Bestehende Schichtübergabe mit dem Wachbucheintrag verknüpfen',description:'Die Übergabe wird nicht kopiert; Schreibrecht und Objektzugriff auf die Übergabe werden separat geprüft.',security:[{sessionCookie:[],csrfToken:[]}]}},
-    '/watchbook/entries/{id}/history':{get:{summary:'Unveränderliche Fassungshistorie eines berechtigten Wachbucheintrags auflisten',description:'Enthält Betreff, Begründung und Hash-Version jeder Revision; Bestandsrevisionen bleiben als sha256-v1 verifizierbar.',security:[{sessionCookie:[]}] }},
-    '/watchbook/entries/{id}/integrity':{get:{summary:'Hash- und Kettenprüfung eines berechtigten Wachbucheintrags',description:'Gibt Gültigkeit, geprüfte Revisionen und bei Abweichung die erste festgestellte Ursache zurück. Betreff und Korrekturbegründung gehen bei neuen Revisionen in sha256-v2 ein; das HMAC-Geheimnis wird nie offengelegt.',security:[{sessionCookie:[]}] }},
-    '/watchbook/entries/{id}/corrections':{post:{summary:'Autorengebundene, begründungspflichtige Wachbuch-Korrektur als neue Revision speichern',description:'Die Begründung wird zusätzlich in revision_reason und im sha256-v2-Hashmaterial gespeichert; die vorherige Revision bleibt unverändert.',security:[{sessionCookie:[],csrfToken:[]}] }},
-    '/watchbook/integrity':{get:{summary:'Hash-Kette des sichtbaren Wachbuchbereichs prüfen',description:'Gibt Gültigkeit, Anzahlen und auffällige Einträge/Revisionen zurück; Hash-Werte und das optionale HMAC-Geheimnis werden nie offengelegt. Objekt- und Eigene-Scopes werden berücksichtigt; für diese Scopes wird die Kettenkontinuität nur innerhalb des sichtbaren Bereichs geprüft. Die Prüfung wird auditiert.',security:[{sessionCookie:[]}] }},
+    '/watchbook/entries':{get:{summary:'Wachbuch-Einträge mit Suche, Filtern, Sortierung und serverseitiger Pagination auflisten',description:'Liefert X-Total-Count, X-Page-Count, X-Page und X-Page-Size sowie hash_present als Boolean statt Hashwerten. Filter: from, to, site_id, category_id, priority_code, status, critical, created_by, corrected, q, sort, dir, page, pageSize. Sortierung: date, priority, category, status, site oder updated; e.id ist immer der eindeutige zweite Sortierschlüssel, standortlose Einträge kommen bei site-Sortierung zuletzt. Die Autorisierung erfolgt zentral pro Aktion read und pro Eintrag; site_id=NULL ist für reine site-Scopes gesperrt, own sieht nur eigene Einträge. Abgelehnte Zugriffe werden als watchbook.access.denied mit result, action, reason, permission, scope, site_id, entry_id und timestamp auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Seitierte, berechtigungsgefilterte Einträge'},...watchbookDenialResponses}},post:{summary:'Idempotenten, unveränderlichen Wachbuch-Eintrag erstellen',description:'Prüft create vor der Anlage gegen Mandant und Objekt; site_id stammt ausschließlich aus geprüften Stammdaten. Replays einer Mutation werden erneut autorisiert: eine fremde mutation_id liefert 403 reason_code=SYNC_RECEIPT_OWNER_MISMATCH, ein abweichender Payload 409 reason_code=SYNC_HASH_MISMATCH; beides wird als watchbook.sync.conflict auditiert.',security:[{sessionCookie:[],csrfToken:[]}],parameters:[{name:'Idempotency-Key',in:'header',schema:{type:'string',format:'uuid'},description:'Muss mit client_entry_id übereinstimmen, sofern beide angegeben sind'}],requestBody:{required:true,content:{'application/json':{schema:watchbookCreateSchema}}},responses:{'201':{description:'Eintrag und erste Revision erstellt'},'200':{description:'Idempotente Wiedergabe nach erneuter Autorisierung'},'400':{description:'Ungültige Eingabe oder abweichender Idempotency-Key'},...watchbookDenialResponses,'403':{...watchbookDenialResponses['403'],description:'Scope verweigert oder reason_code=SYNC_RECEIPT_OWNER_MISMATCH; auditiert als watchbook.access.denied beziehungsweise watchbook.sync.conflict'},'409':{description:'Payload-Weiterverwendung mit abweichendem Hash; reason_code=SYNC_HASH_MISMATCH',content:{'application/json':{schema:watchbookErrorRef}}}}}},
+    '/watchbook/summary':{get:{summary:'Echte Wachbuch-Kennzahlen des sichtbaren Bereichs',description:'Enthält Einträge heute/Woche, offene und abgeschlossene Einträge, noch nicht bearbeitete Ereignisse, kritische Ereignisse, hohe Priorität, Korrekturen, letzte Änderung, fehlende Hashes, offene Maßnahmen, ausstehende Übergaben und den Zeitpunkt der letzten Integritätsprüfung. Alle Werte stammen aus dem berechtigten Datenbestand; Ablehnungen der Leseaktion werden auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Kennzahlen des autorisierten Bereichs'},...watchbookDenialResponses} }},
+    '/watchbook/export':{get:{summary:'Berechtigungsgefilterten Wachbuchbericht als PDF oder CSV exportieren',description:'Reporttypen: day, week, month, object, shift, critical, open, history. Der Objektbericht erfordert site_id. Es gelten dieselben serverseitigen Scope-Prüfungen wie für die Eintragsliste; der Export wird mit watchbook.report.exported auditiert und ist auf 200 Zeilen begrenzt.',security:[{sessionCookie:[]}],parameters:[{name:'format',in:'query',schema:{type:'string',enum:['pdf','csv']},description:'Standard: pdf'},{name:'report',in:'query',schema:{type:'string',enum:['day','week','month','object','shift','critical','open','history']},description:'Standard: day'},{name:'from',in:'query',schema:{type:'string',format:'date'}},{name:'to',in:'query',schema:{type:'string',format:'date'}},{name:'site_id',in:'query',schema:{type:'string',format:'uuid'}},{name:'category_id',in:'query',schema:{type:'string',format:'uuid'}},{name:'priority_code',in:'query',schema:{type:'string',enum:['critical','high','medium','low']}},{name:'status',in:'query',schema:{type:'string',enum:['open','closed']}},{name:'critical',in:'query',schema:{type:'string',enum:['true','false']}},{name:'created_by',in:'query',schema:{type:'string',format:'uuid'}},{name:'corrected',in:'query',schema:{type:'string',enum:['true','false']}},{name:'q',in:'query',schema:{type:'string',maxLength:200}}],responses:{'200':{description:'Datei-Download mit Content-Disposition'},'400':{description:'Ungültiger Reporttyp oder fehlendes Objekt'},'401':{description:'Nicht angemeldet; reason_code=WATCHBOOK_UNAUTHENTICATED bei eintragsbezogener Prüfung'},'403':{description:'Unzureichender Wachbuch-Scope; reason_code=WATCHBOOK_FORBIDDEN bei eintragsbezogener Ablehnung und watchbook.access.denied-Audit'}}}},
+    '/watchbook/users':{get:{summary:'Im Wachbuch-Scope zulässige Bearbeiter für Maßnahmen auflisten',description:'Tenant- und System-Scopes sehen alle Konten des Mandanten; Objekt-Scopes nur die dem Objekt zugeordneten Konten, Eigene-Scopes nur das eigene Konto. Die Leseaktion wird zentral autorisiert und Ablehnungen auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Zulässige Bearbeiter'},...watchbookDenialResponses}}},
+    '/watchbook/measures':{get:{summary:'Wachbuchmaßnahmen aus dem bestehenden Maßnahmenmodell auflisten',description:'Filter: entry_id, site_id, status, assigned_user_id, overdue, q. source_type=watchbook und die Objekt-/Eigene-Berechtigung werden serverseitig erzwungen; Ablehnungen der Leseaktion werden auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Berechtigte Maßnahmen'},...watchbookDenialResponses}},post:{summary:'Maßnahme aus einem berechtigten Wachbucheintrag anlegen',description:'Schreibt ausschließlich in operations_measures mit source_type=watchbook und protokolliert die Zuordnung in Historie und Audit. Die Aktion measure wird zentral gegen den Eintrag autorisiert.',security:[{sessionCookie:[],csrfToken:[]}],responses:{'201':{description:'Maßnahme erstellt und protokolliert'},...watchbookDenialResponses,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND'}}}},
+    '/watchbook/measures/{id}':{patch:{summary:'Wachbuchmaßnahme einschließlich Status ändern',description:'Statuswechsel werden in operations_measure_history und audit_events protokolliert; Abschluss setzt completed_at. Die Autorisierung erfolgt erneut gegen den verknüpften Eintrag.',security:[{sessionCookie:[],csrfToken:[]}],responses:{'200':{description:'Maßnahme geändert'},...watchbookDenialResponses,'404':{description:'Maßnahme oder Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND'}}}},
+    '/watchbook/measures/{id}/history':{get:{summary:'Unveränderliche Statushistorie einer berechtigten Wachbuchmaßnahme lesen',description:'Die Historie wird nur nach erneuter Autorisierung des verknüpften Eintrags geliefert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Unveränderliche Historie'},...watchbookDenialResponses}}},
+    '/watchbook/entries/{id}/documents':{get:{summary:'Freigegebene DMS-Dokumente eines berechtigten Wachbucheintrags auflisten',description:'Aktion read; Ablehnungen werden als watchbook.access.denied auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Verknüpfte Dokumentmetadaten'},...watchbookDenialResponses}},post:{summary:'Freigegebenes DMS-Dokument als Anhang mit dem Wachbucheintrag verknüpfen',description:'Aktion attach:write. Es werden keine Dokumentbytes in Wachbuchtabellen gespeichert. Nur Dokumente mit einer verfügbaren Fassung im selben Mandanten können verknüpft werden.',security:[{sessionCookie:[],csrfToken:[]}],responses:{'201':{description:'Dokument verknüpft'},...watchbookDenialResponses}}},
+    '/watchbook/entries/{id}/handover-links':{get:{summary:'Verknüpfte Schichtübergaben eines berechtigten Wachbucheintrags auflisten',description:'Aktion link:read; Ablehnungen werden als watchbook.access.denied auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Verknüpfte Schichtübergaben'},...watchbookDenialResponses}},post:{summary:'Bestehende Schichtübergabe mit dem Wachbucheintrag verknüpfen',description:'Aktion link:write. Die Übergabe wird nicht kopiert; Schreibrecht und Objektzugriff auf die Übergabe werden separat geprüft. Ein Zugriff auf eine fremde Übergabe wird als linked_resource_scope_denied auditiert und mit reason_code=WATCHBOOK_FORBIDDEN abgelehnt.',security:[{sessionCookie:[],csrfToken:[]}],responses:{'201':{description:'Schichtübergabe verknüpft'},...watchbookDenialResponses}}},
+    '/watchbook/entries/{id}':{get:{summary:'Berechtigten Wachbucheintrag direkt anhand der ID laden',description:'Für Detail-Deep-Links unabhängig von der aktuellen Seitenauswahl der Liste. Die Leseaktion und der Objekt-/Eigene-Scope werden erneut zentral geprüft; abgelehnte Zugriffe werden auditiert. Hashwerte werden nicht ausgeliefert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Eintrag mit letzter Revision und Hash-Präsenz'},...watchbookDenialResponses,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND'}}}},
+    '/watchbook/entries/{id}/history':{get:{summary:'Unveränderliche Fassungshistorie eines berechtigten Wachbucheintrags auflisten',description:'Aktion history. Enthält Betreff, Begründung, hash_present als Boolean und die Hash-Version jeder Revision; Hashwerte selbst werden nicht ausgeliefert; Bestandsrevisionen bleiben als sha256-v1 verifizierbar. Die Autorisierung wird pro Eintrag geprüft und Ablehnungen auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Unveränderliche Revisionen'},...watchbookDenialResponses,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}} }},
+    '/watchbook/entries/{id}/integrity':{get:{summary:'Hash- und Kettenprüfung eines berechtigten Wachbucheintrags',description:'Erfordert die Aktion integrity mit watchbook:integrity:read. Liefert valid, checked_revisions, first_failure, status_counts, hmac_available und authenticated. first_failure nennt kind, revision_id, revision_no, status und reason; expected_hash und actual_hash sind immer null. Status: valid, invalid, unverifiable, missing_hash oder hmac_unavailable. Ohne konfiguriertes WATCHBOOK_HASH_SECRET bleibt die SHA-256-Kette prüfbar, authenticated ist false und hmac_available false. Betreff und Korrekturbegründung gehen bei neuen Revisionen in sha256-v2 ein; Hashwerte und das HMAC-Geheimnis werden nie offengelegt.',security:[{sessionCookie:[]}],responses:{'200':{description:'Eintragsbezogenes Integritätsergebnis ohne Hashwerte',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookEntryIntegrity'}}}},...watchbookDenialResponses,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}} }},
+    '/watchbook/entries/{id}/corrections':{post:{summary:'Autorengebundene, begründungspflichtige Wachbuch-Korrektur als neue Revision speichern',description:'Aktion correct in einer Transaktion: Der Eintrag wird mit FOR UPDATE gesperrt, die Autorisierung läuft in derselben Transaktion, und die letzte Revision wird mit FOR SHARE gelesen. Ein abweichendes optionales expected_revision_no oder eine konkurrierende Revisionsnummer liefert 409 reason_code=WATCHBOOK_REVISION_CONFLICT und ein watchbook.correction.rejected-Audit. Die Begründung wird in revision_reason und im sha256-v2-Hashmaterial gespeichert; das Audit enthält nur reason_provided=true, keinen Klartext. Die vorherige Revision bleibt unverändert.',security:[{sessionCookie:[],csrfToken:[]}],requestBody:{required:true,content:{'application/json':{schema:watchbookCorrectionSchema}}},responses:{'201':{description:'Neue Revision gespeichert und auditiert'},'400':{description:'Ungültige Korrektur oder fehlende Begründung'},...watchbookDenialResponses,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND'},'409':{description:'Revisionskonflikt; reason_code=WATCHBOOK_REVISION_CONFLICT',content:{'application/json':{schema:watchbookErrorRef}}}} }},
+    '/watchbook/integrity':{get:{summary:'Hash-Kette des sichtbaren Wachbuchbereichs prüfen',description:'Erfordert watchbook:integrity:read. Techniker und Operatoren prüfen mandantenweit (scope=tenant), Superadmins systemweit, watchbook_object_lead nur zugeordnete Objekte (scope=restricted); Viewer erhalten keinen Zugriff. Die gruppierte Prüfung liefert valid, hashChainValid, authenticated, hmacAvailable, checked_entries, checked_revisions, invalid, issues und status_counts mit valid, invalid, unverifiable, missing_hash und hmac_unavailable. Hashwerte, HMAC-Werte und Secrets werden nie offengelegt. Für tenant/system wird die Kette über den gesamten Mandanten geprüft; für site/own nur im sichtbaren Bereich, ohne Lücken als gültig auszugeben. Die Prüfung wird als watchbook.integrity.checked beziehungsweise watchbook.integrity.violation auditiert.',security:[{sessionCookie:[]}],responses:{'200':{description:'Groupiertes Integritätsergebnis ohne Hashwerte',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntegritySummary'}}}},...watchbookDenialResponses} }},
+    // P3: operativer Wachbuch-Arbeitsbereich. Alle Mutationen benötigen CSRF
+    // und eine Idempotenz-ID; Lesen ist zentral nach RBAC/Scope gefiltert.
+    '/watchbook/tasks':{get:{summary:'Meine Aufgaben und Wachbuchmaßnahmen mit Filtern, Sortierung und serverseitiger Pagination auflisten',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Standard ist mine=true; Filter: mine, assigned_user_id, status, overdue, escalated, due_from, due_to, q (maximal 200 Zeichen), sort=due|priority|status|created, dir=asc|desc, page und pageSize (maximal 200).`,security:[{sessionCookie:[]}],parameters:[
+      {name:'mine',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'assigned_user_id',in:'query',schema:{type:'string',format:'uuid'}},
+      {name:'status',in:'query',schema:{type:'string',enum:[...watchbookTaskStatuses]}},
+      {name:'overdue',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'escalated',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'due_from',in:'query',schema:{type:'string',format:'date-time'}},
+      {name:'due_to',in:'query',schema:{type:'string',format:'date-time'}},
+      {name:'q',in:'query',schema:{type:'string',maxLength:200}},
+      {name:'sort',in:'query',schema:{type:'string',enum:['due','priority','status','created'],default:'due'}},
+      {name:'dir',in:'query',schema:{type:'string',enum:['asc','desc'],default:'asc'}},
+      ...watchbookPager,
+    ],responses:{'200':{description:`Seitierte Aufgaben; ${watchbookPagedHeaders}`,content:{'application/json':{schema:{type:'array',items:{$ref:'#/components/schemas/WatchbookTask'}}}}},'400':{description:'Ungültige Filter'},...watchbookDenials}}},
+    '/watchbook/tasks/{id}':{patch:{summary:'Wachbuchmaßnahme status-, zuordnungs- und fristbezogen ändern',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Abschlussbedingung: nur schließen, wenn der Quelleintrag geschlossen ist oder eine begründete Ausnahme mit mindestens 10 Zeichen vorliegt; anderenfalls 409 reason_code=WATCHBOOK_SOURCE_OPEN. Statuswechsel werden in operations_measure_history und als watchbook.task.changed auditiert; ${watchbookAuditRedaction} Bei Syncconflicts werden reason_code und watchbook.sync.conflict protokolliert.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter,watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookTaskPatchSchema}}},responses:{'200':{description:'Maßnahme geändert und protokolliert'},'400':watchbookMutation400,...watchbookDenials,'404':{description:'Maßnahme nicht gefunden; reason_code=WATCHBOOK_TASK_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':{description:`Abschlussbedingung nicht erfüllt oder Idempotenzkonflikt; reason_code=WATCHBOOK_SOURCE_OPEN, ${watchbookSyncCodes}`,content:{'application/json':{schema:watchbookErrorRef}}}}}},
+    '/watchbook/tasks/{id}/history':{get:{summary:'Unveränderliche Statushistorie einer berechtigten Wachbuchmaßnahme lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Die Historie wird nur nach erneuter Autorisierung des verknüpften Eintrags geliefert.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter],responses:{'200':{description:'Chronologische Statuswechsel der Maßnahme'},...watchbookDenials,'404':{description:'Maßnahme nicht gefunden; reason_code=WATCHBOOK_TASK_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}}}},
+    '/watchbook/tasks/{id}/escalate':{post:{summary:'Wachbuchmaßnahme eskalieren und benachrichtigen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Eskalationsstufen 1..3 verkürzen die Erinnerungsintervalle auf 12 Stunden, 4 Stunden und 1 Stunde. Der Audit watchbook.task.escalated und die Benachrichtigung watchbook.task.escalated verwenden einen deterministischen event key (watchbook.escalation:<mutation_id>); ${watchbookAuditRedaction} Ein Replay liefert 200 ohne erneute Benachrichtigung.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter,watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookTaskEscalationSchema}}},responses:{'200':{description:'Eskalation gespeichert, protokolliert und benachrichtigt; bei Replay gespeicherte Antwort'},'400':watchbookMutation400,...watchbookDenials,'404':{description:'Maßnahme nicht gefunden; reason_code=WATCHBOOK_TASK_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':watchbookMutation409}}},
+    '/watchbook/incident-options':{get:{summary:'Zulässige Vorfalltypen und Prioritäten aus echten Stammdaten lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Voraussetzung ist incidents:write im Scope tenant, site oder system; die Auswahl enthält types (id, code, name) und priorities (id, code, name, rank) des eigenen Mandanten.`,security:[{sessionCookie:[]}],responses:{'200':{description:'Verfügbare Vorfalltypen und Prioritäten',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIncidentOptions'}}}},...watchbookDenials}}},
+    '/watchbook/incidents':{get:{summary:'Berechtigte Vorfälle mit Filtern, Sortierung und serverseitiger Pagination auflisten',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Filter: entry_id, site_id, status, escalated, q (maximal 200 Zeichen), from, to (date-time), sort=created|priority|status|due, dir=asc|desc, page und pageSize (maximal 200). Es werden nur Vorfälle des sichtbaren Objekt-/Eigene-Scopes gezählt.`,security:[{sessionCookie:[]}],parameters:[
+      {name:'entry_id',in:'query',schema:{type:'string',format:'uuid'}},
+      {name:'site_id',in:'query',schema:{type:'string',format:'uuid'}},
+      {name:'status',in:'query',schema:{type:'string',enum:[...watchbookIncidentStatuses]}},
+      {name:'escalated',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'q',in:'query',schema:{type:'string',maxLength:200}},
+      {name:'from',in:'query',schema:{type:'string',format:'date-time'}},
+      {name:'to',in:'query',schema:{type:'string',format:'date-time'}},
+      {name:'sort',in:'query',schema:{type:'string',enum:['created','priority','status','due'],default:'created'}},
+      {name:'dir',in:'query',schema:{type:'string',enum:['asc','desc'],default:'desc'}},
+      ...watchbookPager,
+    ],responses:{'200':{description:`Seitierte Vorfälle; ${watchbookPagedHeaders}`,content:{'application/json':{schema:{type:'array',items:{$ref:'#/components/schemas/WatchbookIncident'}}}}},'400':{description:'Ungültige Filter'},...watchbookDenials}},
+    post:{summary:'Vorfall aus einem berechtigten Wachbucheintrag im bestehenden Vorfallmodell anlegen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Der Eintrag wird vor der Anlage autorisiert; site_id stammt aus geprüften Stammdaten beziehungsweise dem Eintrag. Der Vorfall wird mit source=watchbook und source_key=watchbook:<entry_id> angelegt, als watchbook.incident.created auditiert und mit category=caused verknüpft.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookIncidentCreateSchema}}},responses:{'201':{description:'Vorfall erstellt, verknüpft und protokolliert'},'200':{description:'Idempotente Wiedergabe nach erneuter Autorisierung'},'400':watchbookMutation400,...watchbookDenials,'404':{description:'Eintrag oder Stammdaten nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':watchbookMutation409}}},
+    '/watchbook/entries/{id}/incidents':{get:{summary:'Mit einem berechtigten Wachbucheintrag verknüpfte Vorfälle lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Verknüpfungen werden über watchbook:link:read beziehungsweise incidents:read nur im sichtbaren Scope geliefert.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter],responses:{'200':{description:'Verknüpfte Vorfälle inklusive Kategorie, Autor und Eskalationsstufe'},...watchbookDenials,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}}},
+    post:{summary:'Bestehenden berechtigten Vorfall mit einem Wachbucheintrag verknüpfen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Der Vorfall wird separat gegen den Objekt-/Eigene-Scope geprüft; eine Ablehnung liefert 403 reason_code=WATCHBOOK_FORBIDDEN, ein unbekannter Vorfall 404 reason_code=WATCHBOOK_INCIDENT_NOT_FOUND. Die Verknüpfung wird als watchbook.incident.linked auditiert.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter,watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookIncidentLinkSchema}}},responses:{'201':{description:'Verknüpfung erstellt und auditiert'},'200':{description:'Idempotente Wiedergabe nach erneuter Autorisierung'},'400':watchbookMutation400,...watchbookDenials,'404':{description:'Eintrag oder Vorfall nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND oder WATCHBOOK_INCIDENT_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':watchbookMutation409}}},
+    '/watchbook/handovers':{get:{summary:'Mit Wachbucheinträgen verknüpfte Schichtübergaben filtern und seitenweise lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Filter: status=open|confirmed|voided, site_id, entry_id, q (maximal 200 Zeichen), page und pageSize (maximal 200). Abschnitte sind append-only; bestehende Revisionen werden nie geändert.`,security:[{sessionCookie:[]}],parameters:[
+      {name:'status',in:'query',schema:{type:'string',enum:['open','confirmed','voided']}},
+      {name:'site_id',in:'query',schema:{type:'string',format:'uuid'}},
+      {name:'entry_id',in:'query',schema:{type:'string',format:'uuid'}},
+      {name:'q',in:'query',schema:{type:'string',maxLength:200}},
+      ...watchbookPager,
+    ],responses:{'200':{description:`Seitierte Schichtübergaben mit Abschnittszahlen; ${watchbookPagedHeaders}`},'400':{description:'Ungültige Filter'},...watchbookDenials}}},
+    '/watchbook/handovers/{id}/sections':{get:{summary:'Append-only-Abschnitte und Revisionen einer berechtigten Schichtübergabe lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Schichtübergaben sind append-only: Ergänzungen, Antworten und Bestätigungen erzeugen neue Revisionen; es gibt keinen Update- oder Delete-Endpunkt.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter],responses:{'200':{description:'Abschnitte in revisionierter Reihenfolge'},...watchbookDenials,'404':{description:'Schichtübergabe nicht gefunden; reason_code=WATCHBOOK_HANDOVER_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}}}},
+    '/watchbook/entries/{id}/handover-sections':{get:{summary:'Append-only-Übergabeabschnitte eines berechtigten Wachbucheintrags lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Abschnitte sind append-only und werden über Eintrags- oder Übergabeverknüpfung gefunden; jede Änderung ist eine neue Revision.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter],responses:{'200':{description:'Verknüpfte Abschnitte in revisionierter Reihenfolge'},...watchbookDenials,'404':{description:'Eintrag nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}}}},
+    post:{summary:'Neue Revision eines Schichtübergabeabschnitts mit offenen Angeboten schreiben',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Append-only: die mutation speichert eine neue Revision, bestehende Revisionen werden nie aktualisiert oder gelöscht. Angeboten werden nur tatsächlich offene Maßnahmen und Vorfälle; anderenfalls 400 reason_code=WATCHBOOK_HANDOVER_OFFER_INVALID. Die Revision wird als watchbook.handover.section auditiert, Rückfragen als watchbook.handover.question benachrichtigt.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter,watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookHandoverSectionSchema}}},responses:{'201':{description:'Neue Revision gespeichert und auditiert'},'200':{description:'Idempotente Wiedergabe nach erneuter Autorisierung'},'400':{description:'Ungültige Angebote; reason_code=WATCHBOOK_HANDOVER_OFFER_INVALID',content:{'application/json':{schema:watchbookErrorRef}}},...watchbookDenials,'404':{description:'Eintrag oder Übergabe nicht gefunden; reason_code=WATCHBOOK_ENTRY_NOT_FOUND oder WATCHBOOK_HANDOVER_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':watchbookMutation409}}},
+    '/watchbook/handover-sections/{id}/confirm':{post:{summary:'Schichtübergabeabschnitt bestätigen, beantworten oder ergänzen (append-only)',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} ${watchbookIdempotencyRule} Append-only: jede Bestätigung schreibt eine neue Revision; ein Update oder Delete vorhandener Revisionen existiert nicht. Die Revision wird als watchbook.handover.confirmed auditiert; ${watchbookAuditRedaction}`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter,watchbookMutationKeyParameter],requestBody:{required:true,content:{'application/json':{schema:watchbookHandoverConfirmationSchema}}},responses:{'201':{description:'Neue bestätigte Revision gespeichert und auditiert'},'200':{description:'Idempotente Wiedergabe nach erneuter Autorisierung'},'400':watchbookMutation400,...watchbookDenials,'404':{description:'Abschnitt nicht gefunden; reason_code=WATCHBOOK_HANDOVER_SECTION_NOT_FOUND',content:{'application/json':{schema:watchbookErrorRef}}},'409':watchbookMutation409}}},
+    '/watchbook/due':{get:{summary:'Fällige Aufgaben und Vorfälle des sichtbaren Bereichs priorisiert auflisten',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Filter: overdue=true|false, escalated=true|false, limit 1..200 (Standard 100). items enthält type=measure|incident, id, title, due_at, status, escalation_level, entry_id, site_name, assignee_email, exception_reason, reminder_count und next_reminder_at.`,security:[{sessionCookie:[]}],parameters:[
+      {name:'overdue',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'escalated',in:'query',schema:{type:'string',enum:['true','false']}},
+      {name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:200,default:100}},
+    ],responses:{'200':{description:'Nach Fälligkeit sortierte, berechtigungsgefilterte Einträge',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookDueResponse'}}}},'400':{description:'Ungültiger Filter'},...watchbookDenials}}},
+    '/watchbook/reports':{get:{summary:'Wachbuch-Kennzahlen aus echten Daten als entry-, task-, incident-, handover- und Standortauswertung lesen',description:`${watchbookCentralAuthorization} ${watchbookNullSiteRule} Alle Zahlen entstehen aus dem berechtigten Datenbestand der bestehenden Fachobjekte; es gibt keine Demo-, Beispiel- oder Between-Werte. Antwort: entries, tasks, incidents, handovers und by_site.`,security:[{sessionCookie:[]}],responses:{'200':{description:'Echte, rechtegefilterte KPI-Objekte und by_site-Array',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookReports'}}}},...watchbookDenials}}},
+    // P4: Wachbuch Intelligence & Management Center. Nur echte Daten aus
+    // bestehenden Fachobjekten; Vorlagen/Snapshots sind additive Persistenz.
+    '/watchbook/intelligence/access':{get:{summary:'Berechtigungs- und Navigationsmatrix des Wachbuch Intelligence Centers lesen',description:`${watchbookIntelligenceAuthorization} Liefert pro Aktion/Section, ob sie für den aktuellen Benutzer sichtbar ist (actions, sections, can_read_reports, can_write_reports). Keine Rechtevergabe über Query-Parameter.`,security:[{sessionCookie:[]}],responses:{'200':{description:'Berechtigte Aktionen und Sektionen',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceAccess'}}}},...watchbookDenials}}},
+    '/watchbook/intelligence/filters':{get:{summary:'Filterwerte des Intelligence Centers aus sichtbaren Mandantendaten lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Filterwerte stammen ausschließlich aus sichtbaren Mandantendaten (Sites, Kategorien, Prioritäten, Status, Presets).`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Verfügbare Filterwerte',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceFilters'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/overview':{get:{summary:'Management-Dashboard-Übersicht mit KPIs, Sicherheitslage und Drilldowns lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Aggregiert KPIs, Vorzeitraumvergleich, Sicherheitslage, Quellenstatus, Integrität und Drilldown-Ziele. Sicherheitslage kann „Datenlage unvollständig“ sein, wenn Quellen fehlen/veraltet/unvollständig sind.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Übersicht mit KPIs, Vergleich, Sicherheitslage und Drilldowns',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceOverview'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/security':{get:{summary:'Sicherheitslage-Detail aus der berechtigten Übersicht lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Liefert Sicherheitsstatus, Schwellen/Begründungen, Quellen, Integrität und Drilldown aus derselben aggregierten Übersicht.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Sicherheitslage und Datenqualität',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceSecurityView'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/incidents':{get:{summary:'Vorfallanalyse mit Trends, Kategorien, Schweregrad und Wiederholungen lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+incident:read. Liefert Statistiken, Vorzeitraumvergleich, Trends nach Granularität, Kategorien, Schweregrade und wiederkehrende Muster (Hinweis, keine Ursachenaussage).`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Vorfallanalyse',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceIncidents'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/actions':{get:{summary:'Maßnahmen-/Aktionsanalyse mit Laufzeiten und Verteilungen lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+task:read. Liefert offene/überfällige/abgeschlossene Maßnahmen, Laufzeiten, Verzögerungen, Verteilung nach Objekt und Bearbeiter sowie Vorzeitraumvergleich.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Maßnahmenanalyse',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceActions'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/sites':{get:{summary:'Objektvergleich aus berechtigten Wachbuch-, Vorfall-, Maßnahmen- und Übergabedaten lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Nur sichtbare Objekte; relative Basis (z. B. pro 100 Schichten) wird nur bei verlässlicher Bezugsgröße angegeben, sonst absolute Werte mit Kennzeichnung.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Objektvergleich',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceSites'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/workload':{get:{summary:'Team-/Arbeitslastübersicht aus berechtigten Maßnahmen lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+task:read. Dient operativer Planung, nicht Personenbewertung; nur berechtigte, vorhandene Datenfelder.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Arbeitslastübersicht',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceWorkload'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/handovers':{get:{summary:'Schichtübergabeanalyse lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+handover:read. Unterscheidet fehlende Bestätigung von nicht erfolgter Übergabe; liefert Quoten, offene Punkte, Ausnahmen und Trends.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Übergabeanalyse',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceHandovers'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/escalations':{get:{summary:'Fristen- und Eskalationsmonitor lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+task:read+incident:read. Listenbasiert, serverseitig paginiert/gefiltert; Fristen stammen aus bestehender P3-Eskalationslogik, Frontend berechnet keine eigenen Fristen.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Eskalationsmonitor',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceEscalations'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/integrity':{get:{summary:'Integritätsmonitor des sichtbaren Wachbuchbereichs lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert read+integrity. Liefert letzte Prüfung, Status, Hashketten-/HMAC-Verfügbarkeit, geprüfte Einträge/Revisionen, Statuszähler und Issue-Referenzen ohne Hash-/Secret-Werte. Nicht prüfbare Einträge werden nie als erfolgreich ausgewiesen.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Integritätsmonitor',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceIntegrity'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/anomalies':{get:{summary:'Regelbasierte Auffälligkeiten/Hinweise lesen',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Regelbasierte Hinweise, keine Ursachen- oder Verantwortlichkeitsaussage. Nur aus vorhandenen, berechtigten Daten.`,security:[{sessionCookie:[]}],parameters:watchbookIntelligenceFilterParameters,responses:{'200':{description:'Auffälligkeiten',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceAnomalies'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/templates':{get:{summary:'Zentrale Berichtsvorlagen des Mandanten lesen',description:`${watchbookIntelligenceAuthorization} Erfordert watchbook:read + reports:read + reporting_intelligence:read. Site/own sehen nur eigene Vorlagen; tenant/system mandantenweit.`,security:[{sessionCookie:[]}],responses:{'200':{description:'Vorlagenliste',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceTemplateList'}}}},...watchbookDenials}},post:{summary:'Zentrale Berichtsvorlage anlegen',description:`${watchbookIntelligenceAuthorization} Erfordert watchbook:read + reports:read + reporting_intelligence:read + reporting_intelligence:write + CSRF. Vorlage speichert nur Konfiguration/Filter/Sektionen, keine Kennzahlen.`,security:[{sessionCookie:[],csrfToken:[]}],requestBody:{required:true,content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceTemplateCreate'}}}},responses:{'201':{description:'Vorlage angelegt',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceTemplate'}}}},'400':watchbookIntelligence400,...watchbookDenials}}},
+    '/watchbook/intelligence/templates/{id}':{patch:{summary:'Berichtsvorlage ändern',description:`${watchbookIntelligenceAuthorization} Erfordert Schreibrechte + CSRF. Nur im berechtigten Scope (tenant/system oder eigener Ersteller).`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter],requestBody:{required:true,content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceTemplatePatch'}}}},responses:{'200':{description:'Vorlage aktualisiert',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceTemplate'}}}},'400':watchbookIntelligence400,...watchbookDenials,'404':watchbookIntelligence404}},delete:{summary:'Berichtsvorlage löschen',description:`${watchbookIntelligenceAuthorization} Erfordert Schreibrechte + CSRF. Nur im berechtigten Scope.`,security:[{sessionCookie:[],csrfToken:[]}],parameters:[watchbookIdParameter],responses:{'204':{description:'Vorlage gelöscht'},...watchbookDenials,'404':watchbookIntelligence404}}},
+    '/watchbook/intelligence/reports':{get:{summary:'Erzeugte Intelligence-Berichte lesen',description:`${watchbookIntelligenceAuthorization} Erfordert watchbook:read + reports:read + reporting_intelligence:read. Liefert nur Metadaten berechtigter Berichte (Snapshot nicht in Liste).`,security:[{sessionCookie:[]}],responses:{'200':{description:'Berichtsläufe',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceReportList'}}}},...watchbookDenials}},post:{summary:'Intelligence-Bericht erzeugen und berechtigungsgefilterten Snapshot speichern',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Erfordert watchbook:read + reports:read + reporting_intelligence:read + reporting_intelligence:write. Erzeugt Snapshot ausschließlich aus berechtigten, vorhandenen Daten; report_type bestimmt benötigte Aktionen. PDF/CSV werden später aus diesem Snapshot erzeugt (vorhandene PDF-/CSV-Architektur).`,security:[{sessionCookie:[],csrfToken:[]}],requestBody:{required:true,content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceReportRun'}}}},responses:{'201':{description:'Bericht erzeugt',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceReport'}}}},'400':watchbookIntelligence400,...watchbookDenials,'404':watchbookIntelligence404}}},
+    '/watchbook/intelligence/reports/{id}':{get:{summary:'Erzeugten Intelligence-Bericht inkl. Snapshot lesen',description:`${watchbookIntelligenceAuthorization} Erfordert watchbook:read + reports:read + reporting_intelligence:read. Zugriff nur bei reportAccessible im Scope.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter],responses:{'200':{description:'Bericht mit Snapshot',content:{'application/json':{schema:{$ref:'#/components/schemas/WatchbookIntelligenceReport'}}}},...watchbookDenials,'404':watchbookIntelligence404}}},
+    '/watchbook/intelligence/reports/{id}/export':{get:{summary:'Erzeugten Intelligence-Bericht als PDF oder CSV exportieren',description:`${watchbookIntelligenceAuthorization} ${watchbookIntelligenceDataQuality} Export aus gespeichertem, berechtigungsgefiltertem Snapshot. CSV ist UTF-8 mit BOM und Formelinjektionsschutz für = + - @ (csvCell-Härtung). PDF wird über vorhandene PDF-Architektur (pdfReportLines) erzeugt.`,security:[{sessionCookie:[]}],parameters:[watchbookIdParameter,{name:'format',in:'query',required:true,schema:{type:'string',enum:['pdf','csv']},description:'Exportformat: pdf oder csv (UTF-8 BOM, Formelzeichen neutralisiert).'}],responses:{'200':{description:'Datei-Download (application/pdf oder text/csv; charset=utf-8)',content:{'application/pdf':{schema:{type:'string',format:'binary'}},'text/csv':{schema:{type:'string'}}}},'400':watchbookIntelligence400,...watchbookDenials,'404':watchbookIntelligence404}}},
     '/qualifications/categories':{get:{summary:'Zulässige Qualifikationskategorien auflisten',security:[{sessionCookie:[]}]}},
     '/qualifications/catalog':{get:{summary:'Qualifikationskatalog des Mandanten mit Suche, Kategorie- und Aktivfilter auflisten',security:[{sessionCookie:[]}]},post:{summary:'Qualifikationskatalogeintrag mit Audit-Begründung hinzufügen',security:[{sessionCookie:[],csrfToken:[]}]}},
     '/qualifications/catalog/{id}':{get:{summary:'Qualifikationskatalogeintrag im Detail anzeigen',security:[{sessionCookie:[]}]},patch:{summary:'Qualifikationskatalogeintrag bearbeiten, deaktivieren oder reaktivieren',security:[{sessionCookie:[],csrfToken:[]}]}},
@@ -430,5 +741,101 @@ export const openapi={
     '/handover-protocols/{id}/corrections':{post:{summary:'Nachvollziehbares Übergabekorrekturereignis hinzufügen',security:[{sessionCookie:[],csrfToken:[]}]}},
     '/ws':{get:{summary:'Authentifizierte WebSocket-Lebenszeichenprüfung',description:'Upgrade auf WebSocket mit dem Cookie securityops_session. URL-Tokens werden nicht akzeptiert; der Server sendet alle 30 Sekunden Lebenszeichen-Nachrichten.',security:[{sessionCookie:[]}],responses:{'101':{description:'Protokollwechsel'},'1008':{description:'Nicht angemeldet'}}}}
   },
-  components:{securitySchemes:{sessionCookie:{type:'apiKey',in:'cookie',name:'securityops_session'},csrfToken:{type:'apiKey',in:'header',name:'x-csrf-token'}},schemas:{Error:{type:'object',properties:{error:{type:'string'}}}}}
+  components:{securitySchemes:{sessionCookie:{type:'apiKey',in:'cookie',name:'securityops_session'},csrfToken:{type:'apiKey',in:'header',name:'x-csrf-token'}},schemas:{
+    Error:{type:'object',properties:{error:{type:'string'}}},
+    WatchbookAction:{type:'string',enum:[...watchbookActions]},
+    WatchbookReasonCode:{type:'string',enum:[...watchbookReasonCodes]},
+    WatchbookError:{type:'object',required:['error'],properties:{error:{type:'string'},reason_code:{type:'string',enum:[...watchbookReasonCodes]}}},
+    WatchbookCreateRequest:watchbookCreateSchema,
+    WatchbookCorrectionRequest:watchbookCorrectionSchema,
+    WatchbookIntegrityStatus:{type:'string',enum:[...watchbookIntegrityStatuses]},
+    WatchbookIntegrityStatusCounts:watchbookStatusCountsSchema,
+    WatchbookIntegrityIssue:watchbookIntegrityIssueSchema,
+    WatchbookIntegritySummary:watchbookIntegritySummarySchema,
+    WatchbookEntryIntegrity:watchbookEntryIntegritySchema,
+    WatchbookTask:watchbookTaskSchema,
+    WatchbookTaskPatchRequest:watchbookTaskPatchSchema,
+    WatchbookTaskEscalationRequest:watchbookTaskEscalationSchema,
+    WatchbookIncident:watchbookIncidentSchema,
+    WatchbookIncidentOptions:watchbookIncidentOptionsSchema,
+    WatchbookIncidentLinkRequest:watchbookIncidentLinkSchema,
+    WatchbookIncidentCreateRequest:watchbookIncidentCreateSchema,
+    WatchbookHandoverSectionRequest:watchbookHandoverSectionSchema,
+    WatchbookHandoverConfirmationRequest:watchbookHandoverConfirmationSchema,
+    WatchbookDueItem:watchbookDueItemSchema,
+    WatchbookDueResponse:{type:'object',required:['items'],properties:{items:{type:'array',items:{$ref:'#/components/schemas/WatchbookDueItem'}}}},
+    WatchbookReports:watchbookReportsSchema,
+    WatchbookIntelligenceKpi:watchbookIntelligenceKpiSchema,
+    WatchbookIntelligenceSources:watchbookIntelligenceSourcesSchema,
+    WatchbookIntelligenceSecurity:watchbookIntelligenceSecuritySchema,
+    WatchbookIntelligenceOverview:watchbookIntelligenceOverviewSchema,
+    WatchbookIntelligenceAccess:{type:'object',additionalProperties:true,required:['generated_at','actions','sections','can_write_reports','can_read_reports'],properties:{
+      generated_at:{type:'string',format:'date-time'},actions:{type:'object',additionalProperties:{type:'boolean'}},
+      sections:{type:'object',additionalProperties:{type:'boolean'}},can_write_reports:{type:'boolean'},can_read_reports:{type:'boolean'},
+    }},
+    WatchbookIntelligenceFilters:{type:'object',additionalProperties:true,required:['generated_at','sites','categories','priorities','statuses','presets'],properties:{
+      generated_at:{type:'string',format:'date-time'},sites:{type:'array',items:{type:'object',additionalProperties:true,properties:{id:{type:'string',format:'uuid'},name:{type:'string'}}}},
+      categories:{type:'array',items:{type:'object',additionalProperties:true,properties:{code:{type:'string'},name:{type:'string'}}}},
+      priorities:{type:'array',items:{type:'object',additionalProperties:true,properties:{code:{type:'string'},name:{type:'string'}}}},
+      statuses:{type:'array',items:{type:'string'}},presets:{type:'array',items:{type:'object',additionalProperties:true,properties:{key:{type:'string'},label:{type:'string'}}}},
+      note:{type:'string'},
+    }},
+    WatchbookIntelligenceSecurityView:{type:'object',additionalProperties:true,required:['generated_at','scope','status','sources'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      status:watchbookIntelligenceSecuritySchema,sources:watchbookIntelligenceSourcesSchema,integrity:{type:'object',additionalProperties:true},drilldown:{type:'object',additionalProperties:{type:'string'}},
+    }},
+    WatchbookIntelligenceIncidents:{type:'object',additionalProperties:true,required:['generated_at','period','scope','stats'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      granularity:{type:'string'},stats:{type:'object',additionalProperties:true},comparisons:{type:'object',additionalProperties:true,nullable:true},
+      trends:{type:'array',items:{type:'object',additionalProperties:true}},categories:{type:'array',items:{type:'object',additionalProperties:true}},
+      severities:{type:'array',items:{type:'object',additionalProperties:true}},recurring:{type:'array',items:{type:'object',additionalProperties:true}},
+    }},
+    WatchbookIntelligenceActions:{type:'object',additionalProperties:true,required:['generated_at','period','scope','stats','durations'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      stats:{type:'object',additionalProperties:true},comparisons:{type:'object',additionalProperties:true,nullable:true},
+      durations:{type:'object',additionalProperties:true},by_site:{type:'array',items:{type:'object',additionalProperties:true}},by_assignee:{type:'array',items:{type:'object',additionalProperties:true}},
+      note:{type:'string'},
+    }},
+    WatchbookIntelligenceSites:{type:'object',additionalProperties:true,required:['generated_at','period','scope','items'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      comparison_basis:{type:'string'},items:{type:'array',items:{type:'object',additionalProperties:true}},note:{type:'string'},
+    }},
+    WatchbookIntelligenceWorkload:{type:'object',additionalProperties:true,required:['generated_at','period','scope','items'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      items:{type:'array',items:{type:'object',additionalProperties:true}},note:{type:'string'},
+    }},
+    WatchbookIntelligenceHandovers:{type:'object',additionalProperties:true,required:['generated_at','period','scope','stats'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      stats:{type:'object',additionalProperties:true},by_site:{type:'array',items:{type:'object',additionalProperties:true}},
+      by_period:{type:'array',items:{type:'object',additionalProperties:true}},problems:{type:'object',additionalProperties:true},distinction:{type:'string'},
+    }},
+    WatchbookIntelligenceEscalations:{type:'object',additionalProperties:true,required:['generated_at','period','scope','items','totals','page','page_size'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      items:{type:'array',items:{type:'object',additionalProperties:true}},totals:{type:'object',additionalProperties:true},
+      page:{type:'integer',minimum:1},page_size:{type:'integer',minimum:1},note:{type:'string'},
+    }},
+    WatchbookIntelligenceIntegrity:{type:'object',additionalProperties:true,required:['generated_at','scope','status_counts','checked_entries','checked_revisions'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      last_check_at:{type:'string',format:'date-time',nullable:true},last_check_result:{type:'string',nullable:true},
+      valid:{type:'boolean'},hash_chain_valid:{type:'boolean'},authenticated:{type:'boolean'},hmac_available:{type:'boolean'},
+      checked_entries:{type:'integer',minimum:0},checked_revisions:{type:'integer',minimum:0},status_counts:{type:'object',additionalProperties:true},
+      invalid_count:{type:'integer',minimum:0},issues:{type:'array',items:{type:'object',additionalProperties:true}},references:{type:'array',items:{type:'string'}},note:{type:'string'},
+    }},
+    WatchbookIntelligenceAnomalies:{type:'object',additionalProperties:true,required:['generated_at','period','scope','items'],properties:{
+      generated_at:{type:'string',format:'date-time'},period:{type:'object',additionalProperties:true},scope:{type:'string',enum:['own','site','tenant','system']},
+      items:{type:'array',items:{type:'object',additionalProperties:true}},note:{type:'string'},
+    }},
+    WatchbookIntelligenceTemplate:watchbookIntelligenceTemplateSchema,
+    WatchbookIntelligenceTemplateCreate:watchbookIntelligenceTemplateCreateSchema,
+    WatchbookIntelligenceTemplatePatch:watchbookIntelligenceTemplatePatchSchema,
+    WatchbookIntelligenceTemplateList:{type:'object',additionalProperties:false,required:['generated_at','items'],properties:{
+      generated_at:{type:'string',format:'date-time'},items:{type:'array',items:{$ref:'#/components/schemas/WatchbookIntelligenceTemplate'}},
+    }},
+    WatchbookIntelligenceReportSummary:watchbookIntelligenceReportSummarySchema,
+    WatchbookIntelligenceReportRun:watchbookIntelligenceReportRunSchema,
+    WatchbookIntelligenceReport:watchbookIntelligenceReportSchema,
+    WatchbookIntelligenceReportList:{type:'object',additionalProperties:false,required:['generated_at','items'],properties:{
+      generated_at:{type:'string',format:'date-time'},items:{type:'array',items:{$ref:'#/components/schemas/WatchbookIntelligenceReportSummary'}},
+    }},
+  }}
 };

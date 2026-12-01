@@ -101,6 +101,46 @@ Only local development/test use an ephemeral per-process secret, with a warning.
 `KEY_REMINDER_INTERVAL_MS` controls the worker; overdue (`-1`) reminders are
 always queued once and deduplicated by tenant, key, due date and day.
 
+The watchbook uses the server-side `WATCHBOOK_HASH_SECRET` for its HMAC evidence.
+It is mandatory in production and staging and must be a strong random value
+(`openssl rand -hex 32`), stored only in the deployment secret store and distinct
+from `MFA_ENCRYPTION_KEY`, `BACKUP_SECRET_KEY` and `KEY_QR_SECRET`/
+`KEY_QR_SECRET_PREVIOUS`; the backend refuses to start otherwise. Only local
+development/test may omit it: SHA-256 hash chains remain verifiable there, but
+integrity responses report `hmac_available: false`, `authenticated: false` and
+status `hmac_unavailable` instead of assuming HMAC protection. Hash and HMAC
+values never reach the API, UI or logs. Integrity endpoints require the dedicated
+`watchbook:integrity:read` permission (admin/operator tenant, superadmin system,
+`watchbook_object_lead` site); all watchbook actions are authorized centrally and
+denials are audited. Watchbook corrections use a transaction with `FOR UPDATE`,
+support optional `expected_revision_no` and return `409 WATCHBOOK_REVISION_CONFLICT`
+on concurrent changes; the audit records only `reason_provided=true`. Replayed
+offline mutations are re-authorized and report `SYNC_RECEIPT_OWNER_MISMATCH` or
+`SYNC_HASH_MISMATCH`.
+
+The operative watchbook workspace adds measures, incidents, structured
+handover sections, deadlines and escalations on the existing records. All
+actions are authorized by the existing watched permissions; the frontend only
+hides controls and never decides access. A measure may only be closed when its
+source entry is closed or a documented exception of at least ten characters is
+provided, and the audit stores only `exception=true`/`reason_provided=true`,
+never the free text. Escalation levels 1–3 shorten reminder intervals to 12 h,
+4 h and 1 h; reminders are tenant-transactional, deduplicated by deterministic
+event key and guarded by a worker lease. Configure the interval with
+`WATCHBOOK_REMINDER_INTERVAL_MS` (60 s to 7 d, default 1 h). Frontend
+permissions are coarse UI visibility only; the backend re-authorizes every
+mutation and every idempotent replay.
+
+The Watchbook Intelligence & Management Center is a section of the same
+watchbook page. Its ten analyses aggregate only existing entries, measures,
+incidents, handovers, integrity results and shift counts. The narrowest scope of
+all permitted sources applies, non-granted sources are never counted as zero,
+and missing or stale data is reported as `Datenlage unvollständig` rather than a
+positive security result. Report templates and immutable snapshots live in the
+additive migrations 081/082; PDF/CSV exports use the existing report architecture
+and CSV cells are hardened against formula injection. Calculation rules are
+documented in `docs/QA/WATCHBUCH-INTELLIGENCE-DATENGRUNDLAGE.md`.
+
 When the isolated E2E fixture is enabled, a viewer account
 `e2e-viewer@example.invalid` with the same `E2E_PASSWORD` is created alongside
 the operator account so read-only file access and denied mutations can be tested

@@ -14,10 +14,16 @@ Staging und Produktion verwenden getrennte Datenbanken, Domains, Cookies und
 Secret-Sätze. Secrets werden ausschließlich über den Deployment-Secret-Store bzw.
 `.env.production` außerhalb des Repositories injiziert. Erforderlich sind mindestens
 `POSTGRES_USER`, `POSTGRES_PASSWORD`, `CORS_ORIGIN`, `MFA_ENCRYPTION_KEY`,
-`KEY_QR_SECRET`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` sowie die jeweils
-aktivierten SMTP-, SMS- und TimeScan-Secrets. Während einer QR-Schlüsselrotation
-kommt `KEY_QR_SECRET_PREVIOUS` für maximal 15 Minuten hinzu; der Ablauf steht in
-[`key-qr-rotation.md`](key-qr-rotation.md).
+`WATCHBOOK_HASH_SECRET`, `KEY_QR_SECRET`, `MINIO_ROOT_USER`,
+`MINIO_ROOT_PASSWORD` sowie die jeweils aktivierten SMTP-, SMS- und
+TimeScan-Secrets. `WATCHBOOK_HASH_SECRET` ist in Staging und Produktion
+zwingend, muss mit `openssl rand -hex 32` erzeugt und darf nicht mit
+`MFA_ENCRYPTION_KEY`, `BACKUP_SECRET_KEY` oder `KEY_QR_SECRET`/
+`KEY_QR_SECRET_PREVIOUS` gleich sein. Fehlt es, startet der Backend nicht;
+nur lokale Entwicklung/Test dürfen ohne Secret laufen und weisen den
+HMAC-Nachweis ausdrücklich als `hmac_unavailable` aus. Während einer
+QR-Schlüsselrotation kommt `KEY_QR_SECRET_PREVIOUS` für maximal 15 Minuten
+hinzu; der Ablauf steht in [`key-qr-rotation.md`](key-qr-rotation.md).
 
 ## Deployment
 
@@ -29,7 +35,11 @@ kommt `KEY_QR_SECRET_PREVIOUS` für maximal 15 Minuten hinzu; der Ablauf steht i
 4. `curl --fail https://<domain>/ready` und `curl --fail https://<domain>/ready/dms`
    sowie die WebSocket-Verbindung prüfen. `/ready/dms` meldet nur `ready`, wenn
    MinIO-Bucket und ClamAV erreichbar sind.
-5. UAT-Smoke-Szenario aus `docs/phase7-uat-checklist.md` durchführen.
+5. UAT-Smoke-Szenario aus `docs/phase7-uat-checklist.md` durchführen. Dabei
+   `GET /api/v1/watchbook/integrity` mit `watchbook:integrity:read` prüfen:
+   die Antwort nennt nur Zähler und Statuswerte, keine Hash- oder HMAC-Werte;
+   ohne Secret darf sie nicht als authentifiziert erscheinen. Ablehnungen
+   anderer Rollen sind als `watchbook.access.denied` zu finden.
 
 Der Workflow `.github/workflows/deploy.yml` deployt manuell nach Staging oder
 Produktion und bei einem `v*`-Tag nach Produktion. GitHub-Environment-Secrets

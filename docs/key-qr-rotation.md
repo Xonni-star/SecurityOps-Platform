@@ -9,7 +9,11 @@ hash of each token, and verification uses a constant-time HMAC comparison.
 
 - Generate a fresh value with `openssl rand -hex 32`; never reuse
   `MFA_ENCRYPTION_KEY`, `BACKUP_SECRET_KEY`, `WATCHBOOK_HASH_SECRET` or a value
-  already present in a commit, fixture or CI script.
+  already present in a commit, fixture or CI script. `WATCHBOOK_HASH_SECRET` is
+  itself mandatory in production/staging, server-side only, and has no
+  `PREVIOUS` rotation variable: changing it invalidates HMAC evidence for
+  existing watchbook rows, so plan it as an audited operational change rather
+  than a rolling QR-style rotation.
 - Backend validation is authoritative: length 32–512, high entropy, no
   whitespace/control characters, distinct from other secrets and from the
   retired secret. A missing secret stops every runtime except local

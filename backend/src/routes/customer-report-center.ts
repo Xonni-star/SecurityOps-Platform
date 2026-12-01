@@ -12,9 +12,12 @@ import {z} from 'zod';
 import {query,withTransaction} from '../db/pool.js';
 import {requireAuth,requireCsrf,requirePermission} from '../middleware/auth.js';
 import {recordAudit} from '../services/audit.js';
+import {logger} from '../middleware/errors.js';
 import {COMPLETENESS_LABEL,COMPLETENESS_NOTE,pdfCustomerReport} from '../services/pdf.js';
 import {xlsxWorkbook} from '../services/xlsx.js';
 import {canAccessResource,effectivePermissionScope,normalizePermissionGrants,type PermissionScope} from '../types/authorization.js';
+import {autoSendApprovedRelease} from './customer-reporting-center.js';
+import {archiveCustomerReportToDms} from './customer-reporting-center.js';
 import {
   CUSTOMER_REPORT_EXPORT_VERSION,CUSTOMER_REPORT_SNAPSHOT_VERSION,
   CUSTOMER_REPORT_KINDS,MAX_CUSTOMER_REPORT_ROWS,checkCustomerReportIntegrity,
@@ -309,17 +312,19 @@ function publicRelease(release:ReleaseRow){
     revoked_at:release.revoked_at??null,filters,
   };
 }
-/** Kundenportal: ausschließlich freigegebene, kundenfähige Felder. */
+/** Kundenportal: ausschließlich freigegebene, kundenfähige Felder ohne technische Integritätsdetails. */
 function portalRelease(release:ReleaseRow){
   const base=publicRelease(release);
   const summary=customerReportSummary(parseRows(release.rows));
   return {
     id:base.id,title:base.title,kind:base.kind,kind_label:base.kind_label,
+    report_type:(release as Row).report_type??'daily',
     status:base.status,customer_id:base.customer_id,customer_name:base.customer_name,
-    from:base.from,to:base.to,row_count:base.row_count,fingerprint:base.fingerprint,
-    version:base.fingerprint_version,approved_at:base.approved_at,revoked_at:base.revoked_at,
-    snapshot_at:base.snapshot_at,data_version:base.data_version,
-    integrity_status:base.integrity_status,
+    from:base.from,to:base.to,row_count:base.row_count,
+    report_number:(release as Row).report_number??null,
+    version:Number((release as Row).version_no??release.fingerprint_version??1),
+    approved_at:base.approved_at,revoked_at:base.revoked_at,
+    sent_at:(release as Row).sent_at??null,
     completeness_percent:summary.completeness_percent,completeness_note:summary.completeness_note,
     documentation_profile:base.documentation_profile,
     read_only:true,export_allowed:false,
@@ -699,6 +704,12 @@ customerReportCenterRouter.post('/customer-reports/releases/:id/approve',
       event:'customer_report.approved',toStatus:'approved',note:body.note,
       checkBasis:true,rejectSelfApproval:true,
     });
+    // DMS-Ablage des freigegebenen Snapshots über die vorhandene DMS-Infrastruktur.
+    if(req.sessionDbId)await archiveCustomerReportToDms({tenantId:req.user!.tenantId,
+      releaseId:String(req.params.id),userId:req.user!.id,sessionId:req.sessionDbId});
+    // Automatischer Versand ausschließlich nach dieser manuellen Freigabe.
+    await autoSendApprovedRelease(req.user!.tenantId,String(req.params.id),req.user!.id)
+      .catch(error=>logger.error({error,releaseId:String(req.params.id)},'Customer report auto-send failed'));
     res.json(result);
   }catch(error){next(error);}
 });
@@ -788,7 +799,7 @@ customerReportCenterRouter.get('/customer-portal/releases',
     const result=await query(
       `SELECT r.*,c.name AS customer_name FROM customer_report_releases r
        JOIN customers c ON c.tenant_id=r.tenant_id AND c.id=r.customer_id
-       WHERE r.tenant_id=$1 AND r.status='approved' AND ($2::uuid[] IS NULL OR r.customer_id=ANY($2))
+       WHERE r.tenant_id=$1 AND r.status IN ('approved','sent') AND ($2::uuid[] IS NULL OR r.customer_id=ANY($2))
        ORDER BY r.approved_at DESC`,[req.user!.tenantId,customerIds]);
     const releases=result.rows as ReleaseRow[];
     // Auch interne Portalaufrufe und die Liste verwenden dieselbe vollständige

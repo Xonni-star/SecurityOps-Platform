@@ -44,8 +44,12 @@ export function verifyHash(value:HashInput,previous:string|null,contentHash:stri
   if(!contentHash||!chainHashValue)return false;
   const expected=hashChain(value,previous,keyId);
   if(expected.contentHash!==contentHash||expected.chainHash!==chainHashValue)return false;
-  const secrets=keyId===null?watchbookHashSecrets:watchbookHmacSecretsForKey(keyId);
-  if(secrets.length===0)return watchbookHashSecrets.length===0;
+  if(keyId===null){
+    if(watchbookHashSecrets.length===0)return true;
+    return false;
+  }
+  const secrets=watchbookHmacSecretsForKey(keyId);
+  if(secrets.length===0)return false;
   if(hmac===null)return false;
   return secrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.chainHash).digest('hex')===hmac);
 }
@@ -78,8 +82,6 @@ export function verifyRevisionIntegrity(input:RevisionIntegrityInput,stored:{
   if(secrets.length>0){
     const hmacValid=secrets.some(secret=>crypto.createHmac('sha256',secret).update(expected.revisionHash).digest('hex')===stored.hmac);
     if(!hmacValid||stored.hmac===null)return {valid:false,reason:'hmac_mismatch' as const,expected,actual:stored.hmac};
-  } else if(keyId!==null){
-    return {valid:false,reason:'hmac_mismatch' as const,expected,actual:stored.hmac};
   }
   return {valid:true,reason:null,expected,actual:stored.revision_hash};
 }

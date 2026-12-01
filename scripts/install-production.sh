@@ -65,6 +65,28 @@ if [ -z "$mfa_key" ]; then
   echo "A strong MFA encryption key was generated and stored in $env_file."
 fi
 
+# Watchbook HMAC evidence is mandatory in production/staging. The backend also
+# validates entropy and uniqueness; these checks keep obviously weak or reused
+# values out of the written env file.
+watchbook_secret=""
+if [ -f "$env_file" ]; then
+  watchbook_secret="$(sed -n 's/^WATCHBOOK_HASH_SECRET=//p' "$env_file" | head -1)"
+fi
+if [ -z "$watchbook_secret" ]; then
+  read -r -s -p "Watchbook hash secret (leave blank to generate): " watchbook_secret
+  echo
+  if [ -z "$watchbook_secret" ]; then
+    need openssl
+    watchbook_secret="$(openssl rand -hex 32)"
+    echo "A strong watchbook hash secret was generated and stored in $env_file."
+  fi
+fi
+[ ${#watchbook_secret} -ge 32 ] || fail "WATCHBOOK_HASH_SECRET must contain at least 32 characters"
+case "$watchbook_secret" in
+  *' '*|*$'\t'*) fail "WATCHBOOK_HASH_SECRET must not contain whitespace" ;;
+esac
+[ "$watchbook_secret" != "$mfa_key" ] || fail "WATCHBOOK_HASH_SECRET must differ from MFA_ENCRYPTION_KEY"
+
 qr_secret=""
 if [ -f "$env_file" ]; then
   qr_secret="$(sed -n 's/^KEY_QR_SECRET=//p' "$env_file" | head -1)"
@@ -90,6 +112,23 @@ if [ -f "$env_file" ]; then
   qr_previous="$(sed -n 's/^KEY_QR_SECRET_PREVIOUS=//p' "$env_file" | head -1)"
 fi
 [ -z "$qr_previous" ] || [ "$qr_previous" != "$qr_secret" ] || fail "KEY_QR_SECRET_PREVIOUS must differ from KEY_QR_SECRET"
+[ "$watchbook_secret" != "$qr_secret" ] || fail "WATCHBOOK_HASH_SECRET must differ from KEY_QR_SECRET"
+[ -z "$qr_previous" ] || [ "$watchbook_secret" != "$qr_previous" ] || fail "WATCHBOOK_HASH_SECRET must differ from KEY_QR_SECRET_PREVIOUS"
+
+watchbook_reminder_interval=""
+if [ -f "$env_file" ]; then
+  watchbook_reminder_interval="$(sed -n 's/^WATCHBOOK_REMINDER_INTERVAL_MS=//p' "$env_file" | head -1)"
+fi
+if [ -n "$watchbook_reminder_interval" ]; then
+  case "$watchbook_reminder_interval" in
+    *[!0-9]*) fail "WATCHBOOK_REMINDER_INTERVAL_MS must be an integer" ;;
+  esac
+  if [ "$watchbook_reminder_interval" -lt 60000 ] || [ "$watchbook_reminder_interval" -gt 604800000 ]; then
+    fail "WATCHBOOK_REMINDER_INTERVAL_MS must be between 60000 and 604800000"
+  fi
+else
+  watchbook_reminder_interval=3600000
+fi
 
 minio_user=""
 minio_password=""
@@ -117,6 +156,8 @@ POSTGRES_USER=$postgres_user
 POSTGRES_PASSWORD=$postgres_password
 POSTGRES_DB=$postgres_db
 MFA_ENCRYPTION_KEY=$mfa_key
+WATCHBOOK_HASH_SECRET=$watchbook_secret
+WATCHBOOK_REMINDER_INTERVAL_MS=$watchbook_reminder_interval
 KEY_QR_SECRET=$qr_secret
 KEY_QR_SECRET_PREVIOUS=$qr_previous
 MINIO_ROOT_USER=$minio_user

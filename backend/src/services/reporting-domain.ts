@@ -873,7 +873,14 @@ export function reportHeaders(_rows:ReportingRow[]):string[]{
   return ['Zeitpunkt','Bezeichnung','Status','Objekt','Kunde','Mitarbeiter','Kennzahl','Einheit','Details'];
 }
 
-const INVISIBLE_CSV_CHARS=new Set(['\uFEFF','\u200B','\u200C','\u200D','\u2060']);
+// Unsichtbare Richtungs- und Formatierungszeichen können ein Formelpräfix
+// verdecken (z. B. RLO vor "@SUM"). Sie werden deshalb wie andere unsichtbare
+// Zeichen durch ein Leerzeichen ersetzt, bevor die Zelle bewertet wird.
+const INVISIBLE_CSV_CHARS=new Set([
+  '\uFEFF','\u200B','\u200C','\u200D','\u2060','\u200E','\u200F','\u061C',
+  '\u202A','\u202B','\u202C','\u202D','\u202E',
+  '\u2066','\u2067','\u2068','\u2069',
+]);
 
 function isCsvControlChar(char:string){
   const code=char.codePointAt(0)??0;

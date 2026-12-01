@@ -664,6 +664,10 @@ describe('object management',()=>{
     const scoped={...sessionUser,permissions:[],permission_grants:[{code:'watchbook:write',scope:'site'}]};
     queryMock.mockImplementation(async(sql:string)=>{
       if(sql.includes('FROM sessions'))return result([scoped]);
+      if(sql.includes('FROM users u WHERE u.tenant_id=$1 AND u.id=$2 FOR UPDATE OF u'))return result([{
+        role:scoped.role,is_system_admin:scoped.is_system_admin,
+        permission_grants:scoped.permission_grants,permissions:scoped.permissions,site_ids:scoped.site_ids,
+      }]);
       if(sql.includes('FROM sites WHERE tenant_id=$1 AND id=$2'))return result([{id:site}]);
       if(sql.includes('FROM watchbook_categories'))return result([{id:category}]);
       if(sql.includes('FROM watchbook_priorities'))return result([{id:'priority-id'}]);

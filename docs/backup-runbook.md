@@ -4,6 +4,9 @@ Configure `BACKUP_SECRET_KEY` through deployment secret management and set
 `BACKUP_DB_SCRIPT` only when the standard `scripts/backup-db.sh` location is
 different. Never put target passwords in frontend configuration, logs, or
 repository files. Prefer `secret_ref` for an external secret manager.
+`BACKUP_SECRET_KEY` must be distinct from `MFA_ENCRYPTION_KEY`,
+`KEY_QR_SECRET`/`KEY_QR_SECRET_PREVIOUS` and the server-side
+`WATCHBOOK_HASH_SECRET`; the backend rejects reused secrets.
 
 Use the tenant API with `settings:write` to set a daily or weekly UTC/IANA
 timezone schedule (weekly schedules require `schedule_weekday`: 0 Sunday,

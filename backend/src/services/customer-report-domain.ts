@@ -16,6 +16,9 @@ export const CUSTOMER_REPORT_KINDS=[
   {slug:'watchbook',label:'Wachbuch',description:'Geschlossene und offene Wachbucheinträge ohne Freitext und Autordaten.',metricLabel:'Einträge'},
   {slug:'alarms',label:'Alarme',description:'Ausgelöste Alarme mit Priorität und Bearbeitungsstand.',metricLabel:'Alarme'},
   {slug:'incidents',label:'Einsätze',description:'Einsätze mit Priorität und Einsatzstatus ohne Einsatzbeschreibung.',metricLabel:'Einsätze'},
+  {slug:'measures',label:'Maßnahmen',description:'Maßnahmen mit Status und Fälligkeit ohne interne Beschreibung.',metricLabel:'Maßnahmen'},
+  {slug:'handovers',label:'Schichtübergaben',description:'Bestätigte Schichtübergaben ohne Ereignisdetails oder Personalnotizen.',metricLabel:'Übergaben'},
+  {slug:'combined',label:'Kombinierte Nachweise',description:'Alle kundenfähigen Nachweise des Zeitraums aus den vorhandenen Fachmodulen.',metricLabel:'Nachweise'},
 ] as const;
 
 export type CustomerReportKind=typeof CUSTOMER_REPORT_KINDS[number]['slug'];
@@ -90,6 +93,7 @@ export function customerReportDayRange(filters:CustomerReportFilters,now=new Dat
 }
 
 const BASE_SQL:Record<CustomerReportKind,string>={
+  combined:'',
   'control-walks':`SELECT ps.id::text AS id,ps.scanned_at AS occurred_at,s.id AS site_id,s.name AS site_name,
       'Kontrollgang' AS category,cp.name AS label,
       CASE ps.deviation WHEN 'none' THEN 'Regelgerecht' WHEN 'late' THEN 'Verspätet'
@@ -130,7 +134,36 @@ const BASE_SQL:Record<CustomerReportKind,string>={
     LEFT JOIN sites s ON s.tenant_id=i.tenant_id AND s.id=i.site_id
     WHERE i.tenant_id=$1 AND i.created_at BETWEEN $2 AND $3
       AND ($4::uuid IS NULL OR i.site_id=$4) AND ($5::uuid[] IS NULL OR i.site_id=ANY($5))`,
+  measures:`SELECT m.id::text AS id,m.created_at AS occurred_at,s.id AS site_id,s.name AS site_name,
+      'Maßnahme' AS category,m.title AS label,
+      CASE m.status WHEN 'open' THEN 'Offen' WHEN 'in_progress' THEN 'In Bearbeitung'
+        WHEN 'on_hold' THEN 'Pausiert' WHEN 'done' THEN 'Abgeschlossen'
+        WHEN 'cancelled' THEN 'Abgebrochen' ELSE m.status END AS status,1::integer AS metric
+    FROM operations_measures m
+    LEFT JOIN sites s ON s.tenant_id=m.tenant_id AND s.id=m.site_id
+    WHERE m.tenant_id=$1 AND m.created_at BETWEEN $2 AND $3
+      AND ($4::uuid IS NULL OR m.site_id=$4) AND ($5::uuid[] IS NULL OR m.site_id=ANY($5))`,
+  handovers:`SELECT h.id::text AS id,h.created_at AS occurred_at,s.id AS site_id,s.name AS site_name,
+      'Schichtübergabe' AS category,h.title AS label,
+      CASE h.status WHEN 'open' THEN 'Offen' WHEN 'confirmed' THEN 'Bestätigt'
+        WHEN 'voided' THEN 'Storniert' ELSE h.status END AS status,1::integer AS metric
+    FROM handover_records h
+    LEFT JOIN sites s ON s.tenant_id=h.tenant_id AND s.id=h.site_id
+    WHERE h.tenant_id=$1 AND h.created_at BETWEEN $2 AND $3
+      AND ($4::uuid IS NULL OR h.site_id=$4) AND ($5::uuid[] IS NULL OR h.site_id=ANY($5))`,
 };
+
+// Kombinierte Nachweise werden ausschließlich aus denselben, bereits
+// kundenfähigen Projektionen zusammengesetzt. Kein Freitext, keine Personen-
+// oder Auditdaten und keine zusätzliche Reporting-Tabelle.
+BASE_SQL.combined=`SELECT * FROM (
+  ${BASE_SQL['watchbook']} UNION ALL
+  ${BASE_SQL.alarms} UNION ALL
+  ${BASE_SQL.incidents} UNION ALL
+  ${BASE_SQL['control-walks']} UNION ALL
+  ${BASE_SQL.measures} UNION ALL
+  ${BASE_SQL.handovers}
+) AS combined_basis`;
 
 function filterValues(tenantId:string,kind:CustomerReportKind,filters:CustomerReportFilters,allowedSiteIds?:string[]){
   const range=customerReportDayRange(filters);

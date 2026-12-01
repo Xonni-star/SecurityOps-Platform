@@ -1,5 +1,5 @@
 import {afterEach,describe,expect,it,jest} from '@jest/globals';
-import {parseAllowedOrigins,parseKeyQrSecret,parseKeyQrSecrets} from '../src/config/env.js';
+import {parseAllowedOrigins,parseKeyQrSecret,parseKeyQrSecrets,parseWatchbookHashSecret} from '../src/config/env.js';
 
 describe('production CORS configuration',()=>{
   it('requires explicit external origins in production',()=>{
@@ -40,6 +40,22 @@ describe('key reminder configuration',()=>{
     process.env.KEY_REMINDER_DAYS='2';
     jest.resetModules();
     await expect(import('../src/config/env.js')).rejects.toThrow('KEY_REMINDER_DAYS');
+  });
+});
+
+describe('watchbook HMAC secret configuration',()=>{
+  const strong='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  it('requires a strong dedicated secret in persistent environments',()=>{
+    expect(()=>parseWatchbookHashSecret('production',undefined)).toThrow('WATCHBOOK_HASH_SECRET is required in production');
+    expect(()=>parseWatchbookHashSecret('staging',undefined)).toThrow('WATCHBOOK_HASH_SECRET is required in staging');
+    expect(()=>parseWatchbookHashSecret('production','short')).toThrow('strong random secret');
+    expect(()=>parseWatchbookHashSecret('production',strong,[strong])).toThrow('distinct from all other secrets');
+    expect(parseWatchbookHashSecret('production',strong)).toEqual({secret:strong,source:'configured'});
+  });
+
+  it('exposes an explicit unavailable state outside persistent environments',()=>{
+    expect(parseWatchbookHashSecret('development',undefined)).toEqual({secret:null,source:'unconfigured'});
+    expect(parseWatchbookHashSecret('test',undefined)).toEqual({secret:null,source:'unconfigured'});
   });
 });
 

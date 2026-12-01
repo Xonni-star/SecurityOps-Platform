@@ -271,3 +271,54 @@ write a value rejected by the constraint. `KEY_QR_SECRET` and
 `KEY_QR_SECRET_PREVIOUS` are environment-only signing keys; no migration stores
 or rotates them. The multiple-token-per-key design already permits old and new
 reference hashes to coexist during a rotation, so no schema change is needed.
+
+## Watchbook security hardening
+
+Migration 079 is additive: it inserts the dedicated
+`watchbook:integrity:read` permission with tenant grants for `admin` and
+`operator`, a system grant for `superadmin` and a site grant for
+`watchbook_object_lead`. Viewers intentionally receive no integrity access.
+It then verifies the unique constraint on
+`watchbook_revisions (tenant_id, entry_id, revision_no)` already introduced by
+migration 015: a missing constraint is recreated only when no duplicates exist.
+Historical duplicates are never deleted or merged silently; the migration
+raises an explicit error so they can be investigated and resolved deliberately.
+
+## Watchbook operative workspace
+
+Migration 080 is additive and creates only the two new watchbook-specific
+tables `watchbook_incident_links` and `watchbook_handover_sections`; measures,
+incidents and handover records remain the authoritative operational records.
+Both tables enable `FORCE ROW LEVEL SECURITY` with a `tenant_isolation` policy,
+use composite `(tenant_id, …)` foreign keys with explicit `ON DELETE SET NULL`,
+and index the tenant-scoped lookup paths. Handover sections carry a trigger
+that rejects `UPDATE` and `DELETE`: corrections are always a new revision.
+
+The migration also adds additive deadline, reminder, escalation and exception
+columns to `operations_measures` and `incidents`, extends `sync_receipts` with
+the new watchbook actions and keeps all existing values intact. Run the
+PostgreSQL integration suite with `POSTGRES_TEST_DATABASE_URL` against a
+disposable database before rollout; it verifies RLS, composite foreign keys,
+check constraints, the append-only trigger and the accepted sync actions.
+
+## Watchbook intelligence and reporting
+
+Migration 081 is additive and creates only `watchbook_report_templates` and
+`watchbook_report_runs`; all key figures are still calculated from the existing
+watchbook, measure, incident, handover, shift and audit records. Both tables
+enable `FORCE ROW LEVEL SECURITY` with a `tenant_isolation` policy and use
+composite `(tenant_id, …)` foreign keys. The migration grants existing
+site-scoped read permissions to `watchbook_object_lead` and adds only
+accelerating indexes. Report runs store an immutable, already authorized
+snapshot; no new permission system is introduced. Migration 082 is also
+additive: it only drops the `NOT NULL` constraint from
+`watchbook_report_runs.created_by` so the `ON DELETE SET NULL (created_by)`
+foreign key from 081 can release deleted users. Reports without a creator stay
+inaccessible in site/own scopes. Existing entries, revisions, hashes, roles and
+append-only triggers remain unchanged.
+
+`WATCHBOOK_HASH_SECRET` is not stored by any migration. It is environment-only,
+mandatory in production/staging and distinct from `MFA_ENCRYPTION_KEY`,
+`BACKUP_SECRET_KEY` and the QR signing secrets. In development/test it may be
+absent; SHA-256 chains then stay verifiable while HMAC evidence is explicitly
+reported as unavailable.

@@ -4,6 +4,7 @@ set -euo pipefail
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/securityops-production-compose.XXXXXX")"
@@ -48,6 +49,7 @@ if grep -q '/docker-entrypoint-initdb.d' "$work_dir/docker-compose.production.ym
   echo "Production Compose must not let PostgreSQL execute backend migrations" >&2
   exit 1
 fi
+watchbook_hash_secret="$(openssl rand -hex 32)"
 cat >"$work_dir/.env.production" <<EOF
 POSTGRES_USER=securityops
 POSTGRES_PASSWORD=compose-test-password
@@ -56,7 +58,10 @@ CORS_ORIGIN=https://pi5.example.test
 HTTP_PORT=$http_port
 API_PORT=$api_port
 # Ephemeral CI/integration-test markers only; never use these values in production.
+# The watchbook HMAC secret is generated per run and never committed.
 MFA_ENCRYPTION_KEY=ci-production-compose-test-only-not-a-secret
+WATCHBOOK_HASH_SECRET=$watchbook_hash_secret
+WATCHBOOK_REMINDER_INTERVAL_MS=3600000
 KEY_QR_SECRET=ci-production-compose-test-qr-secret-9f2c7a41e6b8d350
 MINIO_ROOT_USER=ci-compose-test-minio
 MINIO_ROOT_PASSWORD=ci-compose-test-minio-secret-9f2c7a41e6b8d350

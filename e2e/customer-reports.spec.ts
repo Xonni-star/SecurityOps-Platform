@@ -51,6 +51,14 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       for(const path of ['/customer-reports/kinds','/customer-reports/releases','/customer-reports/preview/{kind}',
         '/customer-reports/management/overview','/customer-reports/releases/{id}/approve',
         '/customer-reports/releases/{id}/history','/customer-reports/releases/{id}/export',
+        '/customer-reports/types','/customer-reports/dashboard','/customer-reports/releases/generate',
+        '/customer-reports/releases/pdf-preview','/customer-reports/releases/{id}/send',
+        '/customer-reports/releases/{id}/new-version','/customer-reports/releases/{id}/archive',
+        '/customer-reports/templates','/customer-reports/templates/{id}/duplicate',
+        '/customer-reports/templates/{id}/archive','/customer-reports/templates/{id}/default',
+        '/customer-reports/templates/{id}/preview','/customer-reports/schedules',
+        '/customer-reports/schedules/{id}/run','/customer-reports/schedules/{id}/runs',
+        '/customer-reports/dashboard','/customer-reports/deliveries','/customer-reports/archive',
         '/customer-portal/customers','/customer-portal/releases','/customer-portal/releases/{id}','/customer-portal/access',
         '/customer-portal/access/{userId}/{customerId}']) {
         expect(['get','post','put','patch'].some(method=>hasPath(paths,path,method)),
@@ -194,8 +202,8 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       const pdfText=await readPdfText(pdfBytes);
       expect(pdfText).toContain('KUNDENBERICHT');
       expect(pdfText).toContain('Management-Zusammenfassung');
-      expect(pdfText).toContain('Nachweisdetails');
-      expect(pdfText).toContain(fingerprint);
+      expect(pdfText).toContain('Nachweise und Vorfälle');
+      expect(pdfText).not.toContain(fingerprint);
       expect(pdfText).toContain('Datenfeld-Vollständigkeit');
       expect(pdfText).toContain(' Uhr');
       expect(Number(pdf.headers()['x-report-export-version'])).toBe(2);
@@ -271,10 +279,10 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
       await logoutUi(page);
       await loginUi(page,adminEmail,adminPassword);
       await page.goto(`/customer-reports?customer_id=${customerId}`);
-      await expect(page.getByRole('heading',{name:'Kundenberichte und Nachweise'})).toBeVisible();
-      for(const name of ['Bericht erstellen','Entwürfe und Freigaben','Kundenportal'])
+      await expect(page.getByRole('heading',{name:'Kundenberichte und Reporting-Center'})).toBeVisible();
+      for(const name of ['Bericht erstellen','Kundenfreigaben','Kundenportal'])
         await expect(page.getByRole('button',{name})).toBeVisible();
-      await page.getByRole('button',{name:'Entwürfe und Freigaben'}).click();
+      await page.getByRole('button',{name:'Kundenfreigaben'}).click();
       const ownRow=page.getByRole('row',{name:new RegExp(title)});
       await expect(ownRow).toBeVisible();
       await ownRow.getByRole('button',{name:'Details'}).click();
@@ -314,11 +322,11 @@ test('Kundenbericht: Datenbasis, Vier-Augen-Freigabe, Portal und Widerruf',async
     await test.step('Desktopbreite: Bericht in der deutschen Oberfläche erreichbar',async()=>{
       await page.setViewportSize({width:1440,height:900});
       await page.goto(`/customer-reports?customer_id=${customerId}`);
-      await expect(page.getByRole('heading',{name:'Kundenberichte und Nachweise'})).toBeVisible();
+      await expect(page.getByRole('heading',{name:'Kundenberichte und Reporting-Center'})).toBeVisible();
       await expect(page.getByRole('button',{name:'Bericht erstellen'})).toBeVisible();
-      await expect(page.getByRole('button',{name:'Entwürfe und Freigaben'})).toBeVisible();
+      await expect(page.getByRole('button',{name:'Alle Berichte'})).toBeVisible();
       await expect(page.getByRole('button',{name:'Kundenportal'})).toBeVisible();
-      await page.getByRole('button',{name:'Entwürfe und Freigaben'}).click();
+      await page.getByRole('button',{name:'Alle Berichte'}).click();
       await expect(page.getByRole('row',{name:new RegExp(title)})).toBeVisible();
       await page.screenshot({path:'docs/QA/screenshots/customer-reports-admin-desktop-releases-e2e.png',fullPage:true});
     });

@@ -34,12 +34,27 @@ describe('watchbook query contracts',()=>{
     expect(()=>entryFilters.parse({page:0})).toThrow();
     expect(()=>entryFilters.parse({pageSize:201})).toThrow();
   });
+  it('validates the professional filter and sort set',()=>{
+    expect(entryFilters.parse({corrected:'true',sort:'updated',pageSize:100})).toMatchObject({corrected:'true',sort:'updated',pageSize:100});
+    expect(()=>entryFilters.parse({sort:'created_at;DROP TABLE users'})).toThrow();
+    expect(()=>entryFilters.parse({corrected:'maybe'})).toThrow();
+  });
+  it('filters corrected entries and keeps a stable second sort key',async()=>{
+    const corrected=await buildEntryFilter(request(['watchbook:read']),entryFilters.parse({corrected:'true',created_by:userId,sort:'updated',dir:'asc'}));
+    expect(corrected.where).toContain('(r.revision_no>1 OR correction.corrected_at IS NOT NULL)');
+    expect(corrected.where).toContain('r.authored_by=$2');
+    expect(corrected.orderBy).toBe('ORDER BY GREATEST(e.created_at,r.created_at) ASC, e.id ASC');
+    const uncorrected=await buildEntryFilter(request(['watchbook:read']),entryFilters.parse({corrected:'false'}));
+    expect(uncorrected.where).toContain('(r.revision_no=1 AND correction.corrected_at IS NULL)');
+    const sites=await buildEntryFilter(request(['watchbook:read']),entryFilters.parse({sort:'site',dir:'desc'}));
+    expect(sites.orderBy).toBe('ORDER BY s.name DESC NULLS LAST, e.id DESC');
+  });
   it('escapes wildcard characters in free-text searches',()=>{
     expect(likePattern('50%_Tor')).toBe('%50\\%\\_Tor%');
   });
-  it('combines all tenant filters with parameterised SQL',()=>{
+  it('combines all tenant filters with parameterised SQL',async()=>{
     const filters=entryFilters.parse({from:'2026-11-01',to:'2026-11-28',site_id:siteId,category_id:categoryId,priority_code:'critical',status:'open',q:'Tor'});
-    const result=buildEntryFilter(request(['watchbook:read']),filters);
+    const result=await buildEntryFilter(request(['watchbook:read']),filters);
     expect(result.where).toContain("(e.created_at AT TIME ZONE 'Europe/Berlin')::date >= $2::date");
     expect(result.where).toContain('e.site_id=$4');
     expect(result.where).toContain('r.category_id=$5');
@@ -50,13 +65,13 @@ describe('watchbook query contracts',()=>{
     expect(result.where).toContain("COALESCE(r.revision_reason,'') ILIKE");
     expect(result.params).toContain('%Tor%');
   });
-  it('restricts site-scoped readers to assigned objects',()=>{
-    const result=buildEntryFilter(request([], [siteId],[{code:'watchbook:read',scope:'site'}]),entryFilters.parse({}));
+  it('restricts site-scoped readers to assigned objects',async()=>{
+    const result=await buildEntryFilter(request([], [siteId],[{code:'watchbook:read',scope:'site'}]),entryFilters.parse({}));
     expect(result.where).toContain('e.site_id=ANY($2::uuid[])');
     expect(result.params[1]).toEqual([siteId]);
   });
-  it('restricts own-scoped readers to their own entries',()=>{
-    const result=buildEntryFilter(request([], [],[{code:'watchbook:read',scope:'own'}]),entryFilters.parse({}));
+  it('restricts own-scoped readers to their own entries',async()=>{
+    const result=await buildEntryFilter(request([], [],[{code:'watchbook:read',scope:'own'}]),entryFilters.parse({}));
     expect(result.where).toContain('e.created_by=$2');
     expect(result.params).toContain(userId);
   });

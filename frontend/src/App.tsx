@@ -25,6 +25,15 @@ import {Handovers} from './pages/Handovers';
 import {Qualifications} from './pages/Qualifications';
 import {AlarmForwarding} from './pages/AlarmForwarding';
 import {CustomerReports} from './pages/CustomerReports';
+import {CustomerPortal} from './pages/CustomerPortal';
+import {Contracts} from './pages/Contracts';
+import {Workforce} from './pages/Workforce';
+import {Billing} from './pages/Billing';
+import {Quality} from './pages/Quality';
+import {Knowledge} from './pages/Knowledge';
+import {Communication} from './pages/Communication';
+import {Emergency} from './pages/Emergency';
+import {Fleet} from './pages/Fleet';
 import {AccountSecurity} from './pages/AccountSecurity';
 import {Sites} from './pages/Sites';
 import {Devices,DeviceFile} from './pages/Devices';
@@ -88,6 +97,15 @@ export default function App(){
         <Route path="/handovers" element={<Handovers/>}/>
         <Route path="/reports" element={<Reports/>}/>
         <Route path="/customer-reports" element={<CustomerReports/>}/>
+      <Route path="/customer-portal" element={<CustomerPortal/>}/>
+      <Route path="/contracts" element={<Contracts/>}/>
+      <Route path="/workforce" element={<Workforce/>}/>
+      <Route path="/billing" element={<Billing/>}/>
+      <Route path="/quality" element={<Quality/>}/>
+      <Route path="/knowledge" element={<Knowledge/>}/>
+      <Route path="/communication" element={<Communication/>}/>
+      <Route path="/emergency" element={<Emergency/>}/>
+      <Route path="/fleet" element={<Fleet/>}/>
         <Route path="/alarm-forwarding" element={<AlarmForwarding/>}/>
         <Route path="/account-security" element={<AccountSecurity/>}/>
         <Route path="/admin" element={<Admin/>}/>

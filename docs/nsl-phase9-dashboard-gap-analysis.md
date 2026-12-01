@@ -42,6 +42,18 @@ offene Übergaben und technische Störungen.
    Quittierungsfristen und Prioritäts-/Objektfilter auf bestehenden Audit- und
    Reportverträgen aufbauen.
 
+## Wachbuch-Integrität im Leitstellenkontext
+
+Das bestehende Wachbuchjournal bleibt die einzige Quelle für Integritätsnachweise
+der Leitstelle. `watchbook:integrity:read` ist dafür separat required: Admin und
+Operator lesen mandantenweit, Superadmin systemweit, `watchbook_object_lead`
+nur zugeordnete Objekte (`scope=restricted`). Die Antworten enthalten Statuswerte
+und Zähler, aber keine Hash- oder HMAC-Werte. `WATCHBOOK_HASH_SECRET` bleibt
+serverseitig und ist in Produktion und Staging Pflicht; in Entwicklung/Test
+wird ein fehlender HMAC-Nachweis ausdrücklich als `hmac_unavailable` und
+`authenticated: false` gemeldet. Das Dashboard selbst führt keine eigene
+Integritätsprüfung ein und zeigt keine abgeleiteten Werte ohne Fachrecht.
+
 ## CRM-Integration (PR #34)
 
 Der Customer-360/API/UI-Block aus PR #34 ergänzt Kundenkonto- und

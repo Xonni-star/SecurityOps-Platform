@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type pg from 'pg';
 
 export type SyncConflictStrategy='USE_LOCAL'|'USE_SERVER'|'RECORD_AS_EXCEPTION';
-export type SyncMutationAction='alarms.panic'|'patrol.scan'|'watchbook.entry'|'scheduling.period'|'scheduling.shift'|'scheduling.assignment'|'scheduling.rule_profile'|'dms.document'|'dms.document.version'|'keys.create'|'keys.issue'|'keys.return'|'keys.lost'|'keys.deactivate'|'keys.update'|'keys.block'|'keys.reactivate'|'keys.loss.report'|'keys.loss.update'|'keys.qr.issue'|'keys.inventory.check'|'keys.bundle.create'|'keys.bundle.item'|'keys.bundle.item_removed'|'keys.bundle.issue'|'keys.bundle.return'|'keys.bundle.deactivate'|'handover.create'|'handover.participant'|'handover.confirm'|'handover.revoke'|'handover.correct'|'maintenance.order.create';
+export type SyncMutationAction='alarms.panic'|'patrol.scan'|'watchbook.entry'|'scheduling.period'|'scheduling.shift'|'scheduling.assignment'|'scheduling.rule_profile'|'dms.document'|'dms.document.version'|'keys.create'|'keys.issue'|'keys.return'|'keys.lost'|'keys.deactivate'|'keys.update'|'keys.block'|'keys.reactivate'|'keys.loss.report'|'keys.loss.update'|'keys.qr.issue'|'keys.inventory.check'|'keys.bundle.create'|'keys.bundle.item'|'keys.bundle.item_removed'|'keys.bundle.issue'|'keys.bundle.return'|'keys.bundle.deactivate'|'handover.create'|'handover.participant'|'handover.confirm'|'handover.revoke'|'handover.correct'|'maintenance.order.create'|'watchbook.task'|'watchbook.task.status'|'watchbook.incident'|'watchbook.handover.section'|'watchbook.escalation';
 
 export interface SyncMutationInput {
   tenantId:string;
@@ -42,7 +42,7 @@ export function canonicalPayloadHash(value:unknown){
 }
 
 function syncError(message:string,status:number,code:string){
-  return Object.assign(new Error(message),{status,code});
+  return Object.assign(new Error(message),{status,code,reason_code:code});
 }
 
 export async function runIdempotentMutation<T>(

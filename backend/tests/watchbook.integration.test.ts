@@ -98,6 +98,48 @@ describePostgres('Migration 078 watchbook professionalization',()=>{
       expect(grants.every(row=>row.scope==='site')).toBe(true);
       await client.query('DELETE FROM users WHERE id=$1',[user]);
     }finally{
+      await client.query('TRUNCATE TABLE watchbook_revisions CASCADE');
+      await client.query('DELETE FROM tenants WHERE id=$1',[tenant]);
+    }
+  });
+});
+
+describePostgres('Migration 079 watchbook security hardening',()=>{
+  let client:pg.Client;
+  const suffix=randomUUID().replaceAll('-','');
+
+  beforeAll(async()=>{
+    client=new pg.Client({connectionString:databaseUrl});
+    await client.connect();
+  });
+  afterAll(async()=>{await client?.end();});
+
+  it('adds the dedicated integrity permission with role scopes and keeps revision numbers unique',async()=>{
+    const permission=(await client.query<{id:string}>(`SELECT id FROM permissions WHERE key='watchbook:integrity:read'`)).rows[0];
+    expect(permission).toBeDefined();
+    const scopes=(await client.query<{role:string;scope:string}>(`SELECT role,scope FROM role_permissions WHERE permission_id=$1 ORDER BY role`,[permission.id])).rows;
+    expect(scopes).toEqual(expect.arrayContaining([
+      {role:'admin',scope:'tenant'},
+      {role:'operator',scope:'tenant'},
+      {role:'superadmin',scope:'system'},
+      {role:'watchbook_object_lead',scope:'site'},
+    ]));
+    expect(scopes.some(row=>row.role==='viewer')).toBe(false);
+
+    const indexes=(await client.query<{indexdef:string}>(`SELECT indexdef FROM pg_indexes WHERE tablename='watchbook_revisions'`)).rows.map(row=>row.indexdef);
+    expect(indexes.some(definition=>definition.includes('UNIQUE')&&definition.includes('tenant_id')&&definition.includes('entry_id')&&definition.includes('revision_no'))).toBe(true);
+
+    const tenant=(await client.query<{id:string}>('INSERT INTO tenants(name) VALUES($1) RETURNING id',[`watchbook-079-${suffix}`])).rows[0].id;
+    try{
+      const user=(await client.query<{id:string}>("INSERT INTO users(tenant_id,email,password_hash,role) VALUES($1,$2,'unused','operator') RETURNING id",[tenant,`watchbook-079-${suffix}@example.invalid`])).rows[0].id;
+      const session=(await client.query(`INSERT INTO sessions(tenant_id,user_id,token_hash,csrf_token,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour') RETURNING id`,[tenant,user,`${suffix}-079-token`,`${suffix}-079-csrf`])).rows[0].id;
+      const entry=(await client.query(`INSERT INTO watchbook_entries(tenant_id,created_by,created_session_id) VALUES($1,$2,$3) RETURNING id`,[tenant,user,session])).rows[0].id;
+      const category=(await client.query(`INSERT INTO watchbook_categories(tenant_id,code,name) VALUES($1,'security','Security') RETURNING id`,[tenant])).rows[0].id;
+      const priority=(await client.query(`INSERT INTO watchbook_priorities(tenant_id,code,name,rank,color) VALUES($1,'high','Hoch',2,'#ff0000') RETURNING id`,[tenant])).rows[0].id;
+      await client.query(`INSERT INTO watchbook_revisions(tenant_id,entry_id,revision_no,category_id,priority_id,content,authored_by,authored_session_id) VALUES($1,$2,1,$3,$4,'Initial',$5,$6)`,[tenant,entry,category,priority,user,session]);
+      await expect(client.query(`INSERT INTO watchbook_revisions(tenant_id,entry_id,revision_no,category_id,priority_id,content,authored_by,authored_session_id) VALUES($1,$2,1,$3,$4,'Duplicate',$5,$6)`,[tenant,entry,category,priority,user,session])).rejects.toMatchObject({code:'23505'});
+    }finally{
+      await client.query('TRUNCATE TABLE watchbook_revisions CASCADE');
       await client.query('DELETE FROM tenants WHERE id=$1',[tenant]);
     }
   });

@@ -140,7 +140,8 @@
 @media(prefers-reduced-motion:reduce){.ops-skeleton-row span{animation:none}}
 
 .ops-pagination{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding-top:10px;font-size:.8rem}
-.ops-pagination-buttons{display:flex;gap:8px}
+.ops-pagination-buttons{display:flex;flex-wrap:wrap;gap:8px}
+.ops-pagination-buttons button[aria-current=page]{background:var(--ops-accent);color:#fff;border-color:var(--ops-accent)}
 .ops-meta{display:grid;gap:3px;min-width:0}
 .ops-meta dt{font-size:.72rem;font-weight:800;text-transform:uppercase;letter-spacing:.04em}
 .ops-meta dd{margin:0;font-size:.84rem;overflow-wrap:anywhere}
