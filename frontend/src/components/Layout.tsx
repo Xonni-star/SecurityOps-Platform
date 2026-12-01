@@ -52,8 +52,8 @@ function hasNavAccess(path:string,permission:string,user:ReturnType<typeof store
   const rule=navAccess[path];
   if(!rule)return hasPermission(permission);
   if(rule.roles&&!rule.roles.includes(user?.role??''))return false;
-  if(rule.all&&!rule.all.every(hasPermission))return false;
-  if(rule.any&&!rule.any.some(hasPermission))return false;
+  if(rule.all&&!rule.all.every(code=>hasPermission(code)))return false;
+  if(rule.any&&!rule.any.some(code=>hasPermission(code)))return false;
   return true;
 }
 
