@@ -299,8 +299,9 @@ export type CustomerReportPdfInput={
   title:string;kind_label:string;customer_name:string|null;from:string;to:string;
   rows:CustomerReportPdfRow[];summary:CustomerReportPdfSummary;
   comparison?:CustomerReportPdfComparison|null;fingerprint:string;
-  report_number?:string|null;release_status?:string|null;report_version?:number;
+  report_number?:string|null;report_type?:string|null;report_type_label?:string|null;release_status?:string|null;report_version?:number;
   snapshot_at?:string|Date|null;export_version?:number;documentation_profile?:string|null;
+  template?:Record<string,unknown>|null;
 };
 
 export const COMPLETENESS_LABEL='Datenfeld-Vollständigkeit';
